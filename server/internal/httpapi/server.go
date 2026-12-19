@@ -57,26 +57,37 @@ func NewHandler(cfg Config) http.Handler {
 	mux := http.NewServeMux()
 
 	// Public ingest routes intended for reverse proxy exposure behind mTLS.
-	mux.HandleFunc(prefix+"/pair", handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now))
-	mux.HandleFunc(prefix+"/report", handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now))
-	mux.HandleFunc(prefix+"/ping", handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now))
+	mux.HandleFunc(prefix+"/pair", requireStore(cfg.Store, handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now)))
+	mux.HandleFunc(prefix+"/report", requireStore(cfg.Store, handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
+	mux.HandleFunc(prefix+"/ping", requireStore(cfg.Store, handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
 
 	// Private dashboard API routes intended for LAN-only access.
-	mux.HandleFunc("/api/v1/devices", handleDevices(cfg.Store))
-	mux.HandleFunc("/api/v1/devices/rename", handleRenameDevice(cfg.Store))
-	mux.HandleFunc("/api/v1/devices/profile", handleAssignDeviceProfile(cfg.Store))
-	mux.HandleFunc("/api/v1/devices/pairing", handleRevokeDevicePairing(cfg.Store))
-	mux.HandleFunc("/api/v1/pairing/start", handleStartPairing(cfg.Store, cfg.Now))
-	mux.HandleFunc("/api/v1/unlock/start", handleStartUnlock(cfg.Store, cfg.Now))
-	mux.HandleFunc("/api/v1/tamper", handleListTamperEvents(cfg.Store))
-	mux.HandleFunc("/api/v1/profiles", handleProfiles(cfg.Store, cfg.Now))
-	mux.HandleFunc("/api/v1/timeline", handleTimeline(cfg.Store, cfg.Now))
+	mux.HandleFunc("/api/v1/devices", requireStore(cfg.Store, handleDevices(cfg.Store)))
+	mux.HandleFunc("/api/v1/devices/rename", requireStore(cfg.Store, handleRenameDevice(cfg.Store)))
+	mux.HandleFunc("/api/v1/devices/profile", requireStore(cfg.Store, handleAssignDeviceProfile(cfg.Store)))
+	mux.HandleFunc("/api/v1/devices/pairing", requireStore(cfg.Store, handleRevokeDevicePairing(cfg.Store)))
+	mux.HandleFunc("/api/v1/pairing/start", requireStore(cfg.Store, handleStartPairing(cfg.Store, cfg.Now)))
+	mux.HandleFunc("/api/v1/unlock/start", requireStore(cfg.Store, handleStartUnlock(cfg.Store, cfg.Now)))
+	mux.HandleFunc("/api/v1/tamper", requireStore(cfg.Store, handleListTamperEvents(cfg.Store)))
+	mux.HandleFunc("/api/v1/profiles", requireStore(cfg.Store, handleProfiles(cfg.Store, cfg.Now)))
+	mux.HandleFunc("/api/v1/timeline", requireStore(cfg.Store, handleTimeline(cfg.Store, cfg.Now)))
 
 	if cfg.StaticFS != nil {
 		mux.Handle("/", http.FileServer(http.FS(cfg.StaticFS)))
 	}
 
 	return securityHeaders(csrfProtect(mux))
+}
+
+// requireStore fails closed with HTTP 503 when a handler has no storage backend.
+func requireStore(store storage.Store, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if store == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "storage backend is unavailable")
+			return
+		}
+		next(w, r)
+	}
 }
 
 func normalizePrefix(p string) string {
@@ -103,6 +114,10 @@ func handleIngestPing(
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if store == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "storage backend is unavailable")
 			return
 		}
 		cn, errStatus, errMsg := extractClientCertCN(r, certHeader, requireCert)
@@ -173,23 +188,16 @@ func handleIngestPing(
 				writeJSONError(w, http.StatusUnauthorized, "signed ping omits a valid device_id")
 				return
 			}
-			if store == nil {
-				if strings.TrimSpace(r.Header.Get(headerSignature)) == "" {
-					writeJSONError(w, http.StatusUnauthorized, "request omits a valid device signature")
-					return
-				}
-			} else {
-				seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
-				if errStatus != 0 {
-					writeJSONError(w, errStatus, errMsg)
-					return
-				}
-				signedSeq = seq
-				pairedVerified = true
-				deviceID = sigDevID
-				resolvedDeviceID = sigDevID
+			seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
+			if errStatus != 0 {
+				writeJSONError(w, errStatus, errMsg)
+				return
 			}
-		} else if store != nil && resolvedDeviceID != "" {
+			signedSeq = seq
+			pairedVerified = true
+			deviceID = sigDevID
+			resolvedDeviceID = sigDevID
+		} else if resolvedDeviceID != "" {
 			_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
 			if keyErr == nil {
 				recordTamperBestEffort(r, store, resolvedDeviceID, "ping_unsigned", "paired device sent unsigned ping", nowMs)
@@ -617,6 +625,9 @@ func verifySignedRequest(
 		return 0, 0, http.StatusUnauthorized, "request signature contains invalid base64"
 	}
 
+	if store == nil {
+		return 0, 0, http.StatusServiceUnavailable, "storage backend is unavailable"
+	}
 	keyRec, err := store.GetDeviceKey(r.Context(), deviceID)
 	if errors.Is(err, storage.ErrNotFound) {
 		recordTamperBestEffort(r, store, deviceID, "sig_unpaired", "device is not paired with a hardware key", nowMs)
@@ -857,6 +868,10 @@ func handleListTamperEvents(store storage.Store) http.HandlerFunc {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if store == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "storage backend is unavailable")
 			return
 		}
 		q := r.URL.Query()
@@ -1108,6 +1123,10 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if store == nil {
+			writeJSONError(w, http.StatusServiceUnavailable, "storage backend is unavailable")
 			return
 		}
 		q := r.URL.Query()

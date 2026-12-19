@@ -1279,3 +1279,85 @@ func TestCertMismatchCheckedBeforeClockDriftAndFutureData(t *testing.T) {
 		t.Fatalf("attacker spoofed report_clock_drift event: %+v err=%v", driftEvents, err)
 	}
 }
+
+func TestNilStoreFailsClosedAcrossAllRoutes(t *testing.T) {
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             nil,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	cases := []struct {
+		name    string
+		method  string
+		path    string
+		body    string
+		headers map[string]string
+	}{
+		{
+			name:   "unsigned ping",
+			method: http.MethodGet,
+			path:   "/ingest/v1/ping?device_id=kid-1",
+			headers: map[string]string{
+				"X-Client-Cert-CN": "cn-1",
+			},
+		},
+		{
+			name:   "signed ping with arbitrary signature",
+			method: http.MethodGet,
+			path:   "/ingest/v1/ping?device_id=kid-1",
+			headers: map[string]string{
+				"X-Client-Cert-CN":     "cn-1",
+				"X-PhoneMon-Device-Id": "kid-1",
+				"X-PhoneMon-Timestamp": "1700000000000",
+				"X-PhoneMon-Seq":       "1",
+				"X-PhoneMon-Signature": "AAAA",
+			},
+		},
+		{
+			name:   "ingest pair",
+			method: http.MethodPost,
+			path:   "/ingest/v1/pair",
+			body:   `{}`,
+			headers: map[string]string{
+				"X-Client-Cert-CN": "cn-1",
+				"Content-Type":     "application/json",
+			},
+		},
+		{
+			name:   "ingest report",
+			method: http.MethodPost,
+			path:   "/ingest/v1/report",
+			body:   `{}`,
+			headers: map[string]string{
+				"X-Client-Cert-CN": "cn-1",
+				"Content-Type":     "application/json",
+			},
+		},
+		{name: "devices list", method: http.MethodGet, path: "/api/v1/devices"},
+		{name: "devices rename", method: http.MethodPost, path: "/api/v1/devices/rename", body: `{}`, headers: map[string]string{"Content-Type": "application/json"}},
+		{name: "devices profile", method: http.MethodPost, path: "/api/v1/devices/profile", body: `{}`, headers: map[string]string{"Content-Type": "application/json"}},
+		{name: "devices pairing revoke", method: http.MethodDelete, path: "/api/v1/devices/pairing?device_id=kid-1"},
+		{name: "pairing start", method: http.MethodPost, path: "/api/v1/pairing/start"},
+		{name: "unlock start", method: http.MethodPost, path: "/api/v1/unlock/start"},
+		{name: "tamper list", method: http.MethodGet, path: "/api/v1/tamper"},
+		{name: "profiles list", method: http.MethodGet, path: "/api/v1/profiles"},
+		{name: "timeline", method: http.MethodGet, path: "/api/v1/timeline?device_id=kid-1&start_ms=0&end_ms=60000"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(tc.method, tc.path, strings.NewReader(tc.body))
+			for k, v := range tc.headers {
+				req.Header.Set(k, v)
+			}
+			rec := httptest.NewRecorder()
+			h.ServeHTTP(rec, req)
+			if rec.Code != http.StatusServiceUnavailable {
+				t.Fatalf("%s: got status %d (%s), want 503", tc.name, rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
