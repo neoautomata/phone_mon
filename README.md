@@ -30,13 +30,16 @@ PhoneMon runs two components:
 
 ## Security model
 
-Place the Go server behind a reverse proxy such as Nginx or Caddy.
+> [!WARNING]
+> **PhoneMon requires a reverse proxy to operate securely.** `phonemon-server` has no built-in TLS, client-certificate checks, or dashboard user login on `/` or `/api/v1/*`. Never expose `phonemon-server` directly to the public internet or an untrusted network.
 
-1. Expose only `/ingest/v1/` (or your configured `-ingest-prefix`) to the public internet.
-1. Require and check a client certificate (mTLS) on `/ingest/v1/`.
-1. Forward the verified certificate subject DN or Common Name (CN) in `X-Client-Cert-CN`.
-1. Restrict `/` and `/api/v1/` to private LAN IP ranges.
-1. Start `phonemon-server` on `127.0.0.1:8080` with `-require-cert-header` enabled (the default).
+Place `phonemon-server` behind a reverse proxy (such as Caddy or Nginx) that enforces every boundary below:
+
+1. **Enforce HTTPS and mTLS on `/ingest/v1` and `/ingest/v1/*`** (or your configured `-ingest-prefix`). Require a client certificate signed by your private CA. Reject requests without a checked certificate (`403`).
+1. **Overwrite `X-Client-Cert-CN` on ingest routes**: Replace (never append) `X-Client-Cert-CN` with the checked certificate subject DN or Common Name (CN) so clients cannot spoof identity headers.
+1. **Authenticate `/` and `/api/v1/*`**: Require user authentication (for example, OAuth2/SSO at the proxy) or restrict those routes to trusted private LAN IPs. Strip `X-Client-Cert-CN` on non-ingest routes.
+1. **Isolate the upstream server port**: Bind `phonemon-server` to `127.0.0.1:8080` (default), or restrict port `8080` access strictly to the reverse proxy. Otherwise, callers can bypass proxy authentication or forge `X-Client-Cert-CN`.
+1. **Keep fail-closed defaults enabled**: Run `phonemon-server` with `-require-cert-header=true` and `-require-device-sig=true` (both default to `true`).
 
 The server enforces eight core protections:
 
