@@ -6,44 +6,44 @@ function requireElement(id) {
     }
     return el;
 }
-const deviceSelect = requireElement('deviceSelect');
-const prevDayBtn = requireElement('prevDayBtn');
-const dateInput = requireElement('dateInput');
-const nextDayBtn = requireElement('nextDayBtn');
-const todayBtn = requireElement('todayBtn');
-const rangeSelect = requireElement('rangeSelect');
-const bucketSelect = requireElement('bucketSelect');
-const autoRefreshSelect = document.getElementById('autoRefreshSelect');
-const refreshBtn = requireElement('refreshBtn');
-const settingsBtn = requireElement('settingsBtn');
-const backToDashboardBtn = requireElement('backToDashboardBtn');
-const dashboardControls = requireElement('dashboardControls');
-const dashboardView = requireElement('dashboardView');
-const settingsView = requireElement('settingsView');
-const errorBanner = requireElement('errorBanner');
-const profileIdInput = requireElement('profileIdInput');
-const profileNameInput = requireElement('profileNameInput');
-const saveProfileBtn = requireElement('saveProfileBtn');
-const pairIngestUrlInput = document.getElementById('pairIngestUrlInput');
-const pairDeviceIdInput = requireElement('pairDeviceIdInput');
-const pairDeviceLabelInput = document.getElementById('pairDeviceLabelInput');
-const pairIntervalInput = document.getElementById('pairIntervalInput');
-const pairWifiOnlyInput = document.getElementById('pairWifiOnlyInput');
-const generateTokenBtn = requireElement('generateTokenBtn');
-const generateUnlockBtn = requireElement('generateUnlockBtn');
-const pairingTokenBox = requireElement('pairingTokenBox');
+const deviceSelect = requireElement("deviceSelect");
+const prevDayBtn = requireElement("prevDayBtn");
+const dateInput = requireElement("dateInput");
+const nextDayBtn = requireElement("nextDayBtn");
+const todayBtn = requireElement("todayBtn");
+const rangeSelect = requireElement("rangeSelect");
+const bucketSelect = requireElement("bucketSelect");
+const autoRefreshSelect = document.getElementById("autoRefreshSelect");
+const refreshBtn = requireElement("refreshBtn");
+const settingsBtn = requireElement("settingsBtn");
+const backToDashboardBtn = requireElement("backToDashboardBtn");
+const dashboardControls = requireElement("dashboardControls");
+const dashboardView = requireElement("dashboardView");
+const settingsView = requireElement("settingsView");
+const errorBanner = requireElement("errorBanner");
+const profileIdInput = requireElement("profileIdInput");
+const profileNameInput = requireElement("profileNameInput");
+const saveProfileBtn = requireElement("saveProfileBtn");
+const pairIngestUrlInput = document.getElementById("pairIngestUrlInput");
+const pairDeviceIdInput = requireElement("pairDeviceIdInput");
+const pairDeviceLabelInput = document.getElementById("pairDeviceLabelInput");
+const pairIntervalInput = document.getElementById("pairIntervalInput");
+const pairWifiOnlyInput = document.getElementById("pairWifiOnlyInput");
+const generateTokenBtn = requireElement("generateTokenBtn");
+const generateUnlockBtn = requireElement("generateUnlockBtn");
+const pairingTokenBox = requireElement("pairingTokenBox");
 function requireHelpers() {
     if (!window.PhoneMonHelpers) {
-        throw new Error('Missing required PhoneMonHelpers module');
+        throw new Error("Missing required PhoneMonHelpers module");
     }
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl } = H;
+const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
-let tamperError = '';
+let tamperError = "";
 let directoryReqId = 0;
 let timelineAbort = null;
 let autoRefreshTimer = null;
@@ -51,7 +51,7 @@ let pendingPeriodNav = null;
 let activePeriodStepFn = null;
 let activePeriodHold = null;
 function prefersReducedMotion() {
-    return Boolean(window.matchMedia && window.matchMedia('(prefers-reduced-motion: reduce)').matches);
+    return Boolean(window.matchMedia?.("(prefers-reduced-motion: reduce)").matches);
 }
 function stopPeriodHold() {
     if (!activePeriodHold)
@@ -67,16 +67,18 @@ function stopPeriodHold() {
 function schedulePeriodHoldInterval() {
     if (!activePeriodHold)
         return;
-    const timing = getHoldRepeatTiming('period', prefersReducedMotion());
+    const timing = getHoldRepeatTiming("period", prefersReducedMotion());
     activePeriodHold.intervalTimer = window.setInterval(() => {
-        if (!activePeriodHold || activePeriodHold.waitingForLoad || !activePeriodStepFn) {
+        if (!activePeriodHold ||
+            activePeriodHold.waitingForLoad ||
+            !activePeriodStepFn) {
             return;
         }
         const outcome = activePeriodStepFn(activePeriodHold.dir);
-        if (outcome === 'stopped') {
+        if (outcome === "stopped") {
             stopPeriodHold();
         }
-        else if (outcome === 'loading') {
+        else if (outcome === "loading") {
             activePeriodHold.waitingForLoad = true;
         }
     }, timing.repeatIntervalMs);
@@ -86,16 +88,16 @@ function startPeriodHold(dir, viaKeyboard) {
     if (!activePeriodStepFn)
         return;
     const firstOutcome = activePeriodStepFn(dir);
-    if (firstOutcome === 'stopped') {
+    if (firstOutcome === "stopped") {
         return;
     }
-    const timing = getHoldRepeatTiming('period', prefersReducedMotion());
+    const timing = getHoldRepeatTiming("period", prefersReducedMotion());
     activePeriodHold = {
         dir,
         viaKeyboard,
-        waitingForLoad: firstOutcome === 'loading',
+        waitingForLoad: firstOutcome === "loading",
         delayTimer: null,
-        intervalTimer: null
+        intervalTimer: null,
     };
     activePeriodHold.delayTimer = window.setTimeout(() => {
         if (!activePeriodHold)
@@ -103,22 +105,22 @@ function startPeriodHold(dir, viaKeyboard) {
         activePeriodHold.delayTimer = null;
         if (!activePeriodHold.waitingForLoad && activePeriodStepFn) {
             const nextOutcome = activePeriodStepFn(activePeriodHold.dir);
-            if (nextOutcome === 'stopped') {
+            if (nextOutcome === "stopped") {
                 stopPeriodHold();
                 return;
             }
-            if (nextOutcome === 'loading') {
+            if (nextOutcome === "loading") {
                 activePeriodHold.waitingForLoad = true;
             }
         }
         schedulePeriodHoldInterval();
     }, timing.initialDelayMs);
 }
-window.addEventListener('pointerup', stopPeriodHold);
-window.addEventListener('pointercancel', stopPeriodHold);
-window.addEventListener('blur', stopPeriodHold);
-window.addEventListener('keyup', (ev) => {
-    if (activePeriodHold?.viaKeyboard && (ev.key === 'Enter' || ev.key === ' ')) {
+window.addEventListener("pointerup", stopPeriodHold);
+window.addEventListener("pointercancel", stopPeriodHold);
+window.addEventListener("blur", stopPeriodHold);
+window.addEventListener("keyup", (ev) => {
+    if (activePeriodHold?.viaKeyboard && (ev.key === "Enter" || ev.key === " ")) {
         stopPeriodHold();
     }
 });
@@ -143,7 +145,7 @@ function bindDayHoldButton(button, stepFn) {
         if (button.disabled || !stepFn()) {
             return;
         }
-        const timing = getHoldRepeatTiming('day', prefersReducedMotion());
+        const timing = getHoldRepeatTiming("day", prefersReducedMotion());
         delayTimer = window.setTimeout(() => {
             delayTimer = null;
             if (button.disabled || !stepFn()) {
@@ -157,16 +159,16 @@ function bindDayHoldButton(button, stepFn) {
             }, timing.repeatIntervalMs);
         }, timing.initialDelayMs);
     };
-    button.addEventListener('pointerdown', (ev) => {
-        if (ev.pointerType === 'mouse' && ev.button !== 0)
+    button.addEventListener("pointerdown", (ev) => {
+        if (ev.pointerType === "mouse" && ev.button !== 0)
             return;
         if (button.disabled)
             return;
         suppressNextClick = true;
         start();
     });
-    button.addEventListener('pointerleave', stop);
-    button.addEventListener('click', () => {
+    button.addEventListener("pointerleave", stop);
+    button.addEventListener("click", () => {
         if (suppressNextClick) {
             suppressNextClick = false;
             return;
@@ -175,8 +177,8 @@ function bindDayHoldButton(button, stepFn) {
             stepFn();
         }
     });
-    button.addEventListener('keydown', (ev) => {
-        if (ev.key !== 'Enter' && ev.key !== ' ')
+    button.addEventListener("keydown", (ev) => {
+        if (ev.key !== "Enter" && ev.key !== " ")
             return;
         ev.preventDefault();
         if (ev.repeat || keyboardHeld)
@@ -184,34 +186,34 @@ function bindDayHoldButton(button, stepFn) {
         keyboardHeld = true;
         start();
     });
-    button.addEventListener('keyup', (ev) => {
-        if (ev.key === 'Enter' || ev.key === ' ') {
+    button.addEventListener("keyup", (ev) => {
+        if (ev.key === "Enter" || ev.key === " ") {
             stop();
         }
     });
-    button.addEventListener('blur', stop);
-    window.addEventListener('pointerup', stop);
-    window.addEventListener('pointercancel', stop);
-    window.addEventListener('blur', stop);
+    button.addEventListener("blur", stop);
+    window.addEventListener("pointerup", stop);
+    window.addEventListener("pointercancel", stop);
+    window.addEventListener("blur", stop);
 }
-const DEFAULT_BUCKET_DETAIL = 'Select a time block to inspect apps for that window.';
+const DEFAULT_BUCKET_DETAIL = "Select a time block to inspect apps for that window.";
 const MIN_AUTO_REFRESH_MIN = 5;
 const MAX_AUTO_REFRESH_MIN = 480;
 const DEFAULT_AUTO_REFRESH_MIN = 15;
-const PREF_AUTO_REFRESH_MIN = 'phonemon_auto_refresh_min';
-const PREF_BUCKET_MINUTES = 'phonemon_bucket_minutes';
-const PREF_RANGE_DAYS = 'phonemon_range_days';
-const PREF_SELECTED_TARGET = 'phonemon_selected_target';
-const PREF_PAIR_INGEST_URL = 'phonemon_pair_ingest_url';
-const PREF_PAIR_INTERVAL_MIN = 'phonemon_pair_interval_min';
-const PREF_PAIR_WIFI_ONLY = 'phonemon_pair_wifi_only';
+const PREF_AUTO_REFRESH_MIN = "phonemon_auto_refresh_min";
+const PREF_BUCKET_MINUTES = "phonemon_bucket_minutes";
+const PREF_RANGE_DAYS = "phonemon_range_days";
+const PREF_SELECTED_TARGET = "phonemon_selected_target";
+const PREF_PAIR_INGEST_URL = "phonemon_pair_ingest_url";
+const PREF_PAIR_INTERVAL_MIN = "phonemon_pair_interval_min";
+const PREF_PAIR_WIFI_ONLY = "phonemon_pair_wifi_only";
 function readPref(key) {
     try {
-        return (localStorage.getItem(key) ?? '').trim();
+        return (localStorage.getItem(key) ?? "").trim();
     }
     catch {
         // Ignore storage errors in restricted browsers.
-        return '';
+        return "";
     }
 }
 function writePref(key, value) {
@@ -231,7 +233,9 @@ function removePref(key) {
     }
 }
 function defaultIngestUrl() {
-    return window.location.host ? `https://${window.location.host}/ingest/v1` : '';
+    return window.location.host
+        ? `https://${window.location.host}/ingest/v1`
+        : "";
 }
 function persistPairIngestUrl(rawUrl) {
     const toStore = shouldPersistPairIngestUrl(rawUrl, defaultIngestUrl());
@@ -242,7 +246,7 @@ function persistPairIngestUrl(rawUrl) {
     writePref(PREF_PAIR_INGEST_URL, toStore);
 }
 function pad(n) {
-    return String(n).padStart(2, '0');
+    return String(n).padStart(2, "0");
 }
 function todayLocalISO() {
     const d = new Date();
@@ -254,7 +258,7 @@ function fmtClock(ms) {
 }
 function fmtShortDate(ms) {
     const d = new Date(ms);
-    return d.toLocaleDateString(undefined, { month: 'short', day: 'numeric' });
+    return d.toLocaleDateString(undefined, { month: "short", day: "numeric" });
 }
 function fmtDateTime(ms, includeDate) {
     return includeDate ? `${fmtShortDate(ms)} ${fmtClock(ms)}` : fmtClock(ms);
@@ -264,9 +268,10 @@ function syncDayNavButtons() {
     dateInput.max = today;
     const atOrPastToday = !dateInput.value || dateInput.value >= today;
     nextDayBtn.disabled = atOrPastToday;
-    nextDayBtn.title = atOrPastToday ? 'Already on today' : 'Next day';
+    nextDayBtn.title = atOrPastToday ? "Already on today" : "Next day";
     todayBtn.disabled = dateInput.value === today;
-    todayBtn.title = dateInput.value === today ? 'Already on today' : 'Jump to today';
+    todayBtn.title =
+        dateInput.value === today ? "Already on today" : "Jump to today";
 }
 function showError(msg) {
     errorBanner.textContent = msg;
@@ -278,17 +283,17 @@ function syncErrorBanner() {
         showError(tamperError);
         return;
     }
-    errorBanner.textContent = '';
+    errorBanner.textContent = "";
     errorBanner.hidden = true;
 }
 function parseSelection(val) {
     if (!val)
         return null;
-    if (val.startsWith('profile:')) {
-        return { kind: 'profile', id: val.slice('profile:'.length) };
+    if (val.startsWith("profile:")) {
+        return { kind: "profile", id: val.slice("profile:".length) };
     }
-    if (val.startsWith('device:')) {
-        return { kind: 'device', id: val.slice('device:'.length) };
+    if (val.startsWith("device:")) {
+        return { kind: "device", id: val.slice("device:".length) };
     }
     return null;
 }
@@ -305,9 +310,9 @@ async function loadDirectory() {
     const reqId = ++directoryReqId;
     try {
         const [devRes, profRes, tamperRes] = await Promise.all([
-            fetch('/api/v1/devices'),
-            fetch('/api/v1/profiles'),
-            fetch('/api/v1/tamper?limit=500')
+            fetch("/api/v1/devices"),
+            fetch("/api/v1/profiles"),
+            fetch("/api/v1/tamper?limit=500"),
         ]);
         if (reqId !== directoryReqId)
             return;
@@ -330,7 +335,7 @@ async function loadDirectory() {
             tamperData = (await tamperRes.json());
             if (reqId !== directoryReqId)
                 return;
-            tamperError = '';
+            tamperError = "";
         }
         else {
             tamperError = `The dashboard failed to load tamper alerts (HTTP ${tamperRes.status}).`;
@@ -340,13 +345,13 @@ async function loadDirectory() {
         profilesCache = profData.profiles ?? [];
         tamperCache = tamperData.events ?? [];
         const prev = deviceSelect.value || readPref(PREF_SELECTED_TARGET);
-        deviceSelect.innerHTML = '';
+        deviceSelect.innerHTML = "";
         const validValues = new Set();
         if (profilesCache.length > 0) {
-            const group = document.createElement('optgroup');
-            group.label = 'Profiles (Combined)';
+            const group = document.createElement("optgroup");
+            group.label = "Profiles (Combined)";
             for (const p of profilesCache) {
-                const opt = document.createElement('option');
+                const opt = document.createElement("option");
                 const val = `profile:${p.profile_id}`;
                 const count = (p.devices ?? []).length;
                 opt.value = val;
@@ -357,10 +362,10 @@ async function loadDirectory() {
             deviceSelect.appendChild(group);
         }
         if (devicesCache.length > 0) {
-            const group = document.createElement('optgroup');
-            group.label = 'Devices';
+            const group = document.createElement("optgroup");
+            group.label = "Devices";
             for (const d of devicesCache) {
-                const opt = document.createElement('option');
+                const opt = document.createElement("option");
                 const val = `device:${d.device_id}`;
                 opt.value = val;
                 opt.textContent = `${d.device_label || d.device_id} (${d.device_id})`;
@@ -370,9 +375,9 @@ async function loadDirectory() {
             deviceSelect.appendChild(group);
         }
         if (validValues.size === 0) {
-            const opt = document.createElement('option');
-            opt.value = '';
-            opt.textContent = 'No profiles or devices available';
+            const opt = document.createElement("option");
+            opt.value = "";
+            opt.textContent = "No profiles or devices available";
             deviceSelect.appendChild(opt);
             renderHealthForSelection(null);
         }
@@ -388,19 +393,19 @@ async function loadDirectory() {
     catch {
         if (reqId !== directoryReqId)
             return;
-        showError('The dashboard failed to load devices and profiles. Check the server connection.');
+        showError("The dashboard failed to load devices and profiles. Check the server connection.");
     }
 }
 function renderHealthForSelection(sel) {
-    const el = requireElement('healthBar');
+    const el = requireElement("healthBar");
     if (!sel) {
-        el.textContent = 'No devices send reports yet.';
+        el.textContent = "No devices send reports yet.";
         return;
     }
-    if (sel.kind === 'profile') {
+    if (sel.kind === "profile") {
         const prof = profilesCache.find((p) => p.profile_id === sel.id);
         if (!prof) {
-            el.textContent = 'Selected profile does not exist.';
+            el.textContent = "Selected profile does not exist.";
             return;
         }
         const devs = prof.devices ?? [];
@@ -413,85 +418,87 @@ function renderHealthForSelection(sel) {
         const seenText = formatLastSeenText(agg.newestMs);
         const allOk = (fn) => devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
         const permPill = (ok, label) => {
-            const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
-            const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
-            return `<span class="pill ${cls}"${title}>${label}: ${ok ? 'ALL OK' : 'CHECK'}</span>`;
+            const cls = !ok ? "warn" : freshness === "warn" ? "stale" : "ok";
+            const title = ok && freshness === "warn" ? ' title="Status may be out of date"' : "";
+            return `<span class="pill ${cls}"${title}>${label}: ${ok ? "ALL OK" : "CHECK"}</span>`;
         };
         let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) ` +
             `<span class="pill ${freshness}">Latest report: ${escapeHtml(seenText)}</span>`;
         if (agg.overdueCount > 0) {
-            html += `<span class="pill warn">${agg.overdueCount} ${agg.overdueCount === 1 ? 'device' : 'devices'} overdue</span>`;
+            html += `<span class="pill warn">${agg.overdueCount} ${agg.overdueCount === 1 ? "device" : "devices"} overdue</span>`;
         }
         if (agg.staleCount > 0) {
-            html += `<span class="pill stale">${agg.staleCount} ${agg.staleCount === 1 ? 'device' : 'devices'} stale</span>`;
+            html += `<span class="pill stale">${agg.staleCount} ${agg.staleCount === 1 ? "device" : "devices"} stale</span>`;
         }
         if (agg.unpairedCount > 0) {
             html += `<span class="pill warn">${agg.unpairedCount} unpaired</span>`;
         }
-        html += permPill(allOk((h) => h.usage_access_granted), 'Usage');
-        html += permPill(allOk((h) => h.notification_access_granted), 'Notifications');
-        html += permPill(allOk((h) => h.accessibility_enabled), 'Accessibility/PiP');
-        html += permPill(allOk((h) => h.battery_opt_ignored), 'No Battery Opt');
+        html += permPill(allOk((h) => h.usage_access_granted), "Usage");
+        html += permPill(allOk((h) => h.notification_access_granted), "Notifications");
+        html += permPill(allOk((h) => h.accessibility_enabled), "Accessibility/PiP");
+        html += permPill(allOk((h) => h.battery_opt_ignored), "No Battery Opt");
         el.innerHTML = html;
         return;
     }
     const dev = devicesCache.find((d) => d.device_id === sel.id);
     if (!dev) {
-        el.textContent = 'No devices send reports yet.';
+        el.textContent = "No devices send reports yet.";
         return;
     }
     const hb = dev.latest_heartbeat;
     const freshness = classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
     const seenText = formatLastSeenText(dev.last_seen_ms);
     const permPill = (ok, label) => {
-        const cls = !ok ? 'warn' : freshness === 'warn' ? 'stale' : 'ok';
-        const title = ok && freshness === 'warn' ? ' title="Status may be out of date"' : '';
-        return `<span class="pill ${cls}"${title}>${label}: ${ok ? 'OK' : 'OFF'}</span>`;
+        const cls = !ok ? "warn" : freshness === "warn" ? "stale" : "ok";
+        const title = ok && freshness === "warn" ? ' title="Status may be out of date"' : "";
+        return `<span class="pill ${cls}"${title}>${label}: ${ok ? "OK" : "OFF"}</span>`;
     };
     let html = `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
     if (dev.client_cert_cn) {
         html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
     }
     if (dev.paired) {
-        const keyLabel = dev.hardware_backed ? 'HW Key' : 'Key';
-        html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint ?? '')})</span>`;
+        const keyLabel = dev.hardware_backed ? "HW Key" : "Key";
+        html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint ?? "")})</span>`;
     }
     else {
         html += '<span class="pill warn">Unpaired</span>';
     }
     if (hb) {
-        html += permPill(hb.usage_access_granted, 'Usage');
-        html += permPill(hb.notification_access_granted, 'Notifications');
-        html += permPill(hb.accessibility_enabled, 'Accessibility/PiP');
-        html += permPill(hb.battery_opt_ignored, 'No Battery Opt');
+        html += permPill(hb.usage_access_granted, "Usage");
+        html += permPill(hb.notification_access_granted, "Notifications");
+        html += permPill(hb.accessibility_enabled, "Accessibility/PiP");
+        html += permPill(hb.battery_opt_ignored, "No Battery Opt");
         html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
     }
     el.innerHTML = html;
 }
 function renderProfileManager() {
-    const profWrap = requireElement('profileListWrap');
+    const profWrap = requireElement("profileListWrap");
     if (profilesCache.length === 0) {
-        profWrap.innerHTML = '<div class="empty">Create a profile to group multiple devices.</div>';
+        profWrap.innerHTML =
+            '<div class="empty">Create a profile to group multiple devices.</div>';
     }
     else {
-        const table = document.createElement('table');
-        table.innerHTML = '<thead><tr><th>Name</th><th>ID</th><th>Devices</th><th>Action</th></tr></thead>';
-        const tbody = document.createElement('tbody');
+        const table = document.createElement("table");
+        table.innerHTML =
+            "<thead><tr><th>Name</th><th>ID</th><th>Devices</th><th>Action</th></tr></thead>";
+        const tbody = document.createElement("tbody");
         for (const p of profilesCache) {
-            const tr = document.createElement('tr');
-            const tdName = document.createElement('td');
+            const tr = document.createElement("tr");
+            const tdName = document.createElement("td");
             tdName.textContent = p.display_name;
-            const tdId = document.createElement('td');
-            tdId.className = 'mono';
+            const tdId = document.createElement("td");
+            tdId.className = "mono";
             tdId.textContent = p.profile_id;
-            const tdCount = document.createElement('td');
+            const tdCount = document.createElement("td");
             tdCount.textContent = String((p.devices ?? []).length);
-            const tdAct = document.createElement('td');
-            const btn = document.createElement('button');
-            btn.type = 'button';
-            btn.className = 'btn-danger';
-            btn.textContent = 'Delete';
-            btn.addEventListener('click', () => {
+            const tdAct = document.createElement("td");
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "btn-danger";
+            btn.textContent = "Delete";
+            btn.addEventListener("click", () => {
                 void deleteProfile(p.profile_id);
             });
             tdAct.appendChild(btn);
@@ -499,36 +506,37 @@ function renderProfileManager() {
             tbody.appendChild(tr);
         }
         table.appendChild(tbody);
-        profWrap.innerHTML = '';
+        profWrap.innerHTML = "";
         profWrap.appendChild(table);
     }
-    const devWrap = requireElement('deviceAssignWrap');
+    const devWrap = requireElement("deviceAssignWrap");
     if (devicesCache.length === 0) {
-        devWrap.innerHTML = '<div class="empty">No devices available for assignment.</div>';
+        devWrap.innerHTML =
+            '<div class="empty">No devices available for assignment.</div>';
         return;
     }
-    const table = document.createElement('table');
-    table.innerHTML = '<thead><tr><th>Device</th><th>Profile</th></tr></thead>';
-    const tbody = document.createElement('tbody');
+    const table = document.createElement("table");
+    table.innerHTML = "<thead><tr><th>Device</th><th>Profile</th></tr></thead>";
+    const tbody = document.createElement("tbody");
     for (const d of devicesCache) {
-        const tr = document.createElement('tr');
-        const tdDev = document.createElement('td');
+        const tr = document.createElement("tr");
+        const tdDev = document.createElement("td");
         tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>`;
-        const tdSel = document.createElement('td');
-        const sel = document.createElement('select');
-        sel.setAttribute('aria-label', `Profile for ${d.device_id}`);
-        const emptyOpt = document.createElement('option');
-        emptyOpt.value = '';
-        emptyOpt.textContent = 'Unassigned';
+        const tdSel = document.createElement("td");
+        const sel = document.createElement("select");
+        sel.setAttribute("aria-label", `Profile for ${d.device_id}`);
+        const emptyOpt = document.createElement("option");
+        emptyOpt.value = "";
+        emptyOpt.textContent = "Unassigned";
         sel.appendChild(emptyOpt);
         for (const p of profilesCache) {
-            const opt = document.createElement('option');
+            const opt = document.createElement("option");
             opt.value = p.profile_id;
             opt.textContent = p.display_name;
             sel.appendChild(opt);
         }
-        sel.value = d.profile_id ?? '';
-        sel.addEventListener('change', () => {
+        sel.value = d.profile_id ?? "";
+        sel.addEventListener("change", () => {
             void assignDeviceProfile(d.device_id, sel.value);
         });
         tdSel.appendChild(sel);
@@ -536,61 +544,62 @@ function renderProfileManager() {
         tbody.appendChild(tr);
     }
     table.appendChild(tbody);
-    devWrap.innerHTML = '';
+    devWrap.innerHTML = "";
     devWrap.appendChild(table);
 }
 function renderPairingAndTamper() {
-    const keysWrap = requireElement('pairedKeysWrap');
+    const keysWrap = requireElement("pairedKeysWrap");
     if (devicesCache.length === 0) {
         keysWrap.innerHTML = '<div class="empty">No devices registered yet.</div>';
     }
     else {
-        const table = document.createElement('table');
-        table.innerHTML = '<thead><tr><th>Device</th><th>Key</th><th>Seq</th><th>Action</th></tr></thead>';
-        const tbody = document.createElement('tbody');
+        const table = document.createElement("table");
+        table.innerHTML =
+            "<thead><tr><th>Device</th><th>Key</th><th>Seq</th><th>Action</th></tr></thead>";
+        const tbody = document.createElement("tbody");
         for (const d of devicesCache) {
-            const tr = document.createElement('tr');
-            const tdDev = document.createElement('td');
+            const tr = document.createElement("tr");
+            const tdDev = document.createElement("td");
             tdDev.textContent = d.device_label || d.device_id;
-            const tdKey = document.createElement('td');
-            tdKey.className = 'mono';
+            const tdKey = document.createElement("td");
+            tdKey.className = "mono";
             tdKey.textContent = d.paired
-                ? `${d.hardware_backed ? 'HW' : 'SW'} ${d.key_fingerprint ?? ''}`
-                : 'Unpaired';
-            const tdSeq = document.createElement('td');
-            tdSeq.textContent = d.paired ? String(d.last_seq ?? 0) : '-';
-            const tdAct = document.createElement('td');
-            const renameBtn = document.createElement('button');
-            renameBtn.type = 'button';
-            renameBtn.className = 'btn-inline-gap';
-            renameBtn.textContent = 'Rename';
-            renameBtn.addEventListener('click', () => {
+                ? `${d.hardware_backed ? "HW" : "SW"} ${d.key_fingerprint ?? ""}`
+                : "Unpaired";
+            const tdSeq = document.createElement("td");
+            tdSeq.textContent = d.paired ? String(d.last_seq ?? 0) : "-";
+            const tdAct = document.createElement("td");
+            const renameBtn = document.createElement("button");
+            renameBtn.type = "button";
+            renameBtn.className = "btn-inline-gap";
+            renameBtn.textContent = "Rename";
+            renameBtn.addEventListener("click", () => {
                 void promptRenameDevice(d.device_id, d.device_label || d.device_id);
             });
             tdAct.appendChild(renameBtn);
             if (d.paired) {
-                const unlockBtn = document.createElement('button');
-                unlockBtn.type = 'button';
-                unlockBtn.className = 'btn-inline-gap';
-                unlockBtn.textContent = 'Unlock QR';
-                unlockBtn.addEventListener('click', () => {
+                const unlockBtn = document.createElement("button");
+                unlockBtn.type = "button";
+                unlockBtn.className = "btn-inline-gap";
+                unlockBtn.textContent = "Unlock QR";
+                unlockBtn.addEventListener("click", () => {
                     void generateUnlockQr(d.device_id);
                 });
                 tdAct.appendChild(unlockBtn);
-                const unpairBtn = document.createElement('button');
-                unpairBtn.type = 'button';
-                unpairBtn.className = 'btn-inline-gap btn-danger';
-                unpairBtn.textContent = 'Unpair';
-                unpairBtn.addEventListener('click', () => {
+                const unpairBtn = document.createElement("button");
+                unpairBtn.type = "button";
+                unpairBtn.className = "btn-inline-gap btn-danger";
+                unpairBtn.textContent = "Unpair";
+                unpairBtn.addEventListener("click", () => {
                     void revokeDevicePairing(d.device_id);
                 });
                 tdAct.appendChild(unpairBtn);
             }
-            const deleteBtn = document.createElement('button');
-            deleteBtn.type = 'button';
-            deleteBtn.className = 'btn-danger';
-            deleteBtn.textContent = 'Delete';
-            deleteBtn.addEventListener('click', () => {
+            const deleteBtn = document.createElement("button");
+            deleteBtn.type = "button";
+            deleteBtn.className = "btn-danger";
+            deleteBtn.textContent = "Delete";
+            deleteBtn.addEventListener("click", () => {
                 void confirmDeleteDevice(d.device_id, d.device_label || d.device_id);
             });
             tdAct.appendChild(deleteBtn);
@@ -598,69 +607,81 @@ function renderPairingAndTamper() {
             tbody.appendChild(tr);
         }
         table.appendChild(tbody);
-        keysWrap.innerHTML = '';
+        keysWrap.innerHTML = "";
         keysWrap.appendChild(table);
     }
-    const tamperBadge = document.getElementById('tamperCountBadge');
+    const tamperBadge = document.getElementById("tamperCountBadge");
     if (tamperBadge) {
         if (tamperCache.length > 0) {
-            tamperBadge.textContent = `${tamperCache.length} ${tamperCache.length === 1 ? 'alert' : 'alerts'}`;
+            tamperBadge.textContent = `${tamperCache.length} ${tamperCache.length === 1 ? "alert" : "alerts"}`;
             tamperBadge.hidden = false;
         }
         else {
-            tamperBadge.textContent = '';
+            tamperBadge.textContent = "";
             tamperBadge.hidden = true;
         }
     }
-    const tamperWrap = requireElement('tamperEventsWrap');
+    const tamperWrap = requireElement("tamperEventsWrap");
     if (tamperError) {
         tamperWrap.innerHTML = `<div class="empty">${escapeHtml(tamperError)}</div>`;
         return;
     }
     if (tamperCache.length === 0) {
-        tamperWrap.innerHTML = '<div class="empty">The server has recorded no security alerts.</div>';
+        tamperWrap.innerHTML =
+            '<div class="empty">The server has recorded no security alerts.</div>';
         return;
     }
     const deviceLabelById = new Map();
     for (const d of devicesCache) {
         deviceLabelById.set(d.device_id, d.device_label || d.device_id);
     }
-    renderTable('tamperEventsWrap', tamperCache, ['Time', 'Device', 'Event', 'Details'], (ev) => {
+    renderTable("tamperEventsWrap", tamperCache, ["Time", "Device", "Event", "Details"], (ev) => {
         const label = deviceLabelById.get(ev.device_id);
         const deviceCell = label && label !== ev.device_id
             ? `<div class="app-title">${escapeHtml(label)}</div><div class="app-pkg">${escapeHtml(ev.device_id)}</div>`
-            : `<span class="mono">${escapeHtml(ev.device_id || 'unknown')}</span>`;
+            : `<span class="mono">${escapeHtml(ev.device_id || "unknown")}</span>`;
         return [
             fmtIsoDateTime(ev.timestamp_ms),
             deviceCell,
             `<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
-            escapeHtml(ev.details || 'No details recorded.')
+            escapeHtml(ev.details || "No details recorded."),
         ];
     });
     if (tamperCache.length >= 500) {
-        const notice = document.createElement('div');
-        notice.className = 'metric-sub';
-        notice.textContent = 'Showing the 500 most recent security alerts.';
+        const notice = document.createElement("div");
+        notice.className = "metric-sub";
+        notice.textContent = "Showing the 500 most recent security alerts.";
         tamperWrap.appendChild(notice);
     }
 }
 async function generatePairingToken() {
     const deviceId = pairDeviceIdInput.value.trim();
-    const ingestUrl = pairIngestUrlInput ? pairIngestUrlInput.value.trim().replace(/\/+$/, '') : '';
-    const deviceLabel = pairDeviceLabelInput ? pairDeviceLabelInput.value.trim() : '';
-    const rawInterval = pairIntervalInput ? parseInt(pairIntervalInput.value, 10) : 15;
-    const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440 ? rawInterval : 15;
-    const wifiOnly = pairWifiOnlyInput ? Boolean(pairWifiOnlyInput.checked) : true;
+    const ingestUrl = pairIngestUrlInput
+        ? pairIngestUrlInput.value.trim().replace(/\/+$/, "")
+        : "";
+    const deviceLabel = pairDeviceLabelInput
+        ? pairDeviceLabelInput.value.trim()
+        : "";
+    const rawInterval = pairIntervalInput
+        ? parseInt(pairIntervalInput.value, 10)
+        : 15;
+    const interval = Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440
+        ? rawInterval
+        : 15;
+    const wifiOnly = pairWifiOnlyInput
+        ? Boolean(pairWifiOnlyInput.checked)
+        : true;
     persistPairIngestUrl(ingestUrl);
     try {
-        const res = await fetch('/api/v1/pairing/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device_id: deviceId })
+        const res = await fetch("/api/v1/pairing/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_id: deviceId }),
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to generate a pairing token (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to generate a pairing token (HTTP ${res.status}).`);
             return;
         }
         const data = (await res.json());
@@ -676,15 +697,16 @@ async function generatePairingToken() {
         if (deviceLabel) {
             qrUri += `&label=${encodeURIComponent(deviceLabel)}`;
         }
-        qrUri += `&interval=${interval}&wifi=${wifiOnly ? '1' : '0'}`;
-        let qrSvg = '';
-        let qrWarning = '';
+        qrUri += `&interval=${interval}&wifi=${wifiOnly ? "1" : "0"}`;
+        let qrSvg = "";
+        let qrWarning = "";
         if (window.PhoneMonQR) {
             try {
                 qrSvg = window.PhoneMonQR.renderSvg(qrUri, 212);
             }
             catch {
-                qrWarning = 'The pairing payload exceeds QR capacity. Use the manual token below.';
+                qrWarning =
+                    "The pairing payload exceeds QR capacity. Use the manual token below.";
             }
         }
         const encodedSummary = [
@@ -692,10 +714,14 @@ async function generatePairingToken() {
             data.device_id ? `ID: ${escapeHtml(data.device_id)}` : null,
             deviceLabel ? `Name: ${escapeHtml(deviceLabel)}` : null,
             `Interval: ${interval}m`,
-            wifiOnly ? 'Wi-Fi only' : 'Any network'
-        ].filter((part) => part !== null).join(' • ');
-        const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
-        const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
+            wifiOnly ? "Wi-Fi only" : "Any network",
+        ]
+            .filter((part) => part !== null)
+            .join(" • ");
+        const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : "";
+        const qrWarningHtml = qrWarning
+            ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>`
+            : "";
         pairingTokenBox.innerHTML =
             qrBlock +
                 `<div class="token-meta">` +
@@ -708,40 +734,45 @@ async function generatePairingToken() {
         pairingTokenBox.hidden = false;
     }
     catch {
-        showError('The dashboard failed to generate a pairing token.');
+        showError("The dashboard failed to generate a pairing token.");
     }
 }
 async function generateUnlockQr(explicitDeviceId) {
-    const deviceId = typeof explicitDeviceId === 'string'
+    const deviceId = typeof explicitDeviceId === "string"
         ? explicitDeviceId.trim()
         : pairDeviceIdInput.value.trim();
     try {
-        const res = await fetch('/api/v1/unlock/start', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device_id: deviceId })
+        const res = await fetch("/api/v1/unlock/start", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_id: deviceId }),
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to generate an unlock QR code (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to generate an unlock QR code (HTTP ${res.status}).`);
             return;
         }
         const data = (await res.json());
         syncErrorBanner();
         const exp = new Date(data.expires_at_ms).toLocaleTimeString();
-        const scope = data.device_id ? `device ${escapeHtml(data.device_id)}` : 'any paired device';
-        let qrSvg = '';
-        let qrWarning = '';
+        const scope = data.device_id
+            ? `device ${escapeHtml(data.device_id)}`
+            : "any paired device";
+        let qrSvg = "";
+        let qrWarning = "";
         if (window.PhoneMonQR) {
             try {
-                qrSvg = window.PhoneMonQR.renderSvg(data.qr_uri, 212, 'Settings unlock QR code');
+                qrSvg = window.PhoneMonQR.renderSvg(data.qr_uri, 212, "Settings unlock QR code");
             }
             catch {
-                qrWarning = 'The unlock payload exceeds QR capacity.';
+                qrWarning = "The unlock payload exceeds QR capacity.";
             }
         }
-        const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : '';
-        const qrWarningHtml = qrWarning ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>` : '';
+        const qrBlock = qrSvg ? `<div class="qr-frame">${qrSvg}</div>` : "";
+        const qrWarningHtml = qrWarning
+            ? `<p class="token-warning">${escapeHtml(qrWarning)}</p>`
+            : "";
         pairingTokenBox.innerHTML =
             qrBlock +
                 `<div class="token-meta">` +
@@ -752,7 +783,7 @@ async function generateUnlockQr(explicitDeviceId) {
         pairingTokenBox.hidden = false;
     }
     catch {
-        showError('The dashboard failed to generate an unlock QR code.');
+        showError("The dashboard failed to generate an unlock QR code.");
     }
 }
 async function revokeDevicePairing(deviceId) {
@@ -762,7 +793,7 @@ async function revokeDevicePairing(deviceId) {
     }
     try {
         const res = await fetch(`/api/v1/devices/pairing?device_id=${encodeURIComponent(deviceId)}`, {
-            method: 'DELETE'
+            method: "DELETE",
         });
         if (!res.ok) {
             showError(`The dashboard failed to unpair the device (HTTP ${res.status}).`);
@@ -772,7 +803,7 @@ async function revokeDevicePairing(deviceId) {
         await loadDirectory();
     }
     catch {
-        showError('The dashboard failed to unpair the device.');
+        showError("The dashboard failed to unpair the device.");
     }
 }
 async function promptRenameDevice(deviceId, currentLabel) {
@@ -782,25 +813,26 @@ async function promptRenameDevice(deviceId, currentLabel) {
     }
     const trimmed = nextLabel.trim();
     if (!trimmed) {
-        showError('Device name must not be empty.');
+        showError("Device name must not be empty.");
         return;
     }
     try {
-        const res = await fetch('/api/v1/devices/rename', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device_id: deviceId, device_label: trimmed })
+        const res = await fetch("/api/v1/devices/rename", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_id: deviceId, device_label: trimmed }),
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to rename the device (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to rename the device (HTTP ${res.status}).`);
             return;
         }
         syncErrorBanner();
         await loadDirectory();
     }
     catch {
-        showError('The dashboard failed to rename the device.');
+        showError("The dashboard failed to rename the device.");
     }
 }
 async function confirmDeleteDevice(deviceId, label) {
@@ -810,11 +842,12 @@ async function confirmDeleteDevice(deviceId, label) {
     }
     try {
         const res = await fetch(`/api/v1/devices?device_id=${encodeURIComponent(deviceId)}`, {
-            method: 'DELETE'
+            method: "DELETE",
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to delete the device (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to delete the device (HTTP ${res.status}).`);
             return;
         }
         syncErrorBanner();
@@ -822,35 +855,39 @@ async function confirmDeleteDevice(deviceId, label) {
         await loadTimeline();
     }
     catch {
-        showError('The dashboard failed to delete the device.');
+        showError("The dashboard failed to delete the device.");
     }
 }
 async function saveProfile() {
     const profileId = profileIdInput.value.trim();
     const displayName = profileNameInput.value.trim();
     if (!profileId || !displayName) {
-        showError('Enter both a profile ID and a display name.');
+        showError("Enter both a profile ID and a display name.");
         return;
     }
     try {
-        const res = await fetch('/api/v1/profiles', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ profile_id: profileId, display_name: displayName })
+        const res = await fetch("/api/v1/profiles", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                profile_id: profileId,
+                display_name: displayName,
+            }),
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to save the profile (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to save the profile (HTTP ${res.status}).`);
             return;
         }
-        profileIdInput.value = '';
-        profileNameInput.value = '';
+        profileIdInput.value = "";
+        profileNameInput.value = "";
         syncErrorBanner();
         await loadDirectory();
         await loadTimeline();
     }
     catch {
-        showError('The dashboard failed to save the profile.');
+        showError("The dashboard failed to save the profile.");
     }
 }
 async function deleteProfile(profileId) {
@@ -860,7 +897,7 @@ async function deleteProfile(profileId) {
     }
     try {
         const res = await fetch(`/api/v1/profiles?profile_id=${encodeURIComponent(profileId)}`, {
-            method: 'DELETE'
+            method: "DELETE",
         });
         if (!res.ok) {
             showError(`The dashboard failed to delete the profile (HTTP ${res.status}).`);
@@ -871,19 +908,20 @@ async function deleteProfile(profileId) {
         await loadTimeline();
     }
     catch {
-        showError('The dashboard failed to delete the profile.');
+        showError("The dashboard failed to delete the profile.");
     }
 }
 async function assignDeviceProfile(deviceId, profileId) {
     try {
-        const res = await fetch('/api/v1/devices/profile', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ device_id: deviceId, profile_id: profileId })
+        const res = await fetch("/api/v1/devices/profile", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ device_id: deviceId, profile_id: profileId }),
         });
         if (!res.ok) {
             const errBody = await parseErrorBody(res);
-            showError(errBody.error || `The dashboard failed to assign the device (HTTP ${res.status}).`);
+            showError(errBody.error ||
+                `The dashboard failed to assign the device (HTTP ${res.status}).`);
             return;
         }
         syncErrorBanner();
@@ -891,7 +929,7 @@ async function assignDeviceProfile(deviceId, profileId) {
         await loadTimeline();
     }
     catch {
-        showError('The dashboard failed to assign the device.');
+        showError("The dashboard failed to assign the device.");
     }
 }
 async function loadTimeline() {
@@ -912,7 +950,7 @@ async function loadTimeline() {
             timelineAbort.abort();
             timelineAbort = null;
         }
-        showError('Select a valid date to load timeline data.');
+        showError("Select a valid date to load timeline data.");
         return;
     }
     if (timelineAbort) {
@@ -921,7 +959,7 @@ async function loadTimeline() {
     const controller = new AbortController();
     timelineAbort = controller;
     const bucket = bucketSelect.value;
-    const queryKey = sel.kind === 'profile' ? 'profile_id' : 'device_id';
+    const queryKey = sel.kind === "profile" ? "profile_id" : "device_id";
     const url = `/api/v1/timeline?${queryKey}=${encodeURIComponent(sel.id)}` +
         `&start_ms=${range.start}&end_ms=${range.end}&bucket_minutes=${encodeURIComponent(bucket)}`;
     try {
@@ -942,21 +980,21 @@ async function loadTimeline() {
         if (timelineAbort !== controller || controller.signal.aborted) {
             return;
         }
-        if (err instanceof DOMException && err.name === 'AbortError') {
+        if (err instanceof DOMException && err.name === "AbortError") {
             return;
         }
-        showError('The dashboard failed to load timeline data. Check the server connection.');
+        showError("The dashboard failed to load timeline data. Check the server connection.");
     }
 }
 function renderAxisLabels(axis, buckets, multiDay) {
-    axis.innerHTML = '';
+    axis.innerHTML = "";
     const lastBucket = buckets[buckets.length - 1];
     if (!lastBucket) {
         return;
     }
     const ticks = Math.min(multiDay ? 7 : 8, buckets.length);
     for (let i = 0; i <= ticks; i++) {
-        const span = document.createElement('span');
+        const span = document.createElement("span");
         if (i === ticks) {
             const endMs = lastBucket.end_ms;
             span.textContent = multiDay ? fmtShortDate(endMs - 1) : fmtClock(endMs);
@@ -966,57 +1004,63 @@ function renderAxisLabels(axis, buckets, multiDay) {
             const bucket = buckets[idx];
             if (!bucket)
                 continue;
-            span.textContent = multiDay ? fmtShortDate(bucket.start_ms) : fmtClock(bucket.start_ms);
+            span.textContent = multiDay
+                ? fmtShortDate(bucket.start_ms)
+                : fmtClock(bucket.start_ms);
         }
         axis.appendChild(span);
     }
 }
 function clearSummary() {
-    requireElement('metricScreen').textContent = '--';
-    requireElement('metricForeground').textContent = '--';
-    requireElement('foregroundListTotal').textContent = '--';
-    requireElement('metricPip').textContent = '--';
-    requireElement('metricLocked').textContent = '--';
-    requireElement('metricHotspot').textContent = '--';
-    requireElement('metricHealth').textContent = '--';
-    requireElement('timeline').innerHTML = '';
-    requireElement('axisLabels').innerHTML = '';
-    requireElement('bucketDetail').textContent = DEFAULT_BUCKET_DETAIL;
-    requireElement('appTableWrap').innerHTML = '';
-    requireElement('pipTableWrap').innerHTML = '';
-    requireElement('lockedTableWrap').innerHTML = '';
-    requireElement('sessionListWrap').innerHTML = '';
-    requireElement('hotspotTableWrap').innerHTML = '';
+    requireElement("metricScreen").textContent = "--";
+    requireElement("metricForeground").textContent = "--";
+    requireElement("foregroundListTotal").textContent = "--";
+    requireElement("metricPip").textContent = "--";
+    requireElement("metricLocked").textContent = "--";
+    requireElement("metricHotspot").textContent = "--";
+    requireElement("metricHealth").textContent = "--";
+    requireElement("timeline").innerHTML = "";
+    requireElement("axisLabels").innerHTML = "";
+    requireElement("bucketDetail").textContent =
+        DEFAULT_BUCKET_DETAIL;
+    requireElement("appTableWrap").innerHTML = "";
+    requireElement("pipTableWrap").innerHTML = "";
+    requireElement("lockedTableWrap").innerHTML = "";
+    requireElement("sessionListWrap").innerHTML = "";
+    requireElement("mediaSessionsWrap").innerHTML = "";
+    requireElement("hotspotTableWrap").innerHTML = "";
 }
 function renderSummary(data) {
-    requireElement('metricScreen').textContent = fmtDuration(data.total_screen_on_ms);
-    requireElement('metricForeground').textContent = fmtDuration(data.total_foreground_ms);
-    requireElement('foregroundListTotal').textContent = fmtDuration(data.total_foreground_ms);
-    requireElement('metricPip').textContent = fmtDuration(data.total_pip_ms);
-    requireElement('metricLocked').textContent = fmtDuration(data.total_locked_media_ms);
-    requireElement('metricHotspot').textContent = fmtDuration(data.total_hotspot_ms);
+    requireElement("metricScreen").textContent = fmtDuration(data.total_screen_on_ms);
+    requireElement("metricForeground").textContent = fmtDuration(data.total_foreground_ms);
+    requireElement("foregroundListTotal").textContent = fmtDuration(data.total_foreground_ms);
+    requireElement("metricPip").textContent = fmtDuration(data.total_pip_ms);
+    requireElement("metricLocked").textContent = fmtDuration(data.total_locked_media_ms);
+    requireElement("metricHotspot").textContent = fmtDuration(data.total_hotspot_ms);
     const expectedCheckins = (data.total_server_checkins || 0) + (data.total_missed_checkins || 0);
     const tamperCount = data.total_tamper_events ?? 0;
     const tamperPill = tamperCount > 0
-        ? ` <span class="pill warn">${tamperCount} ${tamperCount === 1 ? 'tamper alert' : 'tamper alerts'}</span>`
-        : '';
-    requireElement('metricHealth').innerHTML =
+        ? ` <span class="pill warn">${tamperCount} ${tamperCount === 1 ? "tamper alert" : "tamper alerts"}</span>`
+        : "";
+    requireElement("metricHealth").innerHTML =
         `<div class="health-metric-row">` +
             `<span>${data.total_heartbeats || 0} <span class="health-heart" aria-label="heartbeats">♥</span></span>` +
             `<span>${data.total_server_checkins || 0} <span class="health-check" aria-label="check-ins">✓</span></span>` +
             tamperPill +
             `</div>` +
             `<div class="metric-sub">Expected: ${expectedCheckins}</div>`;
-    const timeline = requireElement('timeline');
-    const axis = requireElement('axisLabels');
-    const detail = requireElement('bucketDetail');
-    timeline.innerHTML = '';
+    const timeline = requireElement("timeline");
+    const axis = requireElement("axisLabels");
+    const detail = requireElement("bucketDetail");
+    timeline.innerHTML = "";
     detail.textContent = DEFAULT_BUCKET_DETAIL;
     const buckets = data.buckets ?? [];
     const defaultBucketWidthMs = (data.bucket_minutes || 5) * 60 * 1000;
     const firstBucket = buckets[0];
     const lastBucket = buckets[buckets.length - 1];
-    const multiDay = Boolean(firstBucket && lastBucket && (lastBucket.end_ms - firstBucket.start_ms) > 26 * 60 * 60 * 1000);
+    const multiDay = Boolean(firstBucket &&
+        lastBucket &&
+        lastBucket.end_ms - firstBucket.start_ms > 26 * 60 * 60 * 1000);
     const appLabels = new Map();
     const registerAppLabel = (pkg, label) => {
         if (!pkg)
@@ -1054,71 +1098,71 @@ function renderSummary(data) {
         prevBtn: null,
         nextBtn: null,
         headerMeta: null,
-        body: null
+        body: null,
     };
     const stepPeriod = (dir) => {
         if (selectedIdx < 0 || selectedIdx >= buckets.length) {
-            return 'stopped';
+            return "stopped";
         }
         const current = buckets[selectedIdx];
         if (!current) {
-            return 'stopped';
+            return "stopped";
         }
-        if (dir === 'prev') {
+        if (dir === "prev") {
             if (selectedIdx > 0) {
                 selectBucket(selectedIdx - 1);
-                return 'stepped';
+                return "stepped";
             }
             const prevDay = shiftLocalISO(dateInput.value, -1);
             if (!prevDay) {
-                return 'stopped';
+                return "stopped";
             }
             dateInput.value = prevDay;
             syncDayNavButtons();
-            pendingPeriodNav = { mode: 'prev', boundaryMs: current.start_ms };
+            pendingPeriodNav = { mode: "prev", boundaryMs: current.start_ms };
             void loadTimeline();
-            return 'loading';
+            return "loading";
         }
         if (!canStepForwardPeriod(buckets, selectedIdx, dateInput.value, todayLocalISO(), Date.now())) {
             if (detailRefs.nextBtn) {
                 detailRefs.nextBtn.disabled = true;
             }
-            return 'stopped';
+            return "stopped";
         }
         if (selectedIdx + 1 < buckets.length) {
             selectBucket(selectedIdx + 1);
-            return 'stepped';
+            return "stepped";
         }
         const nextDay = shiftLocalISO(dateInput.value, 1);
         if (!nextDay || nextDay > todayLocalISO()) {
             if (detailRefs.nextBtn) {
                 detailRefs.nextBtn.disabled = true;
             }
-            return 'stopped';
+            return "stopped";
         }
         dateInput.value = nextDay;
         syncDayNavButtons();
-        pendingPeriodNav = { mode: 'next', boundaryMs: current.end_ms };
+        pendingPeriodNav = { mode: "next", boundaryMs: current.end_ms };
         void loadTimeline();
-        return 'loading';
+        return "loading";
     };
     activePeriodStepFn = stepPeriod;
     const wirePeriodButton = (button, dir) => {
         let suppressNextClick = false;
-        button.addEventListener('pointerdown', (ev) => {
-            if (ev.pointerType === 'mouse' && ev.button !== 0)
+        button.addEventListener("pointerdown", (ev) => {
+            if (ev.pointerType === "mouse" && ev.button !== 0)
                 return;
             if (button.disabled)
                 return;
             suppressNextClick = true;
             startPeriodHold(dir, false);
         });
-        button.addEventListener('pointerleave', () => {
+        button.addEventListener("pointerleave", () => {
             if (activePeriodHold && !activePeriodHold.viaKeyboard) {
                 stopPeriodHold();
             }
         });
-        button.addEventListener('click', () => {
+        button.addEventListener("click", () => {
             if (suppressNextClick) {
                 suppressNextClick = false;
                 return;
@@ -1127,48 +1171,51 @@ function renderSummary(data) {
                 stepPeriod(dir);
             }
         });
-        button.addEventListener('keydown', (ev) => {
-            if (ev.key !== 'Enter' && ev.key !== ' ')
+        button.addEventListener("keydown", (ev) => {
+            if (ev.key !== "Enter" && ev.key !== " ")
                 return;
             ev.preventDefault();
             if (ev.repeat || activePeriodHold?.viaKeyboard)
                 return;
             startPeriodHold(dir, true);
         });
-        button.addEventListener('blur', () => {
+        button.addEventListener("blur", () => {
             if (activePeriodHold?.viaKeyboard) {
                 stopPeriodHold();
             }
         });
     };
     const ensureDetailShell = () => {
-        if (detailRefs.prevBtn && detailRefs.nextBtn && detailRefs.headerMeta && detailRefs.body) {
+        if (detailRefs.prevBtn &&
+            detailRefs.nextBtn &&
+            detailRefs.headerMeta &&
+            detailRefs.body) {
             return;
         }
-        detail.innerHTML = '';
-        const header = document.createElement('div');
-        header.className = 'detail-header';
-        const nav = document.createElement('div');
-        nav.className = 'period-nav';
-        const prevBtn = document.createElement('button');
-        prevBtn.type = 'button';
-        prevBtn.setAttribute('data-period-nav', 'prev');
-        prevBtn.setAttribute('aria-label', 'Previous period');
-        prevBtn.title = 'Previous period';
-        prevBtn.textContent = '<';
-        wirePeriodButton(prevBtn, 'prev');
-        const nextBtn = document.createElement('button');
-        nextBtn.type = 'button';
-        nextBtn.setAttribute('data-period-nav', 'next');
-        nextBtn.setAttribute('aria-label', 'Next period');
-        nextBtn.title = 'Next period';
-        nextBtn.textContent = '>';
-        wirePeriodButton(nextBtn, 'next');
+        detail.innerHTML = "";
+        const header = document.createElement("div");
+        header.className = "detail-header";
+        const nav = document.createElement("div");
+        nav.className = "period-nav";
+        const prevBtn = document.createElement("button");
+        prevBtn.type = "button";
+        prevBtn.setAttribute("data-period-nav", "prev");
+        prevBtn.setAttribute("aria-label", "Previous period");
+        prevBtn.title = "Previous period";
+        prevBtn.textContent = "<";
+        wirePeriodButton(prevBtn, "prev");
+        const nextBtn = document.createElement("button");
+        nextBtn.type = "button";
+        nextBtn.setAttribute("data-period-nav", "next");
+        nextBtn.setAttribute("aria-label", "Next period");
+        nextBtn.title = "Next period";
+        nextBtn.textContent = ">";
+        wirePeriodButton(nextBtn, "next");
         nav.append(prevBtn, nextBtn);
-        const headerMeta = document.createElement('div');
-        headerMeta.className = 'detail-header-meta';
+        const headerMeta = document.createElement("div");
+        headerMeta.className = "detail-header-meta";
         header.append(nav, headerMeta);
-        const body = document.createElement('div');
+        const body = document.createElement("div");
         detail.append(header, body);
         detailRefs.prevBtn = prevBtn;
         detailRefs.nextBtn = nextBtn;
@@ -1180,50 +1227,60 @@ function renderSummary(data) {
         if (!b)
             return;
         if (selectedIdx >= 0 && barCols[selectedIdx]) {
-            barCols[selectedIdx]?.classList.remove('selected');
+            barCols[selectedIdx]?.classList.remove("selected");
         }
         selectedIdx = idx;
-        barCols[idx]?.classList.add('selected');
+        barCols[idx]?.classList.add("selected");
         ensureDetailShell();
         const { headerMeta, body, nextBtn } = detailRefs;
         if (!headerMeta || !body || !nextBtn)
             return;
         const nowMs = Date.now();
         const isFuture = b.start_ms > nowMs;
-        const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
+        const st = b.status === "alive" || b.status === "degraded" ? b.status : "missing";
         const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
         nextBtn.disabled = !canGoNext;
         if (isFuture && isEmptyFutureBucket(b, nowMs)) {
             headerMeta.innerHTML =
                 `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
                     `<span class="pill future">Future period</span>`;
-            body.innerHTML =
-                `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
+            body.innerHTML = `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
         }
         else {
             const appList = Object.entries(b.apps ?? {})
                 .sort((a, c) => c[1] - a[1])
-                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
+                .map(([k, v]) => fmtDetailApp(k, v))
+                .join(", ");
             const pipList = Object.entries(b.pip_apps ?? {})
                 .sort((a, c) => c[1] - a[1])
-                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
+                .map(([k, v]) => fmtDetailApp(k, v))
+                .join(", ");
             const lockedList = Object.entries(b.locked_apps ?? {})
                 .sort((a, c) => c[1] - a[1])
-                .map(([k, v]) => fmtDetailApp(k, v)).join(', ');
-            const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(', ');
-            const disabledList = (b.disabled_permissions ?? []).map(escapeHtml).join(', ');
+                .map(([k, v]) => fmtDetailApp(k, v))
+                .join(", ");
+            const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(", ");
+            const disabledList = (b.disabled_permissions ?? [])
+                .map(escapeHtml)
+                .join(", ");
             const tamperList = (b.tamper_events ?? [])
                 .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
-                .join(', ');
-            const statusPillCls = st === 'alive' ? 'ok' : st === 'degraded' ? 'warn' : 'stale';
-            const statusText = st === 'alive' ? 'Alive (all permissions OK)' :
-                st === 'degraded' ? `Permissions OFF (${disabledList})` :
-                    'No heartbeat (offline, force-stopped, or uninstalled)';
+                .join(", ");
+            const statusPillCls = st === "alive" ? "ok" : st === "degraded" ? "warn" : "stale";
+            const statusText = st === "alive"
+                ? "Alive (all permissions OK)"
+                : st === "degraded"
+                    ? `Permissions OFF (${disabledList})`
+                    : "No heartbeat (offline, force-stopped, or uninstalled)";
             headerMeta.innerHTML =
                 `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
                     `<span class="pill ${statusPillCls}">${statusText}</span>` +
-                    (isFuture ? '<span class="pill warn">Future timestamp / clock skew</span>' : '') +
-                    (b.missed_checkin ? '<span class="pill warn">Missed check-in</span>' : '') +
+                    (isFuture
+                        ? '<span class="pill warn">Future timestamp / clock skew</span>'
+                        : "") +
+                    (b.missed_checkin
+                        ? '<span class="pill warn">Missed check-in</span>'
+                        : "") +
                     `<span class="detail-counts">` +
                     `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
                     `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
@@ -1236,20 +1293,30 @@ function renderSummary(data) {
                     `<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
                     `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
                     `</div>` +
-                    (tamperList ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>` : '') +
-                    (appList ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span>${appList}</span></div>` : '') +
-                    (pipList ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span>${pipList}</span></div>` : '') +
-                    (lockedList ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span>${lockedList}</span></div>` : '') +
-                    (mediaTitleList ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>` : '');
+                    (tamperList
+                        ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>`
+                        : "") +
+                    (appList
+                        ? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span>${appList}</span></div>`
+                        : "") +
+                    (pipList
+                        ? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span>${pipList}</span></div>`
+                        : "") +
+                    (lockedList
+                        ? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span>${lockedList}</span></div>`
+                        : "") +
+                    (mediaTitleList
+                        ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>`
+                        : "");
         }
     };
     buckets.forEach((b, idx) => {
-        const col = document.createElement('div');
-        col.className = 'bar-col';
-        col.setAttribute('tabindex', '0');
-        col.setAttribute('role', 'button');
-        col.setAttribute('aria-label', `${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
-        const bucketWidthMs = Math.max(1, (b.end_ms - b.start_ms) || defaultBucketWidthMs);
+        const col = document.createElement("div");
+        col.className = "bar-col";
+        col.setAttribute("tabindex", "0");
+        col.setAttribute("role", "button");
+        col.setAttribute("aria-label", `${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
+        const bucketWidthMs = Math.max(1, b.end_ms - b.start_ms || defaultBucketWidthMs);
         const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
         const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
         const pipPct = Math.min(100, ((b.pip_ms || 0) / bucketWidthMs) * 100);
@@ -1260,56 +1327,56 @@ function renderSummary(data) {
         const scale = totalPct > 100 ? 100 / totalPct : 1;
         const bucketTamper = b.tamper_events ?? [];
         if (bucketTamper.length > 0) {
-            const tDot = document.createElement('div');
-            tDot.className = 'tamper-dot';
+            const tDot = document.createElement("div");
+            tDot.className = "tamper-dot";
             tDot.title = `${bucketTamper.length} audit/integrity event(s)`;
             col.appendChild(tDot);
         }
         if (b.missed_checkin) {
-            const mDot = document.createElement('div');
-            mDot.className = 'missed-dot';
-            mDot.title = 'Missed expected server check-in';
+            const mDot = document.createElement("div");
+            mDot.className = "missed-dot";
+            mDot.title = "Missed expected server check-in";
             col.appendChild(mDot);
         }
         if (b.server_checkin_count > 0) {
-            const dot = document.createElement('div');
-            dot.className = 'checkin-dot';
+            const dot = document.createElement("div");
+            dot.className = "checkin-dot";
             dot.title = `${b.server_checkin_count} live server check-in(s)`;
             col.appendChild(dot);
         }
         if (hotspotPct > 0) {
-            const seg = document.createElement('div');
-            seg.className = 'bar-seg seg-hotspot';
+            const seg = document.createElement("div");
+            seg.className = "bar-seg seg-hotspot";
             seg.style.height = `${hotspotPct * scale}%`;
             col.appendChild(seg);
         }
         if (lockedPct > 0) {
-            const seg = document.createElement('div');
-            seg.className = 'bar-seg seg-locked';
+            const seg = document.createElement("div");
+            seg.className = "bar-seg seg-locked";
             seg.style.height = `${lockedPct * scale}%`;
             col.appendChild(seg);
         }
         if (pipPct > 0) {
-            const seg = document.createElement('div');
-            seg.className = 'bar-seg seg-pip';
+            const seg = document.createElement("div");
+            seg.className = "bar-seg seg-pip";
             seg.style.height = `${pipPct * scale}%`;
             col.appendChild(seg);
         }
         if (screenPct > 0) {
-            const seg = document.createElement('div');
-            seg.className = 'bar-seg seg-screen';
+            const seg = document.createElement("div");
+            seg.className = "bar-seg seg-screen";
             seg.style.height = `${screenPct * scale}%`;
             col.appendChild(seg);
         }
-        const statusStrip = document.createElement('div');
-        const st = b.status === 'alive' || b.status === 'degraded' ? b.status : 'missing';
+        const statusStrip = document.createElement("div");
+        const st = b.status === "alive" || b.status === "degraded" ? b.status : "missing";
         const isEmptyFutureAtRender = isEmptyFutureBucket(b);
-        statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? 'future' : st}`;
+        statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? "future" : st}`;
         col.appendChild(statusStrip);
         const showDetail = () => {
             selectBucket(idx);
         };
-        col.addEventListener('mouseenter', () => {
+        col.addEventListener("mouseenter", () => {
             const nowMs = Date.now();
             if (isEmptyFutureBucket(b, nowMs)) {
                 if (selectedIdx < 0) {
@@ -1322,10 +1389,10 @@ function renderSummary(data) {
             }
             selectBucket(idx);
         });
-        col.addEventListener('click', showDetail);
-        col.addEventListener('focus', showDetail);
-        col.addEventListener('keydown', (ev) => {
-            if (ev.key === 'Enter' || ev.key === ' ') {
+        col.addEventListener("click", showDetail);
+        col.addEventListener("focus", showDetail);
+        col.addEventListener("keydown", (ev) => {
+            if (ev.key === "Enter" || ev.key === " ") {
                 ev.preventDefault();
                 showDetail();
             }
@@ -1342,12 +1409,14 @@ function renderSummary(data) {
             if (activePeriodHold) {
                 activePeriodHold.waitingForLoad = false;
                 if (activePeriodHold.viaKeyboard) {
-                    const btnToFocus = activePeriodHold.dir === 'prev' ? detailRefs.prevBtn : detailRefs.nextBtn;
+                    const btnToFocus = activePeriodHold.dir === "prev"
+                        ? detailRefs.prevBtn
+                        : detailRefs.nextBtn;
                     if (btnToFocus && !btnToFocus.disabled) {
                         btnToFocus.focus();
                     }
                 }
-                if (activePeriodHold.dir === 'next' && detailRefs.nextBtn?.disabled) {
+                if (activePeriodHold.dir === "next" && detailRefs.nextBtn?.disabled) {
                     stopPeriodHold();
                 }
             }
@@ -1360,73 +1429,83 @@ function renderSummary(data) {
         stopPeriodHold();
     }
     renderAxisLabels(axis, buckets, multiDay);
-    renderAppTotalsTable('appTableWrap', data.app_totals);
-    renderTable('pipTableWrap', data.pip_totals, ['PiP App', 'Over App', 'Duration'], (r) => [
+    renderAppTotalsTable("appTableWrap", data.app_totals);
+    renderTable("pipTableWrap", data.pip_totals, ["PiP App", "Over App", "Duration"], (r) => [
         `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
-        `<div class="app-cell" title="${escapeHtml(r.under_package || 'Home / System')}"><div class="app-title">${escapeHtml(r.under_app_label || 'Home / System')}</div></div>`,
-        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
+        `<div class="app-cell" title="${escapeHtml(r.under_package || "Home / System")}"><div class="app-title">${escapeHtml(r.under_app_label || "Home / System")}</div></div>`,
+        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
-    renderTable('lockedTableWrap', data.locked_media_totals, ['Media App', 'Output', 'Duration'], (r) => [
+    renderTable("lockedTableWrap", data.locked_media_totals, ["Media App", "Output", "Duration"], (r) => [
         `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
         escapeHtml(r.audio_output),
-        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`
+        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
     const combined = [
         ...(data.pip_sessions ?? []).map((s) => ({
             start: s.start_ms,
             end: s.end_ms,
-            kind: 'PiP',
-            desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || 'Home'} (${s.source})`
+            kind: "PiP",
+            desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || "Home"} (${s.source})`,
         })),
         ...(data.locked_media_sessions ?? []).map((s) => {
             const trackParts = [s.media_title, s.media_artist].filter((p) => Boolean(p));
-            const trackLabel = trackParts.length > 0 ? `: ${trackParts.join(' — ')}` : '';
+            const trackLabel = trackParts.length > 0 ? `: ${trackParts.join(" — ")}` : "";
             return {
                 start: s.start_ms,
                 end: s.end_ms,
-                kind: 'Locked',
-                desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`
+                kind: "Locked",
+                desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`,
             };
-        })
-    ].sort((a, b) => b.start - a.start).slice(0, 30);
-    renderTable('sessionListWrap', combined, ['Time', 'Type', 'Details', 'Duration'], (r) => [
+        }),
+    ]
+        .sort((a, b) => b.start - a.start)
+        .slice(0, 30);
+    renderTable("sessionListWrap", combined, ["Time", "Type", "Details", "Duration"], (r) => [
         `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
         escapeHtml(r.kind),
         escapeHtml(r.desc),
-        fmtDuration(r.end - r.start)
+        fmtDuration(r.end - r.start),
     ]);
     const allMedia = (data.media_sessions ?? data.locked_media_sessions ?? [])
         .slice()
         .sort((a, b) => b.start_ms - a.start_ms)
         .slice(0, 60);
-    renderTable('mediaSessionsWrap', allMedia, ['Time', 'App', 'Title / Artist', 'State / Output', 'Duration'], (s) => {
+    renderTable("mediaSessionsWrap", allMedia, ["Time", "App", "Title / Artist", "State / Output", "Duration"], (s) => {
         const trackParts = [s.media_title, s.media_artist].filter((p) => Boolean(p));
-        const trackText = trackParts.length > 0 ? escapeHtml(trackParts.join(' — ')) : '<span class="section-hint">—</span>';
-        const isLocked = s.screen_state === 'locked';
-        const statePill = `<span class="pill ${isLocked ? 'stale' : 'ok'}">${isLocked ? 'Locked' : 'Unlocked'}</span>`;
-        const outputLabel = s.audio_output ? ` <span class="mono">${escapeHtml(s.audio_output)}</span>` : '';
+        const trackText = trackParts.length > 0
+            ? escapeHtml(trackParts.join(" — "))
+            : '<span class="section-hint">—</span>';
+        const isLocked = s.screen_state === "locked";
+        const statePill = `<span class="pill ${isLocked ? "stale" : "ok"}">${isLocked ? "Locked" : "Unlocked"}</span>`;
+        const outputLabel = s.audio_output
+            ? ` <span class="mono">${escapeHtml(s.audio_output)}</span>`
+            : "";
         return [
             `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
             `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`,
             trackText,
             `${statePill}${outputLabel}`,
-            `<span class="col-dur">${fmtDuration(s.end_ms - s.start_ms)}</span>`
+            `<span class="col-dur">${fmtDuration(s.end_ms - s.start_ms)}</span>`,
         ];
     });
-    const hotspots = (data.hotspot_sessions ?? []).slice().sort((a, b) => b.start_ms - a.start_ms);
-    renderTable('hotspotTableWrap', hotspots, ['Time', 'Source', 'Duration'], (h) => [
+    const hotspots = (data.hotspot_sessions ?? [])
+        .slice()
+        .sort((a, b) => b.start_ms - a.start_ms);
+    renderTable("hotspotTableWrap", hotspots, ["Time", "Source", "Duration"], (h) => [
         `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
         escapeHtml(h.source),
-        fmtDuration(h.end_ms - h.start_ms)
+        fmtDuration(h.end_ms - h.start_ms),
     ]);
 }
 function renderAppTotalsTable(targetId, rows) {
     const wrap = requireElement(targetId);
     if (!rows || rows.length === 0) {
-        wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+        wrap.innerHTML =
+            '<div class="empty">No activity exists in this window.</div>';
         return;
     }
-    const trs = rows.map((r) => {
+    const trs = rows
+        .map((r) => {
         const label = escapeHtml(r.app_label || r.package_name);
         const pkg = escapeHtml(r.package_name);
         return (`<tr>` +
@@ -1436,17 +1515,23 @@ function renderAppTotalsTable(targetId, rows) {
             `</div></td>` +
             `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
             `</tr>`);
-    }).join('');
+    })
+        .join("");
     wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
 }
 function renderTable(targetId, rows, headers, mapRow) {
     const wrap = requireElement(targetId);
     if (!rows || rows.length === 0) {
-        wrap.innerHTML = '<div class="empty">No activity exists in this window.</div>';
+        wrap.innerHTML =
+            '<div class="empty">No activity exists in this window.</div>';
         return;
     }
-    const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join('');
-    const trs = rows.map((r) => `<tr>${mapRow(r).map((c) => `<td>${c}</td>`).join('')}</tr>`).join('');
+    const ths = headers.map((h) => `<th>${escapeHtml(h)}</th>`).join("");
+    const trs = rows
+        .map((r) => `<tr>${mapRow(r)
+        .map((c) => `<td>${c}</td>`)
+        .join("")}</tr>`)
+        .join("");
     wrap.innerHTML = `<table><thead><tr>${ths}</tr></thead><tbody>${trs}</tbody></table>`;
 }
 async function refreshDashboard() {
@@ -1459,7 +1544,8 @@ function scheduleAutoRefresh(rawMinutes) {
     if (rawMinutes === 0) {
         minutes = 0;
     }
-    else if (Number.isFinite(rawMinutes) && rawMinutes >= MIN_AUTO_REFRESH_MIN) {
+    else if (Number.isFinite(rawMinutes) &&
+        rawMinutes >= MIN_AUTO_REFRESH_MIN) {
         minutes = Math.min(MAX_AUTO_REFRESH_MIN, Math.floor(rawMinutes));
     }
     else {
@@ -1483,32 +1569,36 @@ dateInput.value = todayLocalISO();
 syncDayNavButtons();
 // Restore saved dashboard preferences from localStorage.
 const savedRange = readPref(PREF_RANGE_DAYS);
-if (savedRange === '1' || savedRange === '7') {
+if (savedRange === "1" || savedRange === "7") {
     rangeSelect.value = savedRange;
 }
 const savedBucket = readPref(PREF_BUCKET_MINUTES);
-if (savedBucket && Array.from(bucketSelect.options).some((o) => o.value === savedBucket)) {
+if (savedBucket &&
+    Array.from(bucketSelect.options).some((o) => o.value === savedBucket)) {
     bucketSelect.value = savedBucket;
 }
 if (pairIngestUrlInput) {
     const savedUrl = readPref(PREF_PAIR_INGEST_URL);
     const defUrl = defaultIngestUrl();
-    if (savedUrl && (!defUrl || savedUrl.toLowerCase() !== defUrl.toLowerCase())) {
+    if (savedUrl &&
+        (!defUrl || savedUrl.toLowerCase() !== defUrl.toLowerCase())) {
         pairIngestUrlInput.value = savedUrl;
     }
     else if (defUrl) {
         pairIngestUrlInput.value = defUrl;
     }
-    pairIngestUrlInput.addEventListener('change', () => {
+    pairIngestUrlInput.addEventListener("change", () => {
         persistPairIngestUrl(pairIngestUrlInput.value);
     });
 }
 if (pairIntervalInput) {
     const savedPairInterval = parseInt(readPref(PREF_PAIR_INTERVAL_MIN), 10);
-    if (Number.isFinite(savedPairInterval) && savedPairInterval >= 15 && savedPairInterval <= 1440) {
+    if (Number.isFinite(savedPairInterval) &&
+        savedPairInterval >= 15 &&
+        savedPairInterval <= 1440) {
         pairIntervalInput.value = String(savedPairInterval);
     }
-    pairIntervalInput.addEventListener('change', () => {
+    pairIntervalInput.addEventListener("change", () => {
         const val = parseInt(pairIntervalInput.value, 10);
         if (Number.isFinite(val) && val >= 15 && val <= 1440) {
             writePref(PREF_PAIR_INTERVAL_MIN, String(val));
@@ -1517,11 +1607,11 @@ if (pairIntervalInput) {
 }
 if (pairWifiOnlyInput) {
     const savedWifi = readPref(PREF_PAIR_WIFI_ONLY);
-    if (savedWifi === '0' || savedWifi === '1') {
-        pairWifiOnlyInput.checked = savedWifi === '1';
+    if (savedWifi === "0" || savedWifi === "1") {
+        pairWifiOnlyInput.checked = savedWifi === "1";
     }
-    pairWifiOnlyInput.addEventListener('change', () => {
-        writePref(PREF_PAIR_WIFI_ONLY, pairWifiOnlyInput.checked ? '1' : '0');
+    pairWifiOnlyInput.addEventListener("change", () => {
+        writePref(PREF_PAIR_WIFI_ONLY, pairWifiOnlyInput.checked ? "1" : "0");
     });
 }
 if (autoRefreshSelect) {
@@ -1530,14 +1620,14 @@ if (autoRefreshSelect) {
         .filter((v) => Number.isFinite(v));
     const initialMin = validateAutoRefreshMinutes(readPref(PREF_AUTO_REFRESH_MIN), allowedRefreshValues, DEFAULT_AUTO_REFRESH_MIN, MAX_AUTO_REFRESH_MIN);
     scheduleAutoRefresh(initialMin);
-    autoRefreshSelect.addEventListener('change', () => {
+    autoRefreshSelect.addEventListener("change", () => {
         scheduleAutoRefresh(parseInt(autoRefreshSelect.value, 10));
     });
 }
 else {
     scheduleAutoRefresh(DEFAULT_AUTO_REFRESH_MIN);
 }
-deviceSelect.addEventListener('change', () => {
+deviceSelect.addEventListener("change", () => {
     pendingPeriodNav = null;
     writePref(PREF_SELECTED_TARGET, deviceSelect.value);
     void loadTimeline();
@@ -1565,7 +1655,7 @@ bindDayHoldButton(nextDayBtn, () => {
     void loadTimeline();
     return true;
 });
-todayBtn.addEventListener('click', () => {
+todayBtn.addEventListener("click", () => {
     pendingPeriodNav = null;
     stopPeriodHold();
     const today = todayLocalISO();
@@ -1575,66 +1665,66 @@ todayBtn.addEventListener('click', () => {
     syncDayNavButtons();
     void loadTimeline();
 });
-dateInput.addEventListener('change', () => {
+dateInput.addEventListener("change", () => {
     pendingPeriodNav = null;
     syncDayNavButtons();
     void loadTimeline();
 });
-rangeSelect.addEventListener('change', () => {
+rangeSelect.addEventListener("change", () => {
     pendingPeriodNav = null;
     writePref(PREF_RANGE_DAYS, rangeSelect.value);
     void loadTimeline();
 });
-bucketSelect.addEventListener('change', () => {
+bucketSelect.addEventListener("change", () => {
     pendingPeriodNav = null;
     writePref(PREF_BUCKET_MINUTES, bucketSelect.value);
     void loadTimeline();
 });
-saveProfileBtn.addEventListener('click', () => {
+saveProfileBtn.addEventListener("click", () => {
     void saveProfile();
 });
-generateTokenBtn.addEventListener('click', () => {
+generateTokenBtn.addEventListener("click", () => {
     void generatePairingToken();
 });
-generateUnlockBtn.addEventListener('click', () => {
+generateUnlockBtn.addEventListener("click", () => {
     void generateUnlockQr();
 });
 function setActiveView(view, syncHash = true) {
-    const isSettings = view === 'settings';
+    const isSettings = view === "settings";
     dashboardView.hidden = isSettings;
     dashboardControls.hidden = isSettings;
     settingsView.hidden = !isSettings;
-    settingsBtn.classList.toggle('active', isSettings);
-    settingsBtn.setAttribute('aria-pressed', isSettings ? 'true' : 'false');
-    settingsBtn.setAttribute('aria-label', isSettings ? 'Close settings' : 'Open settings');
+    settingsBtn.classList.toggle("active", isSettings);
+    settingsBtn.setAttribute("aria-pressed", isSettings ? "true" : "false");
+    settingsBtn.setAttribute("aria-label", isSettings ? "Close settings" : "Open settings");
     if (syncHash) {
-        if (isSettings && window.location.hash !== '#settings') {
-            window.location.hash = '#settings';
+        if (isSettings && window.location.hash !== "#settings") {
+            window.location.hash = "#settings";
         }
-        else if (!isSettings && window.location.hash === '#settings') {
-            window.history.replaceState(null, '', `${window.location.pathname}${window.location.search}`);
+        else if (!isSettings && window.location.hash === "#settings") {
+            window.history.replaceState(null, "", `${window.location.pathname}${window.location.search}`);
         }
     }
 }
-settingsBtn.addEventListener('click', () => {
-    setActiveView(settingsView.hidden ? 'settings' : 'dashboard');
+settingsBtn.addEventListener("click", () => {
+    setActiveView(settingsView.hidden ? "settings" : "dashboard");
 });
-backToDashboardBtn.addEventListener('click', () => {
-    setActiveView('dashboard');
+backToDashboardBtn.addEventListener("click", () => {
+    setActiveView("dashboard");
 });
-window.addEventListener('hashchange', () => {
-    setActiveView(window.location.hash === '#settings' ? 'settings' : 'dashboard', false);
+window.addEventListener("hashchange", () => {
+    setActiveView(window.location.hash === "#settings" ? "settings" : "dashboard", false);
 });
-window.addEventListener('keydown', (e) => {
-    if (e.key === 'Escape' && !settingsView.hidden) {
-        const tag = (document.activeElement?.tagName ?? '').toLowerCase();
-        if (tag !== 'input' && tag !== 'textarea' && tag !== 'select') {
-            setActiveView('dashboard');
+window.addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !settingsView.hidden) {
+        const tag = (document.activeElement?.tagName ?? "").toLowerCase();
+        if (tag !== "input" && tag !== "textarea" && tag !== "select") {
+            setActiveView("dashboard");
         }
     }
 });
-setActiveView(window.location.hash === '#settings' ? 'settings' : 'dashboard', false);
-refreshBtn.addEventListener('click', () => {
+setActiveView(window.location.hash === "#settings" ? "settings" : "dashboard", false);
+refreshBtn.addEventListener("click", () => {
     void refreshDashboard();
 });
 void refreshDashboard();

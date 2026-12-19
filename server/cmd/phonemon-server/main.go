@@ -10,6 +10,7 @@ import (
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strconv"
@@ -41,6 +42,7 @@ type serverConfig struct {
 	certHeader        string
 	requireCertHeader bool
 	requireDeviceSig  bool
+	trustedProxies    []netip.Prefix
 }
 
 func main() {
@@ -78,12 +80,14 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	fs.SetOutput(errOut)
 
 	var cfg serverConfig
+	var rawTrustedProxies string
 	fs.StringVar(&cfg.listenAddr, "listen", envOrDefault(getenv, "PHONEMON_LISTEN", "127.0.0.1:8080"), "Listen address for HTTP requests")
 	fs.StringVar(&cfg.dbPath, "db", envOrDefault(getenv, "PHONEMON_DB", "./phonemon.db"), "Path to the SQLite database file")
 	fs.StringVar(&cfg.ingestPrefix, "ingest-prefix", envOrDefault(getenv, "PHONEMON_INGEST_PREFIX", "/ingest/v1"), "URL prefix for report ingest routes")
 	fs.StringVar(&cfg.certHeader, "cert-header", envOrDefault(getenv, "PHONEMON_CERT_HEADER", "X-Client-Cert-CN"), "Header name for the client certificate CN or DN")
 	fs.BoolVar(&cfg.requireCertHeader, "require-cert-header", requireDefault, "Reject ingest requests that omit the client certificate header")
 	fs.BoolVar(&cfg.requireDeviceSig, "require-device-sig", requireSigDefault, "Reject report uploads that lack a valid paired device signature")
+	fs.StringVar(&rawTrustedProxies, "trusted-proxies", envOrDefault(getenv, "PHONEMON_TRUSTED_PROXIES", ""), "Comma-separated trusted proxy IP addresses or CIDRs")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -109,7 +113,51 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	if cfg.requireCertHeader && cfg.certHeader == "" {
 		return serverConfig{}, usageError{err: errors.New("cert-header must not be empty when require-cert-header is true")}
 	}
+	trustedProxies, err := parseTrustedProxies(rawTrustedProxies)
+	if err != nil {
+		return serverConfig{}, usageError{err: err}
+	}
+	cfg.trustedProxies = trustedProxies
 	return cfg, nil
+}
+
+func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil, nil
+	}
+	parts := strings.Split(trimmed, ",")
+	prefixes := make([]netip.Prefix, 0, len(parts))
+	for _, part := range parts {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return nil, errors.New("trusted-proxies contains an empty entry")
+		}
+		if strings.Contains(item, "/") {
+			prefix, err := netip.ParsePrefix(item)
+			if err != nil {
+				return nil, fmt.Errorf("trusted-proxies entry %q is invalid: %w", item, err)
+			}
+			addr := prefix.Addr()
+			if addr.Is4In6() {
+				unmapped := addr.Unmap()
+				bits := prefix.Bits() - 96
+				if bits < 0 {
+					bits = 0
+				}
+				prefix = netip.PrefixFrom(unmapped, bits)
+			}
+			prefixes = append(prefixes, prefix.Masked())
+			continue
+		}
+		addr, err := netip.ParseAddr(item)
+		if err != nil {
+			return nil, fmt.Errorf("trusted-proxies entry %q is invalid: %w", item, err)
+		}
+		addr = addr.Unmap()
+		prefixes = append(prefixes, netip.PrefixFrom(addr, addr.BitLen()))
+	}
+	return prefixes, nil
 }
 
 func run(args []string, getenv func(string) (string, bool), sigCh <-chan os.Signal) error {
@@ -144,6 +192,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 		ClientCertHeader:  cfg.certHeader,
 		RequireCertHeader: cfg.requireCertHeader,
 		RequireDeviceSig:  cfg.requireDeviceSig,
+		TrustedProxies:    cfg.trustedProxies,
 	})
 
 	srv := &http.Server{

@@ -36,14 +36,36 @@ var ErrSequenceReplay = errors.New("request sequence number is not greater than 
 // ErrBackdatedReport indicates that a report batch contains timestamps older than the device's last reported point.
 var ErrBackdatedReport = errors.New("report contains data older than the most recently reported point")
 
+// TimelineData holds a consistent snapshot of sessions, health, and tamper events for one timeline query.
+type TimelineData struct {
+	AppSessions     []model.AppSession
+	PipSessions     []model.PipSession
+	MediaSessions   []model.MediaSession
+	HotspotSessions []model.HotspotSession
+	Heartbeats      []model.Heartbeat
+	ServerCheckins  []model.ServerCheckin
+	TamperEvents    []model.TamperEvent
+	DeviceIDs       []string
+}
+
 // Store defines persistence operations required by the HTTP server.
 type Store interface {
+	Ping(ctx context.Context) error
 	SaveBatch(ctx context.Context, batch model.ReportBatch, clientCertCN string, receivedAtMs int64) (bool, error)
 	SaveSignedBatch(ctx context.Context, batch model.ReportBatch, clientCertCN string, receivedAtMs int64, seq uint64) (bool, error)
+	RecordSignedRejection(
+		ctx context.Context,
+		deviceID string,
+		seq uint64,
+		eventType, details string,
+		integrityAlerts []string,
+		nowMs int64,
+	) error
 	ListDevices(ctx context.Context) ([]model.DeviceSummary, error)
 	QuerySessions(ctx context.Context, deviceID string, startMs, endMs int64) (
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
+	QueryDeviceTimelineData(ctx context.Context, deviceID string, startMs, endMs int64) (TimelineData, error)
 	ListProfiles(ctx context.Context) ([]model.Profile, error)
 	UpsertProfile(ctx context.Context, profileID, displayName string, nowMs int64) error
 	DeleteProfile(ctx context.Context, profileID string) error
@@ -51,6 +73,7 @@ type Store interface {
 	QueryProfileSessions(ctx context.Context, profileID string, startMs, endMs int64) (
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
+	QueryProfileTimelineData(ctx context.Context, profileID string, startMs, endMs int64) (TimelineData, error)
 	RecordServerCheckin(ctx context.Context, deviceID, endpoint, clientCertCN string, receivedAtMs int64) error
 	RecordSignedServerCheckin(ctx context.Context, deviceID, endpoint, clientCertCN string, receivedAtMs int64, seq uint64) error
 	QueryHealth(ctx context.Context, deviceID string, startMs, endMs int64) (
@@ -1192,6 +1215,162 @@ func (s *SQLiteStore) Close() error {
 	return s.db.Close()
 }
 
+// Ping verifies that the SQLite database responds to a live query.
+func (s *SQLiteStore) Ping(ctx context.Context) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var one int
+	if err := s.db.QueryRowContext(ctx, `SELECT 1`).Scan(&one); err != nil {
+		return fmt.Errorf("ping sqlite: %w", err)
+	}
+	return nil
+}
+
+// QueryDeviceTimelineData loads all sessions, health records, and tamper events for deviceID under one lock.
+func (s *SQLiteStore) QueryDeviceTimelineData(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (TimelineData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	apps, err := s.queryAppSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	pips, err := s.queryPipSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	media, err := s.queryMediaSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hotspots, err := s.queryHotspotSessionsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hbStart, hbEnd := clampHealthWindow(startMs, endMs)
+	heartbeats, err := s.queryHeartbeatsLocked(ctx, deviceID, hbStart, hbEnd)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	checkins, err := s.queryCheckinsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	tamperEvents, err := s.queryTamperEventsLocked(ctx, deviceID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	return TimelineData{
+		AppSessions:     apps,
+		PipSessions:     pips,
+		MediaSessions:   media,
+		HotspotSessions: hotspots,
+		Heartbeats:      heartbeats,
+		ServerCheckins:  checkins,
+		TamperEvents:    tamperEvents,
+		DeviceIDs:       []string{deviceID},
+	}, nil
+}
+
+// QueryProfileTimelineData loads all sessions, health records, tamper events, and assigned devices for profileID under one lock.
+func (s *SQLiteStore) QueryProfileTimelineData(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (TimelineData, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var exists int
+	err := s.db.QueryRowContext(ctx, `SELECT 1 FROM profiles WHERE profile_id = ?`, profileID).Scan(&exists)
+	if errors.Is(err, sql.ErrNoRows) {
+		return TimelineData{}, ErrNotFound
+	}
+	if err != nil {
+		return TimelineData{}, fmt.Errorf("query profile: %w", err)
+	}
+
+	deviceIDs, err := s.queryProfileDeviceIDsLocked(ctx, profileID)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	apps, err := s.queryProfileAppSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	pips, err := s.queryProfilePipSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	media, err := s.queryProfileMediaSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hotspots, err := s.queryProfileHotspotSessionsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hbStart, hbEnd := clampHealthWindow(startMs, endMs)
+	heartbeats, err := s.queryProfileHeartbeatsLocked(ctx, profileID, hbStart, hbEnd)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	checkins, err := s.queryProfileCheckinsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	tamperEvents, err := s.queryProfileTamperEventsLocked(ctx, profileID, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	return TimelineData{
+		AppSessions:     apps,
+		PipSessions:     pips,
+		MediaSessions:   media,
+		HotspotSessions: hotspots,
+		Heartbeats:      heartbeats,
+		ServerCheckins:  checkins,
+		TamperEvents:    tamperEvents,
+		DeviceIDs:       deviceIDs,
+	}, nil
+}
+
+func (s *SQLiteStore) queryProfileDeviceIDsLocked(
+	ctx context.Context,
+	profileID string,
+) (deviceIDs []string, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT device_id FROM devices WHERE profile_id = ? ORDER BY device_id ASC`,
+		profileID,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query profile devices: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close profile device rows: %w", closeErr)
+		}
+	}()
+
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan profile device: %w", err)
+		}
+		deviceIDs = append(deviceIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate profile devices: %w", err)
+	}
+	return deviceIDs, nil
+}
+
 // ListProfiles returns all profiles with their assigned devices sorted by display name.
 func (s *SQLiteStore) ListProfiles(ctx context.Context) (profiles []model.Profile, retErr error) {
 	s.mu.Lock()
@@ -2149,6 +2328,76 @@ func (s *SQLiteStore) RevokeDevicePairing(ctx context.Context, deviceID string) 
 	return nil
 }
 
+// RecordSignedRejection advances last_seq and inserts rejection tamper events in one transaction.
+func (s *SQLiteStore) RecordSignedRejection(
+	ctx context.Context,
+	deviceID string,
+	seq uint64,
+	eventType, details string,
+	integrityAlerts []string,
+	nowMs int64,
+) (retErr error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin signed rejection tx: %w", err)
+	}
+	defer func() {
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) && retErr == nil {
+			retErr = fmt.Errorf("rollback signed rejection tx: %w", rbErr)
+		}
+	}()
+
+	var lastSeq int64
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT last_seq FROM device_keys WHERE device_id = ?`,
+		deviceID,
+	).Scan(&lastSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("query device sequence: %w", err)
+	}
+	if seq == 0 || seq > math.MaxInt64 || int64(seq) <= lastSeq {
+		return ErrSequenceReplay
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`UPDATE device_keys SET last_seq = ? WHERE device_id = ?`,
+		int64(seq), deviceID,
+	); err != nil {
+		return fmt.Errorf("advance device sequence: %w", err)
+	}
+
+	for _, alert := range integrityAlerts {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+			 VALUES (?, ?, ?, ?)`,
+			deviceID, nowMs, "db_integrity_tampered", strings.TrimSpace(alert),
+		); err != nil {
+			return fmt.Errorf("insert integrity alert: %w", err)
+		}
+	}
+	if _, err := tx.ExecContext(
+		ctx,
+		`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+		 VALUES (?, ?, ?, ?)`,
+		deviceID, nowMs, eventType, details,
+	); err != nil {
+		return fmt.Errorf("insert rejection tamper event: %w", err)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit signed rejection tx: %w", err)
+	}
+	return nil
+}
+
 // RecordTamperEvent appends a security alert for a rejected signature, replay, or pairing attempt.
 func (s *SQLiteStore) RecordTamperEvent(
 	ctx context.Context,
@@ -2246,10 +2495,17 @@ func (s *SQLiteStore) QueryHotspotSessions(
 	ctx context.Context,
 	deviceID string,
 	startMs, endMs int64,
-) (hotspots []model.HotspotSession, retErr error) {
+) ([]model.HotspotSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.queryHotspotSessionsLocked(ctx, deviceID, startMs, endMs)
+}
 
+func (s *SQLiteStore) queryHotspotSessionsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (hotspots []model.HotspotSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, start_ms, end_ms, source
@@ -2274,10 +2530,17 @@ func (s *SQLiteStore) QueryProfileHotspotSessions(
 	ctx context.Context,
 	profileID string,
 	startMs, endMs int64,
-) (hotspots []model.HotspotSession, retErr error) {
+) ([]model.HotspotSession, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.queryProfileHotspotSessionsLocked(ctx, profileID, startMs, endMs)
+}
 
+func (s *SQLiteStore) queryProfileHotspotSessionsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (hotspots []model.HotspotSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT h.id, h.start_ms, h.end_ms, h.source
@@ -2318,10 +2581,17 @@ func (s *SQLiteStore) QueryTamperEvents(
 	ctx context.Context,
 	deviceID string,
 	startMs, endMs int64,
-) (events []model.TamperEvent, retErr error) {
+) ([]model.TamperEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.queryTamperEventsLocked(ctx, deviceID, startMs, endMs)
+}
 
+func (s *SQLiteStore) queryTamperEventsLocked(
+	ctx context.Context,
+	deviceID string,
+	startMs, endMs int64,
+) (events []model.TamperEvent, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT id, device_id, timestamp_ms, event_type, details
@@ -2346,10 +2616,17 @@ func (s *SQLiteStore) QueryProfileTamperEvents(
 	ctx context.Context,
 	profileID string,
 	startMs, endMs int64,
-) (events []model.TamperEvent, retErr error) {
+) ([]model.TamperEvent, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	return s.queryProfileTamperEventsLocked(ctx, profileID, startMs, endMs)
+}
 
+func (s *SQLiteStore) queryProfileTamperEventsLocked(
+	ctx context.Context,
+	profileID string,
+	startMs, endMs int64,
+) (events []model.TamperEvent, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT t.id, t.device_id, t.timestamp_ms, t.event_type, t.details

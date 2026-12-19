@@ -336,3 +336,41 @@ func TestParseConfigValidationErrors(t *testing.T) {
 		t.Fatalf("unexpected config: %+v", cfg)
 	}
 }
+
+func TestParseConfigTrustedProxies(t *testing.T) {
+	cfg, err := parseConfig(nil, mapGetenv(map[string]string{
+		"PHONEMON_TRUSTED_PROXIES": "127.0.0.1, 100.64.0.1/32, ::1, 10.0.0.5/8",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with PHONEMON_TRUSTED_PROXIES failed: %v", err)
+	}
+	if len(cfg.trustedProxies) != 4 {
+		t.Fatalf("expected 4 trusted proxy prefixes, got %d: %v", len(cfg.trustedProxies), cfg.trustedProxies)
+	}
+	if cfg.trustedProxies[0].String() != "127.0.0.1/32" || cfg.trustedProxies[3].String() != "10.0.0.0/8" {
+		t.Fatalf("unexpected parsed prefixes: %v", cfg.trustedProxies)
+	}
+
+	// Flag overrides env.
+	cfg, err = parseConfig([]string{"-trusted-proxies", "127.0.0.1/32"}, mapGetenv(map[string]string{
+		"PHONEMON_TRUSTED_PROXIES": "10.0.0.1/32,10.0.0.2/32",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with -trusted-proxies failed: %v", err)
+	}
+	if len(cfg.trustedProxies) != 1 || cfg.trustedProxies[0].String() != "127.0.0.1/32" {
+		t.Fatalf("expected flag to override env, got %v", cfg.trustedProxies)
+	}
+
+	// Malformed entries must fail with usageError.
+	for _, bad := range []string{"not-an-ip", "127.0.0.1/33", "127.0.0.1,", ",127.0.0.1"} {
+		_, err := parseConfig([]string{"-trusted-proxies", bad}, mapGetenv(nil), io.Discard)
+		if err == nil {
+			t.Fatalf("expected error for -trusted-proxies=%q", bad)
+		}
+		var uErr usageError
+		if !errors.As(err, &uErr) {
+			t.Fatalf("expected usageError for %q, got %T: %v", bad, err, err)
+		}
+	}
+}

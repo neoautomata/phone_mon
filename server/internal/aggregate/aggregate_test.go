@@ -779,3 +779,32 @@ func TestBuildTimelineMediaSessionsAndTitles(t *testing.T) {
 		t.Fatalf("Buckets[1].MediaTitles = %v, want [%q]", summary.Buckets[1].MediaTitles, wantB1)
 	}
 }
+
+func TestAttachHealthMissingAssignedProfileDevice(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	summary := BuildTimeline(base, base+15*minMs, 5, nil, nil, nil)
+	hbs := []model.Heartbeat{{
+		DeviceID:                  "phone-1",
+		TimestampMs:               base + 15*minMs,
+		UsageAccessGranted:        true,
+		NotificationAccessGranted: true,
+		AccessibilityEnabled:      true,
+		BatteryOptIgnored:         true,
+		ReportIntervalMinutes:     15,
+	}}
+	// Device phone-2 is assigned to the profile and sent zero heartbeats.
+	AttachHealth(&summary, hbs, nil, "phone-1", "phone-2")
+	if summary.AliveBuckets != 0 {
+		t.Fatalf("AliveBuckets = %d, want 0 when a second assigned device has no heartbeats", summary.AliveBuckets)
+	}
+	if summary.MissingBuckets != 3 {
+		t.Fatalf("MissingBuckets = %d, want 3", summary.MissingBuckets)
+	}
+	for i, b := range summary.Buckets {
+		if b.Status != "missing" {
+			t.Fatalf("Buckets[%d].Status = %q, want missing", i, b.Status)
+		}
+	}
+}

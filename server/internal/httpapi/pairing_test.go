@@ -1226,3 +1226,139 @@ func TestConcurrentPairingTokenAndSequenceReplayRace(t *testing.T) {
 			workers-1, reportOK.Load(), reportConflict.Load())
 	}
 }
+
+func TestSignedRejectionAdvancesSequenceAndPreventsTamperFlood(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Start pairing and pair device.
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", nil))
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start pairing: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode start pairing: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate device key: %v", err)
+	}
+	spkiDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	tokenHash := deviceauth.HashToken(startResp.PairingToken)
+	pairCanon := deviceauth.CanonicalPairPayload("kid-reject", tokenHash, nowMs, deviceauth.SHA256Hex(spkiDER))
+	pairDigest := sha256.Sum256(pairCanon)
+	pairSig, err := ecdsa.SignASN1(rand.Reader, priv, pairDigest[:])
+	if err != nil {
+		t.Fatalf("sign pair: %v", err)
+	}
+	pairBody, err := json.Marshal(model.PairRequest{
+		PairingToken:     startResp.PairingToken,
+		DeviceID:         "kid-reject",
+		DeviceLabel:      "Reject Phone",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spkiDER),
+		HardwareBacked:   true,
+		TimestampMs:      nowMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(pairSig),
+	})
+	if err != nil {
+		t.Fatalf("marshal pair: %v", err)
+	}
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", "cn-reject")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("complete pairing: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+
+	sendSigned := func(body []byte, seq uint64) *httptest.ResponseRecorder {
+		canon := deviceauth.CanonicalRequestPayload(
+			http.MethodPost,
+			"/ingest/v1/report",
+			"kid-reject",
+			nowMs,
+			seq,
+			deviceauth.SHA256Hex(body),
+		)
+		digest := sha256.Sum256(canon)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if err != nil {
+			t.Fatalf("sign report: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", "cn-reject")
+		req.Header.Set("X-PhoneMon-Device-Id", "kid-reject")
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(sig))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Send a 409-rejected signed report (clock drift + integrity alert) with seq=1.
+	driftedBody, err := json.Marshal(model.ReportBatch{
+		BatchID:         "b-drift-1",
+		DeviceID:        "kid-reject",
+		SentAtMs:        nowMs - 10*60*1000,
+		IntegrityAlerts: []string{"tamper alert 1"},
+	})
+	if err != nil {
+		t.Fatalf("marshal drifted report: %v", err)
+	}
+	firstRec := sendSigned(driftedBody, 1)
+	if firstRec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for drifted report, got %d: %s", firstRec.Code, firstRec.Body.String())
+	}
+
+	// Replay the exact same seq=1 signed report 3 times.
+	for i := 0; i < 3; i++ {
+		replayRec := sendSigned(driftedBody, 1)
+		if replayRec.Code != http.StatusConflict {
+			t.Fatalf("replay %d: expected 409, got %d: %s", i, replayRec.Code, replayRec.Body.String())
+		}
+		if !strings.Contains(replayRec.Body.String(), "sequence number repeats or decreases") {
+			t.Fatalf("replay %d: expected replay error, got %s", i, replayRec.Body.String())
+		}
+	}
+
+	// Verify last_seq advanced to 1 and rejection tamper events were recorded only once.
+	keyRec, err := store.GetDeviceKey(context.Background(), "kid-reject")
+	if err != nil {
+		t.Fatalf("get device key: %v", err)
+	}
+	if keyRec.LastSeq != 1 {
+		t.Fatalf("expected LastSeq = 1 after 409 rejection, got %d", keyRec.LastSeq)
+	}
+	driftEvents, err := store.ListTamperEventsFiltered(context.Background(), "kid-reject", "report_clock_drift", 20)
+	if err != nil {
+		t.Fatalf("list drift events: %v", err)
+	}
+	if len(driftEvents) != 1 {
+		t.Fatalf("expected exactly 1 report_clock_drift event, got %d: %+v", len(driftEvents), driftEvents)
+	}
+	integrityEvents, err := store.ListTamperEventsFiltered(context.Background(), "kid-reject", "db_integrity_tampered", 20)
+	if err != nil {
+		t.Fatalf("list integrity events: %v", err)
+	}
+	if len(integrityEvents) != 1 {
+		t.Fatalf("expected exactly 1 db_integrity_tampered event, got %d: %+v", len(integrityEvents), integrityEvents)
+	}
+}

@@ -3,11 +3,11 @@
 // Zero external dependencies keep strict Content-Security-Policy (default-src 'self') intact.
 ((global) => {
     const ATTR_ESCAPE_MAP = {
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
+        "&": "&amp;",
+        "<": "&lt;",
+        ">": "&gt;",
+        '"': "&quot;",
+        "'": "&#39;",
     };
     function escapeAttr(val) {
         return val.replace(/[&<>"']/g, (c) => ATTR_ESCAPE_MAP[c] ?? c);
@@ -26,7 +26,7 @@
         [292, 22, 3, 36, 2, 37],
         [346, 26, 4, 43, 1, 44],
         [404, 30, 1, 50, 4, 51],
-        [466, 22, 6, 36, 2, 37]
+        [466, 22, 6, 36, 2, 37],
     ];
     const ALIGNMENT_PATTERNS = [
         null,
@@ -41,11 +41,11 @@
         [6, 26, 46],
         [6, 28, 50],
         [6, 30, 54],
-        [6, 32, 58]
+        [6, 32, 58],
     ];
     // Format strings for EC Level M (00) + mask 0..7, precomputed with BCH(15,5) and XOR 0x5412.
     const FORMAT_INFO_M = [
-        0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0
+        0x5412, 0x5125, 0x5e7c, 0x5b4b, 0x45f9, 0x40ce, 0x4f97, 0x4aa0,
     ];
     // Version info bits (18-bit Golay) for versions 7..12.
     const VERSION_INFO = {
@@ -54,7 +54,7 @@
         9: 0x09a99,
         10: 0x0a4d3,
         11: 0x0bbf6,
-        12: 0x0c762
+        12: 0x0c762,
     };
     function gfMul(a, b) {
         let res = 0;
@@ -116,7 +116,7 @@
             if (neededBytes <= dataCap)
                 return v;
         }
-        throw new Error('QR payload exceeds supported length');
+        throw new Error("QR payload exceeds supported length");
     }
     function buildCodewords(bytes, version) {
         const t = getVersionSpec(version);
@@ -232,7 +232,9 @@
                 const c = pos[j];
                 if (r === undefined || c === undefined)
                     continue;
-                if ((i === 0 && j === 0) || (i === 0 && j === pos.length - 1) || (i === pos.length - 1 && j === 0)) {
+                if ((i === 0 && j === 0) ||
+                    (i === 0 && j === pos.length - 1) ||
+                    (i === pos.length - 1 && j === 0)) {
                     continue;
                 }
                 for (let dr = -2; dr <= 2; dr++) {
@@ -335,7 +337,8 @@
                     case 7:
                         invert = (((r + c) % 2) + ((r * c) % 3)) % 2 === 0;
                         break;
-                    default: break;
+                    default:
+                        break;
                 }
                 if (invert)
                     outRow[c] = !outRow[c];
@@ -429,7 +432,7 @@
             }
         }
         if (!bestGrid) {
-            throw new Error('QR matrix mask selection failed');
+            throw new Error("QR matrix mask selection failed");
         }
         const n = bestGrid.length;
         const quiet = 4;
@@ -446,11 +449,11 @@
             }
         }
         const dim = pixelSize || 200;
-        const labelText = ariaLabel?.trim() || 'Device pairing QR code';
+        const labelText = ariaLabel?.trim() || "Device pairing QR code";
         return (`<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${total} ${total}" ` +
             `width="${dim}" height="${dim}" role="img" aria-label="${escapeAttr(labelText)}" class="qr-svg">` +
             `<rect width="${total}" height="${total}" fill="#ffffff"/>` +
-            `<path d="${parts.join('')}" fill="#0f172a"/>` +
+            `<path d="${parts.join("")}" fill="#0f172a"/>` +
             `</svg>`);
     }
     global.PhoneMonQR = { renderSvg };

@@ -12,7 +12,9 @@ import (
 	"log"
 	"math"
 	"mime"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"strconv"
 	"strings"
@@ -43,6 +45,7 @@ type Config struct {
 	ClientCertHeader  string
 	RequireCertHeader bool
 	RequireDeviceSig  bool
+	TrustedProxies    []netip.Prefix
 	Now               func() time.Time
 }
 
@@ -55,6 +58,8 @@ func NewHandler(cfg Config) http.Handler {
 	certHeader := strings.TrimSpace(cfg.ClientCertHeader)
 
 	mux := http.NewServeMux()
+
+	mux.HandleFunc("/healthz", handleHealthz(cfg.Store))
 
 	// Public ingest routes intended for reverse proxy exposure behind mTLS.
 	mux.HandleFunc(prefix+"/pair", requireStore(cfg.Store, handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now)))
@@ -76,7 +81,28 @@ func NewHandler(cfg Config) http.Handler {
 		mux.Handle("/", http.FileServer(http.FS(cfg.StaticFS)))
 	}
 
-	return securityHeaders(csrfProtect(mux))
+	return securityHeaders(trustedProxyProtect(cfg.TrustedProxies, csrfProtect(cfg.TrustedProxies, mux)))
+}
+
+func handleHealthz(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if store == nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
+		defer cancel()
+		if err := store.Ping(ctx); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	}
 }
 
 // requireStore fails closed with HTTP 503 when a handler has no storage backend.
@@ -511,19 +537,25 @@ func handleIngestReport(
 		}
 
 		if !isWithinClockSkew(nowMs, batch.SentAtMs, deviceauth.MaxClockSkewMs) {
-			if needSig {
-				recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
-			}
-			recordTamperBestEffort(r, store, batch.DeviceID, "report_clock_drift", "report sent_at_ms differs from server time by more than 5 minutes", nowMs)
-			writeJSONError(w, http.StatusConflict, "report sent_at_ms exceeds 5-minute clock drift limit")
+			handleReportConflict(
+				w, r, store, needSig, batch.DeviceID, signedSeq,
+				"report_clock_drift",
+				"report sent_at_ms differs from server time by more than 5 minutes",
+				batch.IntegrityAlerts,
+				nowMs,
+				"report sent_at_ms exceeds 5-minute clock drift limit",
+			)
 			return
 		}
 		if batchHasFutureTimestamp(batch, nowMs+deviceauth.MaxClockSkewMs) {
-			if needSig {
-				recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
-			}
-			recordTamperBestEffort(r, store, batch.DeviceID, "report_future_data", "report contains timestamps more than 5 minutes in the future", nowMs)
-			writeJSONError(w, http.StatusConflict, "report contains future data beyond the 5-minute limit")
+			handleReportConflict(
+				w, r, store, needSig, batch.DeviceID, signedSeq,
+				"report_future_data",
+				"report contains timestamps more than 5 minutes in the future",
+				batch.IntegrityAlerts,
+				nowMs,
+				"report contains future data beyond the 5-minute limit",
+			)
 			return
 		}
 
@@ -545,11 +577,14 @@ func handleIngestReport(
 				return
 			}
 			if errors.Is(err, storage.ErrBackdatedReport) {
-				if needSig {
-					recordIntegrityAlertsBestEffort(r, store, batch.DeviceID, batch.IntegrityAlerts, nowMs)
-				}
-				recordTamperBestEffort(r, store, batch.DeviceID, "report_backdated_data", "report contains data older than the most recently reported point", nowMs)
-				writeJSONError(w, http.StatusConflict, "report contains past data before the most recently reported point")
+				handleReportConflict(
+					w, r, store, needSig, batch.DeviceID, signedSeq,
+					"report_backdated_data",
+					"report contains data older than the most recently reported point",
+					batch.IntegrityAlerts,
+					nowMs,
+					"report contains past data before the most recently reported point",
+				)
 				return
 			}
 			if errors.Is(err, storage.ErrNotFound) {
@@ -650,10 +685,38 @@ func verifySignedRequest(
 	return seq, keyRec.LastSeq, 0, ""
 }
 
-func recordIntegrityAlertsBestEffort(r *http.Request, store storage.Store, deviceID string, alerts []string, nowMs int64) {
-	for _, alert := range alerts {
-		recordTamperBestEffort(r, store, deviceID, "db_integrity_tampered", strings.TrimSpace(alert), nowMs)
+func handleReportConflict(
+	w http.ResponseWriter,
+	r *http.Request,
+	store storage.Store,
+	needSig bool,
+	deviceID string,
+	seq uint64,
+	eventType, details string,
+	integrityAlerts []string,
+	nowMs int64,
+	clientMsg string,
+) {
+	if needSig && store != nil {
+		ctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), 2*time.Second)
+		defer cancel()
+		err := store.RecordSignedRejection(ctx, deviceID, seq, eventType, details, integrityAlerts, nowMs)
+		if errors.Is(err, storage.ErrSequenceReplay) {
+			writeJSONError(w, http.StatusConflict, "request sequence number repeats or decreases")
+			return
+		}
+		if errors.Is(err, storage.ErrNotFound) {
+			writeJSONError(w, http.StatusUnauthorized, "device is not paired")
+			return
+		}
+		if err != nil {
+			log.Printf("phonemon: signed rejection write failed for device=%s type=%s: %v", deviceID, eventType, err)
+		}
+		writeJSONError(w, http.StatusConflict, clientMsg)
+		return
 	}
+	recordTamperBestEffort(r, store, deviceID, eventType, details, nowMs)
+	writeJSONError(w, http.StatusConflict, clientMsg)
 }
 
 func recordTamperBestEffort(r *http.Request, store storage.Store, deviceID, eventType, details string, nowMs int64) {
@@ -1172,67 +1235,29 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 			bucketMin = parsed
 		}
 
-		var (
-			apps         []model.AppSession
-			pips         []model.PipSession
-			media        []model.MediaSession
-			hotspots     []model.HotspotSession
-			heartbeats   []model.Heartbeat
-			checkins     []model.ServerCheckin
-			tamperEvents []model.TamperEvent
-		)
+		var data storage.TimelineData
 		if profileID != "" {
-			apps, pips, media, err = store.QueryProfileSessions(r.Context(), profileID, startMs, endMs)
+			data, err = store.QueryProfileTimelineData(r.Context(), profileID, startMs, endMs)
 			if errors.Is(err, storage.ErrNotFound) {
 				writeJSONError(w, http.StatusNotFound, "profile does not exist")
 				return
 			}
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
-				return
-			}
-			hotspots, err = store.QueryProfileHotspotSessions(r.Context(), profileID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query hotspot sessions")
-				return
-			}
-			heartbeats, checkins, err = store.QueryProfileHealth(r.Context(), profileID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
-				return
-			}
-			tamperEvents, err = store.QueryProfileTamperEvents(r.Context(), profileID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query tamper events")
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query timeline data")
 				return
 			}
 		} else {
-			apps, pips, media, err = store.QuerySessions(r.Context(), deviceID, startMs, endMs)
+			data, err = store.QueryDeviceTimelineData(r.Context(), deviceID, startMs, endMs)
 			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query sessions")
-				return
-			}
-			hotspots, err = store.QueryHotspotSessions(r.Context(), deviceID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query hotspot sessions")
-				return
-			}
-			heartbeats, checkins, err = store.QueryHealth(r.Context(), deviceID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query health data")
-				return
-			}
-			tamperEvents, err = store.QueryTamperEvents(r.Context(), deviceID, startMs, endMs)
-			if err != nil {
-				writeJSONError(w, http.StatusInternalServerError, "server failed to query tamper events")
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query timeline data")
 				return
 			}
 		}
-		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, apps, pips, media)
-		aggregate.AttachHotspot(&summary, hotspots)
-		aggregate.AttachHealth(&summary, heartbeats, checkins)
-		aggregate.AttachMissedCheckins(&summary, heartbeats, checkins, now().UnixMilli())
-		aggregate.AttachTamperEvents(&summary, tamperEvents)
+		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, data.AppSessions, data.PipSessions, data.MediaSessions)
+		aggregate.AttachHotspot(&summary, data.HotspotSessions)
+		aggregate.AttachHealth(&summary, data.Heartbeats, data.ServerCheckins, data.DeviceIDs...)
+		aggregate.AttachMissedCheckins(&summary, data.Heartbeats, data.ServerCheckins, now().UnixMilli())
+		aggregate.AttachTamperEvents(&summary, data.TamperEvents)
 		writeJSON(w, http.StatusOK, summary)
 	}
 }
@@ -1264,10 +1289,41 @@ func extractClientCertCN(r *http.Request, headerName string, required bool) (str
 	return cn, 0, ""
 }
 
-func csrfProtect(next http.Handler) http.Handler {
+func trustedProxyProtect(trusted []netip.Prefix, next http.Handler) http.Handler {
+	if len(trusted) == 0 {
+		return next
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !remoteAddrAllowed(r.RemoteAddr, trusted) {
+			writeJSONError(w, http.StatusForbidden, "untrusted proxy")
+			return
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+func remoteAddrAllowed(remoteAddr string, trusted []netip.Prefix) bool {
+	host, _, err := net.SplitHostPort(remoteAddr)
+	if err != nil {
+		host = strings.TrimSpace(remoteAddr)
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	addr = addr.Unmap()
+	for _, prefix := range trusted {
+		if prefix.Contains(addr) {
+			return true
+		}
+	}
+	return false
+}
+
+func csrfProtect(trusted []netip.Prefix, next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if strings.HasPrefix(r.URL.Path, "/api/v1/") && isMutatingMethod(r.Method) {
-			if errMsg := validateSameOrigin(r); errMsg != "" {
+			if errMsg := validateSameOrigin(r, trusted); errMsg != "" {
 				writeJSONError(w, http.StatusForbidden, errMsg)
 				return
 			}
@@ -1285,7 +1341,9 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
-func validateSameOrigin(r *http.Request) string {
+func validateSameOrigin(r *http.Request, trusted []netip.Prefix) string {
+	requireHTTPS := r.TLS != nil ||
+		(len(trusted) > 0 && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
 	sfsVals := r.Header.Values("Sec-Fetch-Site")
 	if len(sfsVals) > 0 {
 		if len(sfsVals) > 1 {
@@ -1304,7 +1362,7 @@ func validateSameOrigin(r *http.Request) string {
 		originURL, err := url.Parse(strings.TrimSpace(origins[0]))
 		if err != nil ||
 			(originURL.Scheme != "http" && originURL.Scheme != "https") ||
-			(r.TLS != nil && originURL.Scheme != "https") ||
+			(requireHTTPS && originURL.Scheme != "https") ||
 			originURL.User != nil ||
 			originURL.Host == "" ||
 			originURL.Path != "" ||
@@ -1322,7 +1380,7 @@ func validateSameOrigin(r *http.Request) string {
 			refURL, err := url.Parse(strings.TrimSpace(refs[0]))
 			if err != nil ||
 				(refURL.Scheme != "http" && refURL.Scheme != "https") ||
-				(r.TLS != nil && refURL.Scheme != "https") ||
+				(requireHTTPS && refURL.Scheme != "https") ||
 				refURL.Host == "" ||
 				!strings.EqualFold(refURL.Host, r.Host) {
 				return "server rejects mismatched origin"

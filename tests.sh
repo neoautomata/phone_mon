@@ -19,6 +19,13 @@ else
   echo "Skipping TypeScript check: tsc not found."
 fi
 
+echo "=== 1c. Web helper unit tests ==="
+if command -v node >/dev/null 2>&1; then
+  node --test "$ROOT_DIR/server/internal/web/src/web.test.mjs"
+else
+  echo "Skipping web helper tests: node not found."
+fi
+
 echo "=== 2. Android unit and mTLS tests ==="
 if [[ -x "$ROOT_DIR/android/gradlew" ]]; then
   (

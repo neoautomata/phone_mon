@@ -533,11 +533,12 @@ object SyncRunner {
                     break
                 }
 
+                val pageNowMs = System.currentTimeMillis()
                 val batch = ReportBatchPayload(
                     batchId = UUID.randomUUID().toString(),
                     deviceId = deviceId,
                     deviceLabel = config.deviceLabel,
-                    sentAtMs = nowMs,
+                    sentAtMs = pageNowMs,
                     appSessions = pendingApps,
                     pipSessions = pendingPips,
                     mediaSessions = pendingMedia,
@@ -553,7 +554,15 @@ object SyncRunner {
                     .url(reportUrl)
                     .post(jsonBytes.toRequestBody(JSON_MEDIA))
                 if (config.isPaired) {
-                    attachSignedHeaders(reqBuilder, "POST", reportUrl, deviceId, jsonBytes, config)
+                    attachSignedHeaders(
+                        reqBuilder,
+                        "POST",
+                        reportUrl,
+                        deviceId,
+                        jsonBytes,
+                        config,
+                        timestampMs = pageNowMs
+                    )
                 }
 
                 var responseBody = ""
@@ -578,7 +587,7 @@ object SyncRunner {
                             mediaIds = pendingMedia.map { it.id },
                             heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
                             hotspotIds = pendingHotspots.map { it.id },
-                            retainAfterMs = nowMs - SEVEN_DAYS_MS
+                            retainAfterMs = pageNowMs - SEVEN_DAYS_MS
                         )
                         val quarantineAlert =
                             "Server rejected telemetry batch (HTTP $httpCode). PhoneMon quarantined rejected rows to resume sync."
@@ -650,7 +659,7 @@ object SyncRunner {
                     mediaIds = pendingMedia.map { it.id },
                     heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
                     hotspotIds = pendingHotspots.map { it.id },
-                    retainAfterMs = nowMs - SEVEN_DAYS_MS
+                    retainAfterMs = pageNowMs - SEVEN_DAYS_MS
                 )
 
                 totalApps += pendingApps.size
@@ -664,7 +673,7 @@ object SyncRunner {
                 }
             }
 
-            config.lastSyncMs = nowMs
+            config.lastSyncMs = System.currentTimeMillis()
             val msg = SyncProtocol.truncateStatus(
                 "Synced $totalApps app, $totalPips PiP, $totalMedia media, $totalHotspots hotspot, and $totalHeartbeats heartbeats."
             )

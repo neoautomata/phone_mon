@@ -203,11 +203,43 @@ func NormalizeClientCertCN(raw string) string {
 }
 
 func extractCNToken(part string) (string, bool) {
-	part = strings.TrimSpace(part)
+	part = strings.TrimLeft(part, " \t")
 	if len(part) >= 3 && strings.EqualFold(part[:3], "CN=") {
-		return strings.TrimSpace(part[3:]), true
+		return unescapeRFC2253(part[3:]), true
 	}
 	return "", false
+}
+
+// unescapeRFC2253 trims unescaped boundary whitespace and decodes RFC 2253 backslash escapes.
+func unescapeRFC2253(raw string) string {
+	s := strings.TrimLeft(raw, " \t")
+	for len(s) > 0 && (s[len(s)-1] == ' ' || s[len(s)-1] == '\t') {
+		backslashes := 0
+		for i := len(s) - 2; i >= 0 && s[i] == '\\'; i-- {
+			backslashes++
+		}
+		if backslashes%2 == 1 {
+			break
+		}
+		s = s[:len(s)-1]
+	}
+	if !strings.ContainsRune(s, '\\') {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); i++ {
+		if s[i] == '\\' && i+1 < len(s) {
+			switch s[i+1] {
+			case ',', '+', '\\', '"', '<', '>', ';', '=', ' ', '#':
+				b.WriteByte(s[i+1])
+				i++
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+	}
+	return b.String()
 }
 
 func splitUnescaped(s string, sep byte) []string {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -973,16 +974,20 @@ func TestControlAndPairingErrorPaths(t *testing.T) {
 	}
 }
 
-type healthErrStore struct {
+type timelineErrStore struct {
 	storage.Store
 }
 
-func (s healthErrStore) QueryHealth(_ context.Context, _ string, _, _ int64) ([]model.Heartbeat, []model.ServerCheckin, error) {
-	return nil, nil, errors.New("health db unavailable")
+func (s timelineErrStore) QueryDeviceTimelineData(_ context.Context, _ string, _, _ int64) (storage.TimelineData, error) {
+	return storage.TimelineData{}, errors.New("timeline db unavailable")
 }
 
-func (s healthErrStore) QueryProfileHealth(_ context.Context, _ string, _, _ int64) ([]model.Heartbeat, []model.ServerCheckin, error) {
-	return nil, nil, errors.New("profile health db unavailable")
+func (s timelineErrStore) QueryProfileTimelineData(_ context.Context, _ string, _, _ int64) (storage.TimelineData, error) {
+	return storage.TimelineData{}, errors.New("profile timeline db unavailable")
+}
+
+func (s timelineErrStore) Ping(_ context.Context) error {
+	return errors.New("db ping failed")
 }
 
 func TestTimelineHealthQueryErrorMessage(t *testing.T) {
@@ -991,7 +996,7 @@ func TestTimelineHealthQueryErrorMessage(t *testing.T) {
 		t.Fatalf("upsert profile: %v", err)
 	}
 	h := httpapi.NewHandler(httpapi.Config{
-		Store: healthErrStore{Store: baseStore},
+		Store: timelineErrStore{Store: baseStore},
 	})
 
 	for _, query := range []string{
@@ -1004,8 +1009,8 @@ func TestTimelineHealthQueryErrorMessage(t *testing.T) {
 		if rec.Code != http.StatusInternalServerError {
 			t.Fatalf("%s: expected 500, got %d: %s", query, rec.Code, rec.Body.String())
 		}
-		if !strings.Contains(rec.Body.String(), "server failed to query health data") {
-			t.Fatalf("%s: expected health query error message, got %s", query, rec.Body.String())
+		if !strings.Contains(rec.Body.String(), "server failed to query timeline data") {
+			t.Fatalf("%s: expected timeline query error message, got %s", query, rec.Body.String())
 		}
 	}
 }
@@ -1359,5 +1364,190 @@ func TestNilStoreFailsClosedAcrossAllRoutes(t *testing.T) {
 				t.Fatalf("%s: got status %d (%s), want 503", tc.name, rec.Code, rec.Body.String())
 			}
 		})
+	}
+}
+
+func TestTrustedProxiesAllowDenyAndForwardedHTTPS(t *testing.T) {
+	store := openTestStore(t)
+	trusted := []netip.Prefix{
+		netip.MustParsePrefix("127.0.0.1/32"),
+		netip.MustParsePrefix("100.64.0.0/24"),
+	}
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:          store,
+		TrustedProxies: trusted,
+		Now:            func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	// Untrusted peer IP is rejected with 403 before routing.
+	deniedReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil)
+	deniedReq.RemoteAddr = "198.51.100.10:43210"
+	deniedRec := httptest.NewRecorder()
+	h.ServeHTTP(deniedRec, deniedReq)
+	if deniedRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for untrusted proxy, got %d: %s", deniedRec.Code, deniedRec.Body.String())
+	}
+	if !strings.Contains(deniedRec.Body.String(), `"untrusted proxy"`) {
+		t.Fatalf("expected untrusted proxy error body, got %s", deniedRec.Body.String())
+	}
+
+	// Allowed peer IP within CIDR passes through.
+	allowedReq := httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil)
+	allowedReq.RemoteAddr = "100.64.0.42:55555"
+	allowedRec := httptest.NewRecorder()
+	h.ServeHTTP(allowedRec, allowedReq)
+	if allowedRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for trusted proxy, got %d: %s", allowedRec.Code, allowedRec.Body.String())
+	}
+
+	// When TrustedProxies is set and X-Forwarded-Proto is https, http Origin is rejected.
+	httpOriginReq := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"Alex"}`))
+	httpOriginReq.RemoteAddr = "127.0.0.1:12345"
+	httpOriginReq.Host = "pm.example.test"
+	httpOriginReq.Header.Set("Content-Type", "application/json")
+	httpOriginReq.Header.Set("X-Forwarded-Proto", "https")
+	httpOriginReq.Header.Set("Origin", "http://pm.example.test")
+	httpOriginRec := httptest.NewRecorder()
+	h.ServeHTTP(httpOriginRec, httpOriginReq)
+	if httpOriginRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for http Origin behind X-Forwarded-Proto: https, got %d: %s", httpOriginRec.Code, httpOriginRec.Body.String())
+	}
+
+	// Matching https Origin behind X-Forwarded-Proto: https succeeds.
+	httpsOriginReq := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"Alex"}`))
+	httpsOriginReq.RemoteAddr = "127.0.0.1:12345"
+	httpsOriginReq.Host = "pm.example.test"
+	httpsOriginReq.Header.Set("Content-Type", "application/json")
+	httpsOriginReq.Header.Set("X-Forwarded-Proto", "https")
+	httpsOriginReq.Header.Set("Origin", "https://pm.example.test")
+	httpsOriginRec := httptest.NewRecorder()
+	h.ServeHTTP(httpsOriginRec, httpsOriginReq)
+	if httpsOriginRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for https Origin behind X-Forwarded-Proto: https, got %d: %s", httpsOriginRec.Code, httpsOriginRec.Body.String())
+	}
+
+	// Matching http Referer without Origin/Sec-Fetch-Site is rejected behind X-Forwarded-Proto: https.
+	httpRefReq := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(`{"profile_id":"p2","display_name":"Sam"}`))
+	httpRefReq.RemoteAddr = "127.0.0.1:12345"
+	httpRefReq.Host = "pm.example.test"
+	httpRefReq.Header.Set("Content-Type", "application/json")
+	httpRefReq.Header.Set("X-Forwarded-Proto", "https")
+	httpRefReq.Header.Set("Referer", "http://pm.example.test/dashboard")
+	httpRefRec := httptest.NewRecorder()
+	h.ServeHTTP(httpRefRec, httpRefReq)
+	if httpRefRec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for http Referer behind X-Forwarded-Proto: https, got %d: %s", httpRefRec.Code, httpRefRec.Body.String())
+	}
+}
+
+func TestHealthzEndpoint(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{Store: store})
+
+	// Healthy SQLite store returns 200 {"status":"ok"}.
+	req := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 on /healthz, got %d: %s", rec.Code, rec.Body.String())
+	}
+	if !strings.Contains(rec.Body.String(), `"status":"ok"`) {
+		t.Fatalf("unexpected /healthz body: %s", rec.Body.String())
+	}
+
+	// Non-GET method returns 405.
+	postReq := httptest.NewRequest(http.MethodPost, "/healthz", nil)
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 on POST /healthz, got %d", postRec.Code)
+	}
+
+	// Failing Ping returns 503 {"status":"error"}.
+	errHandler := httpapi.NewHandler(httpapi.Config{Store: timelineErrStore{Store: store}})
+	errRec := httptest.NewRecorder()
+	errHandler.ServeHTTP(errRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if errRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on unhealthy /healthz, got %d: %s", errRec.Code, errRec.Body.String())
+	}
+	if !strings.Contains(errRec.Body.String(), `"status":"error"`) {
+		t.Fatalf("unexpected unhealthy /healthz body: %s", errRec.Body.String())
+	}
+
+	// Nil store returns 503 {"status":"error"}.
+	nilHandler := httpapi.NewHandler(httpapi.Config{})
+	nilRec := httptest.NewRecorder()
+	nilHandler.ServeHTTP(nilRec, httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	if nilRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("expected 503 on nil-store /healthz, got %d: %s", nilRec.Code, nilRec.Body.String())
+	}
+}
+
+func TestProfileTimelineMarksMissingWhenAssignedDeviceHasNoHeartbeats(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	if err := store.UpsertProfile(ctx, "alex", "Alex", base); err != nil {
+		t.Fatalf("upsert profile: %v", err)
+	}
+	// Device 1 reports a healthy heartbeat covering the window.
+	if _, err := store.SaveBatch(ctx, model.ReportBatch{
+		BatchID:     "b-dev1",
+		DeviceID:    "dev-1",
+		DeviceLabel: "Phone 1",
+		SentAtMs:    base + 15*minMs,
+		Heartbeat: &model.Heartbeat{
+			TimestampMs:               base + 15*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			AppVersion:                "1.0.0",
+			AndroidSDK:                35,
+			DeviceModel:               "Pixel",
+			ReportIntervalMinutes:     15,
+		},
+	}, "cn-1", base+15*minMs); err != nil {
+		t.Fatalf("save dev-1 batch: %v", err)
+	}
+	// Device 2 exists and is assigned to the profile, with zero heartbeats.
+	if _, err := store.SaveBatch(ctx, model.ReportBatch{
+		BatchID:     "b-dev2",
+		DeviceID:    "dev-2",
+		DeviceLabel: "Tablet 2",
+		SentAtMs:    base,
+	}, "cn-2", base); err != nil {
+		t.Fatalf("save dev-2 batch: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "dev-1", "alex"); err != nil {
+		t.Fatalf("assign dev-1: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "dev-2", "alex"); err != nil {
+		t.Fatalf("assign dev-2: %v", err)
+	}
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+		Now:   func() time.Time { return time.UnixMilli(base + 15*minMs) },
+	})
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?profile_id=alex&start_ms=1700000000000&end_ms=1700000900000&bucket_minutes=5",
+		nil,
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var summary aggregate.TimelineSummary
+	if err := json.Unmarshal(rec.Body.Bytes(), &summary); err != nil {
+		t.Fatalf("decode timeline summary: %v", err)
+	}
+	if summary.AliveBuckets != 0 || summary.MissingBuckets != 3 {
+		t.Fatalf("expected 0 alive and 3 missing buckets when dev-2 has zero heartbeats, got alive=%d missing=%d",
+			summary.AliveBuckets, summary.MissingBuckets)
 	}
 }

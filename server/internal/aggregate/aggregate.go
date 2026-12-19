@@ -539,10 +539,12 @@ func labelOrPkg(labels map[string]string, pkg string) string {
 const heartbeatGraceMs = 5 * msPerMinute
 
 // AttachHealth populates per-bucket heartbeat status, disabled permissions, and server check-in counts.
+// Pass expectedDeviceIDs so assigned profile devices with zero heartbeats mark buckets as missing.
 func AttachHealth(
 	summary *TimelineSummary,
 	heartbeats []model.Heartbeat,
 	checkins []model.ServerCheckin,
+	expectedDeviceIDs ...string,
 ) {
 	if summary == nil || len(summary.Buckets) == 0 {
 		return
@@ -591,7 +593,14 @@ func AttachHealth(
 		}
 	}
 
-	devIndex := make(map[string]int)
+	devIndex := make(map[string]int, len(expectedDeviceIDs))
+	for _, devID := range expectedDeviceIDs {
+		if devID != "" {
+			if _, ok := devIndex[devID]; !ok {
+				devIndex[devID] = len(devIndex)
+			}
+		}
+	}
 	for _, hb := range sortedHBs {
 		if hb.DeviceID != "" {
 			if _, ok := devIndex[hb.DeviceID]; !ok {
