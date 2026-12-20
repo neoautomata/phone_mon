@@ -1,0 +1,118 @@
+//go:build linux
+
+// Package ipc implements authenticated local IPC for Linux:
+// 1. socketpair JSON framing between the root daemon and per-session user helpers.
+// 2. SO_PEERCRED-authenticated read-only 7-day activity Unix socket for monitored users.
+package ipc
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"phone_mon/desktop/internal/store"
+)
+
+// HelperEvent carries one telemetry or keepalive message from the unprivileged helper to the daemon.
+type HelperEvent struct {
+	Type        string `json:"type"` // "keepalive", "focus", "media", "bridge_status"
+	TimestampMs int64  `json:"ts_ms"`
+	Bridge      string `json:"bridge,omitempty"`
+	AppID       string `json:"app_id,omitempty"`
+	WMClass     string `json:"wm_class,omitempty"`
+	PID         int    `json:"pid,omitempty"`
+	KeepAbove   bool   `json:"keep_above,omitempty"`
+	Playing     bool   `json:"playing,omitempty"`
+	AudioOutput string `json:"audio_output,omitempty"`
+	MediaTitle  string `json:"media_title,omitempty"`
+	MediaArtist string `json:"media_artist,omitempty"`
+	WindowOK    bool   `json:"window_ok,omitempty"`
+	MediaOK     bool   `json:"media_ok,omitempty"`
+}
+
+// ActivityProvider returns the 7-day privacy-scoped activity summary for uidStr.
+type ActivityProvider func(ctx context.Context, uidStr string) (store.LocalActivitySummary, bool, error)
+
+// ServeActivitySocket serves read-only 7-day activity summaries over a Unix socket.
+// Each client is authenticated via kernel SO_PEERCRED and only receives data for its own UID.
+func ServeActivitySocket(ctx context.Context, sockPath string, provider ActivityProvider) error {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		return fmt.Errorf("create socket dir: %w", err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen activity socket: %w", err)
+	}
+	// Allow local non-root monitored users to connect; SO_PEERCRED enforces per-UID isolation.
+	if err := os.Chmod(sockPath, 0o666); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod activity socket: %w", err)
+	}
+
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			continue
+		}
+		go handleActivityConn(ctx, conn, provider)
+	}
+}
+
+func handleActivityConn(ctx context.Context, conn net.Conn, provider ActivityProvider) {
+	defer func() { _ = conn.Close() }()
+	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+
+	uid, err := peerUID(conn)
+	if err != nil {
+		return
+	}
+	summary, ok, err := provider(ctx, strconv.FormatUint(uint64(uid), 10))
+	if err != nil {
+		_ = json.NewEncoder(conn).Encode(map[string]string{"error": "failed to load activity"})
+		return
+	}
+	if !ok {
+		_ = json.NewEncoder(conn).Encode(map[string]string{"status": "unmonitored"})
+		return
+	}
+	_ = json.NewEncoder(conn).Encode(summary)
+}
+
+func peerUID(conn net.Conn) (uint32, error) {
+	uc, ok := conn.(*net.UnixConn)
+	if !ok {
+		return 0, errors.New("connection is not a Unix socket")
+	}
+	raw, err := uc.SyscallConn()
+	if err != nil {
+		return 0, err
+	}
+	var cred *unix.Ucred
+	var credErr error
+	if err := raw.Control(func(fd uintptr) {
+		cred, credErr = unix.GetsockoptUcred(int(fd), unix.SOL_SOCKET, unix.SO_PEERCRED)
+	}); err != nil {
+		return 0, err
+	}
+	if credErr != nil {
+		return 0, credErr
+	}
+	return cred.Uid, nil
+}

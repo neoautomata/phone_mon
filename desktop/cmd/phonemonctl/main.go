@@ -1,0 +1,214 @@
+//go:build linux
+
+// Command phonemonctl manages Linux desktop pairing, bridge installation, and local
+// 7-day read-only activity inspection.
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"flag"
+	"fmt"
+	"net"
+	"os"
+	"os/exec"
+	"os/user"
+	"time"
+
+	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/linux/bridges"
+	"phone_mon/desktop/internal/linux/daemon"
+	"phone_mon/desktop/internal/linux/tpm"
+	"phone_mon/desktop/internal/store"
+	"phone_mon/desktop/internal/syncclient"
+)
+
+func main() {
+	if len(os.Args) < 2 {
+		printUsage()
+		os.Exit(2)
+	}
+	sub := os.Args[1]
+	args := os.Args[2:]
+
+	var err error
+	switch sub {
+	case "pair":
+		err = runPair(args)
+	case "install-bridges":
+		err = runInstallBridges(args)
+	case "status":
+		err = runStatus(args)
+	default:
+		printUsage()
+		os.Exit(2)
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		os.Exit(1)
+	}
+}
+
+func printUsage() {
+	fmt.Fprintln(os.Stderr, "Usage: phonemonctl <pair|install-bridges|status> [flags]")
+}
+
+func runPair(args []string) error {
+	fs := flag.NewFlagSet("pair", flag.ContinueOnError)
+	cfgPath := fs.String("config", "/etc/phonemon/config.json", "Path to PhoneMon config JSON")
+	stateDir := fs.String("state-dir", "/var/lib/phonemon", "Root-owned state directory")
+	username := fs.String("user", "", "Linux username to monitor")
+	deviceID := fs.String("device-id", "", "PhoneMon device_id for this user")
+	deviceLabel := fs.String("label", "", "Display label for this device")
+	ingestURL := fs.String("url", "", "HTTPS ingest URL (for example https://pm.example.com/ingest/v1)")
+	token := fs.String("token", "", "One-time pairing token from the dashboard")
+	pairURI := fs.String("pair-uri", "", "Full phonemon://pair?... URI from the dashboard")
+	certPEM := fs.String("cert-pem", "", "Path to client certificate PEM")
+	keyPEM := fs.String("key-pem", "", "Path to client private key PEM")
+	caPEM := fs.String("ca-pem", "", "Optional path to custom server CA PEM")
+	interval := fs.Int("interval", 15, "Report interval in minutes (15 to 1440)")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+
+	if *pairURI != "" {
+		parsed, err := config.ParsePairingURI(*pairURI)
+		if err != nil {
+			return err
+		}
+		if *token == "" {
+			*token = parsed.Token
+		}
+		if *ingestURL == "" {
+			*ingestURL = parsed.IngestURL
+		}
+		if *deviceID == "" {
+			*deviceID = parsed.DeviceID
+		}
+		if *deviceLabel == "" {
+			*deviceLabel = parsed.DeviceLabel
+		}
+		if parsed.ReportIntervalMinutes >= 15 {
+			*interval = parsed.ReportIntervalMinutes
+		}
+	}
+
+	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
+		return fmt.Errorf("flags -user, -device-id, -url, and -token (or -pair-uri) are required")
+	}
+	usr, err := user.Lookup(*username)
+	if err != nil {
+		return fmt.Errorf("lookup Linux user %q: %w", *username, err)
+	}
+	if *deviceLabel == "" {
+		host, _ := os.Hostname()
+		*deviceLabel = fmt.Sprintf("%s (%s)", host, *username)
+	}
+
+	signer, err := tpm.LoadOrCreateSigner(*stateDir, *deviceID)
+	if err != nil {
+		return err
+	}
+	client, err := syncclient.New(syncclient.Options{
+		IngestURL:     *ingestURL,
+		ClientCertPEM: *certPEM,
+		ClientKeyPEM:  *keyPEM,
+		CustomCAPEM:   *caPEM,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	resp, err := client.Pair(ctx, *deviceID, *deviceLabel, *token, signer)
+	if err != nil {
+		return fmt.Errorf("pair device: %w", err)
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		cfg = config.Config{
+			IngestURL:             *ingestURL,
+			ClientCertPEM:         *certPEM,
+			ClientKeyPEM:          *keyPEM,
+			CustomCAPEM:           *caPEM,
+			ReportIntervalMinutes: *interval,
+			StateDir:              *stateDir,
+		}
+	}
+	updated := false
+	entry := config.MonitoredUser{
+		Username:    usr.Username,
+		AccountID:   usr.Uid,
+		DeviceID:    *deviceID,
+		DeviceLabel: *deviceLabel,
+	}
+	for i, existing := range cfg.MonitoredUsers {
+		if existing.AccountID == usr.Uid || existing.DeviceID == *deviceID {
+			cfg.MonitoredUsers[i] = entry
+			updated = true
+			break
+		}
+	}
+	if !updated {
+		cfg.MonitoredUsers = append(cfg.MonitoredUsers, entry)
+	}
+	if err := config.Save(*cfgPath, cfg); err != nil {
+		return fmt.Errorf("save config: %w", err)
+	}
+	fmt.Printf("Paired user %s (UID %s) as device %s (key %s, hardware_backed=%v).\n",
+		usr.Username, usr.Uid, *deviceID, resp.KeyFingerprint, resp.HardwareBacked)
+	return nil
+}
+
+func runInstallBridges(args []string) error {
+	fs := flag.NewFlagSet("install-bridges", flag.ContinueOnError)
+	rootDir := fs.String("root", "/", "Target root directory")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	if err := bridges.InstallAll(*rootDir); err != nil {
+		return err
+	}
+	if *rootDir == "/" {
+		if _, err := exec.LookPath("dconf"); err == nil {
+			_ = exec.Command("dconf", "update").Run()
+		}
+	}
+	fmt.Println("Installed GNOME Shell extension, dconf locks, KDE Plasma 6 KWin script, and systemd unit.")
+	return nil
+}
+
+func runStatus(args []string) error {
+	fs := flag.NewFlagSet("status", flag.ContinueOnError)
+	sockPath := fs.String("socket", daemon.ActivitySockPath, "Path to PhoneMon activity Unix socket")
+	if err := fs.Parse(args); err != nil {
+		return err
+	}
+	conn, err := net.DialTimeout("unix", *sockPath, 3*time.Second)
+	if err != nil {
+		return fmt.Errorf("connect to %s: %w", *sockPath, err)
+	}
+	defer func() { _ = conn.Close() }()
+
+	var raw map[string]any
+	if err := json.NewDecoder(conn).Decode(&raw); err != nil {
+		return fmt.Errorf("decode status: %w", err)
+	}
+	if status, ok := raw["status"].(string); ok && status == "unmonitored" {
+		fmt.Println("This user account is not monitored by PhoneMon.")
+		return nil
+	}
+	encoded, _ := json.Marshal(raw)
+	var sum store.LocalActivitySummary
+	if err := json.Unmarshal(encoded, &sum); err != nil {
+		return err
+	}
+	fmt.Printf("Device: %s (last 7 days)\n", sum.DeviceID)
+	fmt.Printf("Screen On: %d min | Foreground: %d min\n", sum.TotalScreenOnMs/60000, sum.TotalForegoundMs/60000)
+	for _, app := range sum.AppTotals {
+		fmt.Printf("  %-28s %d min\n", app.AppLabel, app.DurationMs/60000)
+	}
+	return nil
+}

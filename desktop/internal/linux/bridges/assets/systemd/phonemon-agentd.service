@@ -1,0 +1,21 @@
+[Unit]
+Description=PhoneMon Root Desktop Monitoring Daemon
+After=network-online.target systemd-logind.service
+Wants=network-online.target
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/phonemon-agentd -config /etc/phonemon/config.json
+Restart=always
+RestartSec=5s
+WatchdogSec=60s
+ProtectSystem=strict
+ReadWritePaths=/var/lib/phonemon /run/phonemon
+ProtectHome=read-only
+PrivateTmp=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+
+[Install]
+WantedBy=multi-user.target

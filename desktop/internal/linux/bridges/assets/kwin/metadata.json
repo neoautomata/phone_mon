@@ -1,0 +1,10 @@
+{
+  "KPlugin": {
+    "Id": "phonemon",
+    "Name": "PhoneMon Focus Bridge",
+    "Description": "Reports active window class, PID, and keep-above state to the local PhoneMon session helper.",
+    "Version": "1.0"
+  },
+  "X-Plasma-API": "javascript",
+  "X-Plasma-MainScript": "code/main.js"
+}

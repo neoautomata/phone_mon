@@ -1,0 +1,558 @@
+//go:build linux
+
+// Package daemon implements the root Linux monitoring service (phonemon-agentd) and
+// its unprivileged per-session user helper (--helper).
+package daemon
+
+import (
+	"bufio"
+	"context"
+	"encoding/json"
+	"fmt"
+	"log"
+	"os"
+	"os/exec"
+	"os/signal"
+	"os/user"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"syscall"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/linux/bridges"
+	"phone_mon/desktop/internal/linux/ipc"
+	"phone_mon/desktop/internal/linux/netwatch"
+	"phone_mon/desktop/internal/linux/procmeta"
+	"phone_mon/desktop/internal/linux/sysclock"
+	"phone_mon/desktop/internal/linux/tpm"
+	"phone_mon/desktop/internal/runner"
+	"phone_mon/desktop/internal/store"
+	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/tracker"
+)
+
+const (
+	AppVersion       = "0.2.0-linux"
+	ActivitySockPath = "/run/phonemon/activity.sock"
+)
+
+type activeSession struct {
+	SessionID string
+	UID       string
+	Username  string
+	Type      string // "wayland", "x11", "tty", "unspecified"
+	Active    bool
+	Locked    bool
+	LeaderPID int
+}
+
+type helperHandle struct {
+	mu          sync.Mutex
+	cmd         *exec.Cmd
+	lastAliveMs int64
+	windowOK    bool
+	mediaOK     bool
+	killCount   int
+	cancel      context.CancelFunc
+}
+
+// Run starts the root Linux PhoneMon daemon and blocks until ctx is canceled or SIGTERM/SIGINT arrives.
+func Run(ctx context.Context, cfgPath string) error {
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config: %w", err)
+	}
+	if err := os.MkdirAll(cfg.StateDir, 0o700); err != nil {
+		return fmt.Errorf("create state dir: %w", err)
+	}
+
+	st, err := store.Open(filepath.Join(cfg.StateDir, "phonemon-agent.db"))
+	if err != nil {
+		return fmt.Errorf("open store: %w", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	client, err := syncclient.New(syncclient.Options{
+		IngestURL:     cfg.IngestURL,
+		ClientCertPEM: cfg.ClientCertPEM,
+		ClientKeyPEM:  cfg.ClientKeyPEM,
+		CustomCAPEM:   cfg.CustomCAPEM,
+	})
+	if err != nil {
+		return fmt.Errorf("create sync client: %w", err)
+	}
+
+	allowed := make(map[string]string, len(cfg.MonitoredUsers))
+	signers := make(map[string]crypto.Signer, len(cfg.MonitoredUsers))
+	for _, u := range cfg.MonitoredUsers {
+		allowed[u.AccountID] = u.DeviceID
+		s, err := tpm.LoadOrCreateSigner(cfg.StateDir, u.DeviceID)
+		if err != nil {
+			return err
+		}
+		signers[u.DeviceID] = s
+	}
+
+	eng := tracker.NewEngine(allowed)
+	clk := sysclock.Clock{}
+	platform := runner.PlatformInfo{
+		AppVersion:  AppVersion,
+		DeviceModel: hostModel(),
+		Platform:    "linux",
+		OSVersion:   readOSPrettyName(),
+	}
+	coord := runner.New(cfg, platform, clk, eng, st, client, signers)
+
+	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	defer stop()
+
+	// 1. Start SO_PEERCRED-authenticated read-only 7-day local Activity socket.
+	go func() {
+		if err := ipc.ServeActivitySocket(runCtx, ActivitySockPath, func(c context.Context, uidStr string) (store.LocalActivitySummary, bool, error) {
+			u, ok := cfg.FindByAccountID(uidStr)
+			if !ok {
+				return store.LocalActivitySummary{}, false, nil
+			}
+			sum, err := st.QueryLocalActivity7d(c, u.DeviceID, clk.WallNowMs())
+			return sum, true, err
+		}); err != nil {
+			log.Printf("activity socket stopped: %v", err)
+		}
+	}()
+
+	// 2. Watch CLOCK_REALTIME jumps (catches manual clock edits and NTP correcting BIOS clock drift).
+	go func() {
+		_ = sysclock.WatchClockSet(runCtx, func() {
+			for _, u := range cfg.MonitoredUsers {
+				_ = coord.FlushAndRecord(runCtx, u, "periodic", runner.HealthStatus{
+					SessionMonitorOK:  true,
+					MediaHelperOK:     true,
+					WindowTrackerOK:   true,
+					ServiceWatchdogOK: true,
+				}, nil)
+			}
+		})
+	}()
+
+	helpers := make(map[string]*helperHandle) // uid -> helperHandle
+	var helpersMu sync.Mutex
+	var pendingAlertsMu sync.Mutex
+	pendingAlerts := make(map[string][]string) // deviceID -> alerts
+
+	addAlert := func(deviceID, alert string) {
+		pendingAlertsMu.Lock()
+		defer pendingAlertsMu.Unlock()
+		pendingAlerts[deviceID] = append(pendingAlerts[deviceID], alert)
+	}
+	drainAlerts := func(deviceID string) []string {
+		pendingAlertsMu.Lock()
+		defer pendingAlertsMu.Unlock()
+		out := pendingAlerts[deviceID]
+		delete(pendingAlerts, deviceID)
+		return out
+	}
+
+	// 3. Boot check for every allowlisted user (detects backward BIOS clock edit across reboot).
+	for _, u := range cfg.MonitoredUsers {
+		_ = coord.FlushAndRecord(runCtx, u, "boot", runner.HealthStatus{
+			SessionMonitorOK:  true,
+			MediaHelperOK:     true,
+			WindowTrackerOK:   true,
+			ServiceWatchdogOK: true,
+		}, nil)
+	}
+
+	pollTicker := time.NewTicker(5 * time.Second)
+	defer pollTicker.Stop()
+
+	reportInterval := time.Duration(cfg.ReportIntervalMinutes) * time.Minute
+	reportTicker := time.NewTicker(reportInterval)
+	defer reportTicker.Stop()
+
+	activeByUID := make(map[string]bool)
+
+	for {
+		select {
+		case <-runCtx.Done():
+			// Clean shutdown lifecycle heartbeat for every allowlisted user.
+			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+			for _, u := range cfg.MonitoredUsers {
+				_ = coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", runner.HealthStatus{
+					SessionMonitorOK:  true,
+					MediaHelperOK:     true,
+					WindowTrackerOK:   true,
+					ServiceWatchdogOK: true,
+				})
+			}
+			cancel()
+			return nil
+
+		case <-pollTicker.C:
+			nowMs := clk.WallNowMs()
+			sessions := queryLogindSessions()
+			dpmsOn := isAnyDisplayOn()
+			netSnap := netwatch.ScanSysfs("/sys/class/net")
+
+			seenActive := make(map[string]bool)
+			for _, sess := range sessions {
+				u, monitored := cfg.FindByAccountID(sess.UID)
+				if !monitored {
+					// Strict privacy boundary: ignore unmonitored parent/admin sessions completely.
+					continue
+				}
+				seenActive[sess.UID] = true
+				screenActive := sess.Active && !sess.Locked && dpmsOn
+				eng.SetScreenActive(sess.UID, screenActive, nowMs)
+
+				// Gate network hotspot/tethering attribution strictly on active allowlisted user.
+				if sess.Active && !sess.Locked && netSnap.HotspotActive {
+					eng.SetHotspot(sess.UID, true, netSnap.HotspotSource, nowMs)
+				} else {
+					eng.SetHotspot(sess.UID, false, "", nowMs)
+				}
+				if sess.Active && len(netSnap.VPNBypassIfaces) > 0 {
+					addAlert(u.DeviceID, "linux_vpn_bypass:"+strings.Join(netSnap.VPNBypassIfaces, ","))
+				}
+
+				// Audit compositor env and user extension shadowing.
+				if sess.Type == "wayland" || sess.Type == "x11" {
+					if homeDir := lookupHomeDir(u.Username); homeDir != "" {
+						for _, sh := range procmeta.CheckUserExtensionShadow(homeDir, bridges.GNOMEExtensionUUID, bridges.KWinScriptID) {
+							addAlert(u.DeviceID, sh)
+						}
+					}
+					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, addAlert, clk)
+				} else if sess.Active && (sess.Type == "tty" || sess.Type == "unspecified") {
+					eng.SetForeground(sess.UID, "linux."+sess.Type, strings.ToUpper(sess.Type)+" Session", nowMs)
+				}
+			}
+
+			// Detect logouts of previously active allowlisted users.
+			for uid, wasActive := range activeByUID {
+				if wasActive && !seenActive[uid] {
+					if u, ok := cfg.FindByAccountID(uid); ok {
+						stopHelper(&helpersMu, helpers, uid)
+						_ = coord.HandleLifecycleTransition(runCtx, u, "user_logout", runner.HealthStatus{
+							SessionMonitorOK:  true,
+							MediaHelperOK:     true,
+							WindowTrackerOK:   true,
+							ServiceWatchdogOK: true,
+						})
+					}
+				}
+			}
+			activeByUID = seenActive
+
+		case <-reportTicker.C:
+			for _, u := range cfg.MonitoredUsers {
+				if !activeByUID[u.AccountID] {
+					// Do not emit active periodic heartbeats while user is logged out
+					// (prevents leaking parent PC power-on times into child timelines).
+					continue
+				}
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				alerts := drainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, alerts); err != nil {
+					log.Printf("flush %s failed: %v", u.DeviceID, err)
+					continue
+				}
+				if err := coord.SyncUser(runCtx, u); err != nil {
+					log.Printf("sync %s failed: %v", u.DeviceID, err)
+				}
+			}
+		}
+	}
+}
+
+func ensureHelperRunning(
+	ctx context.Context,
+	mu *sync.Mutex,
+	helpers map[string]*helperHandle,
+	u config.MonitoredUser,
+	eng *tracker.Engine,
+	addAlert func(deviceID, alert string),
+	clk sysclock.Clock,
+) {
+	mu.Lock()
+	if existing, ok := helpers[u.AccountID]; ok {
+		existing.mu.Lock()
+		stalled := existing.lastAliveMs > 0 && clk.WallNowMs()-existing.lastAliveMs > 30_000
+		existing.mu.Unlock()
+		if !stalled {
+			mu.Unlock()
+			return
+		}
+		// Helper stalled (possible SIGSTOP freeze); record tamper alert and respawn.
+		addAlert(u.DeviceID, "linux_helper_stalled:uid="+u.AccountID)
+		existing.cancel()
+		delete(helpers, u.AccountID)
+	}
+	mu.Unlock()
+
+	uidNum, err := strconv.ParseUint(u.AccountID, 10, 32)
+	if err != nil {
+		return
+	}
+	gidNum := uidNum
+	if usr, err := user.LookupId(u.AccountID); err == nil {
+		if parsedGid, err := strconv.ParseUint(usr.Gid, 10, 32); err == nil {
+			gidNum = parsedGid
+		}
+	}
+
+	fds, err := unix.Socketpair(unix.AF_UNIX, unix.SOCK_STREAM|unix.SOCK_CLOEXEC, 0)
+	if err != nil {
+		return
+	}
+	parentFile := os.NewFile(uintptr(fds[0]), "helper-parent")
+	childFile := os.NewFile(uintptr(fds[1]), "helper-child")
+
+	exe, err := os.Executable()
+	if err != nil {
+		_ = parentFile.Close()
+		_ = childFile.Close()
+		return
+	}
+
+	hCtx, hCancel := context.WithCancel(ctx)
+	cmd := exec.CommandContext(hCtx, exe, "--helper")
+	cmd.ExtraFiles = []*os.File{childFile} // Inherited as fd 3 in child.
+	cmd.Env = []string{
+		"XDG_RUNTIME_DIR=/run/user/" + u.AccountID,
+		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + u.AccountID + "/bus",
+		"HOME=" + lookupHomeDir(u.Username),
+	}
+	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Credential: &syscall.Credential{
+			Uid: uint32(uidNum),
+			Gid: uint32(gidNum),
+		},
+	}
+
+	if err := cmd.Start(); err != nil {
+		_ = parentFile.Close()
+		_ = childFile.Close()
+		hCancel()
+		return
+	}
+	_ = childFile.Close()
+
+	hh := &helperHandle{
+		cmd:         cmd,
+		lastAliveMs: clk.WallNowMs(),
+		windowOK:    true,
+		mediaOK:     true,
+		cancel:      hCancel,
+	}
+	mu.Lock()
+	helpers[u.AccountID] = hh
+	mu.Unlock()
+
+	go func() {
+		defer func() {
+			_ = parentFile.Close()
+			_ = cmd.Wait()
+			mu.Lock()
+			if helpers[u.AccountID] == hh {
+				delete(helpers, u.AccountID)
+			}
+			mu.Unlock()
+			if hCtx.Err() == nil {
+				addAlert(u.DeviceID, "linux_helper_killed:uid="+u.AccountID)
+			}
+		}()
+
+		sc := bufio.NewScanner(parentFile)
+		for sc.Scan() {
+			var ev ipc.HelperEvent
+			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
+				continue
+			}
+			nowMs := clk.WallNowMs()
+			hh.mu.Lock()
+			hh.lastAliveMs = nowMs
+			if ev.Type == "bridge_status" {
+				hh.windowOK = ev.WindowOK
+				hh.mediaOK = ev.MediaOK
+			}
+			hh.mu.Unlock()
+
+			switch ev.Type {
+			case "focus":
+				id := resolvePIDInRoot(ev.PID, ev.AppID, ev.WMClass)
+				eng.SetForeground(u.AccountID, id.PackageName, id.AppLabel, nowMs)
+				if id.NestedCompositor {
+					addAlert(u.DeviceID, "linux_nested_compositor:"+id.PackageName)
+				}
+				if ev.KeepAbove {
+					eng.SetPip(u.AccountID, id.PackageName, id.AppLabel, "", "", "accessibility", nowMs)
+				} else {
+					eng.SetPip(u.AccountID, "", "", "", "", "", nowMs)
+				}
+			case "media":
+				id := resolvePIDInRoot(ev.PID, ev.AppID, "")
+				out := ev.AudioOutput
+				if out == "" {
+					out = "other"
+				}
+				eng.SetMedia(u.AccountID, tracker.MediaKey{
+					PackageName: id.PackageName,
+					AppLabel:    id.AppLabel,
+					ScreenState: "screen_on",
+					AudioOutput: out,
+					MediaTitle:  ev.MediaTitle,
+					MediaArtist: ev.MediaArtist,
+				}, ev.Playing, nowMs)
+			}
+		}
+	}()
+}
+
+func stopHelper(mu *sync.Mutex, helpers map[string]*helperHandle, uid string) {
+	mu.Lock()
+	hh, ok := helpers[uid]
+	if ok {
+		delete(helpers, uid)
+	}
+	mu.Unlock()
+	if ok {
+		hh.cancel()
+	}
+}
+
+func evaluateHelperHealth(mu *sync.Mutex, helpers map[string]*helperHandle, uid string, nowMs int64) runner.HealthStatus {
+	mu.Lock()
+	hh, ok := helpers[uid]
+	mu.Unlock()
+	if !ok {
+		return runner.HealthStatus{
+			SessionMonitorOK:  true,
+			MediaHelperOK:     false,
+			WindowTrackerOK:   false,
+			ServiceWatchdogOK: true,
+		}
+	}
+	hh.mu.Lock()
+	defer hh.mu.Unlock()
+	alive := nowMs-hh.lastAliveMs <= 30_000
+	return runner.HealthStatus{
+		SessionMonitorOK:  true,
+		MediaHelperOK:     alive && hh.mediaOK,
+		WindowTrackerOK:   alive && hh.windowOK,
+		ServiceWatchdogOK: true,
+	}
+}
+
+func resolvePIDInRoot(pid int, appID, wmClass string) procmeta.AppIdentity {
+	var exePath, cgroup string
+	var env map[string]string
+	if pid > 0 {
+		pidStr := strconv.Itoa(pid)
+		if exe, err := os.Readlink(filepath.Join("/proc", pidStr, "exe")); err == nil {
+			exePath = exe
+		}
+		if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "cgroup")); err == nil {
+			cgroup = string(raw)
+		}
+		if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "environ")); err == nil {
+			env = procmeta.ReadProcEnviron(raw)
+		}
+	}
+	fallback := appID
+	if fallback == "" {
+		fallback = wmClass
+	}
+	return procmeta.ResolveAppIdentity(exePath, cgroup, env, fallback)
+}
+
+func queryLogindSessions() []activeSession {
+	out, err := exec.Command("loginctl", "list-sessions", "--no-legend", "--no-pager").Output()
+	if err != nil {
+		return nil
+	}
+	var sessions []activeSession
+	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
+		fields := strings.Fields(line)
+		if len(fields) < 3 {
+			continue
+		}
+		sessID, uid, uname := fields[0], fields[1], fields[2]
+		propsOut, err := exec.Command("loginctl", "show-session", sessID, "-p", "Active", "-p", "LockedHint", "-p", "Type", "-p", "Leader").Output()
+		if err != nil {
+			continue
+		}
+		s := activeSession{SessionID: sessID, UID: uid, Username: uname}
+		for _, pl := range strings.Split(string(propsOut), "\n") {
+			k, v, ok := strings.Cut(strings.TrimSpace(pl), "=")
+			if !ok {
+				continue
+			}
+			switch k {
+			case "Active":
+				s.Active = v == "yes"
+			case "LockedHint":
+				s.Locked = v == "yes"
+			case "Type":
+				s.Type = v
+			case "Leader":
+				s.LeaderPID, _ = strconv.Atoi(v)
+			}
+		}
+		sessions = append(sessions, s)
+	}
+	return sessions
+}
+
+func isAnyDisplayOn() bool {
+	matches, err := filepath.Glob("/sys/class/drm/card*-*/dpms")
+	if err != nil || len(matches) == 0 {
+		return true
+	}
+	for _, p := range matches {
+		raw, err := os.ReadFile(p)
+		if err == nil && strings.EqualFold(strings.TrimSpace(string(raw)), "On") {
+			return true
+		}
+	}
+	return false
+}
+
+func lookupHomeDir(username string) string {
+	u, err := user.Lookup(username)
+	if err != nil {
+		return ""
+	}
+	return u.HomeDir
+}
+
+func hostModel() string {
+	if raw, err := os.ReadFile("/sys/devices/virtual/dmi/id/product_name"); err == nil {
+		if s := strings.TrimSpace(string(raw)); s != "" {
+			return s
+		}
+	}
+	h, _ := os.Hostname()
+	if h != "" {
+		return h
+	}
+	return "Linux Desktop"
+}
+
+func readOSPrettyName() string {
+	raw, err := os.ReadFile("/etc/os-release")
+	if err != nil {
+		return "Linux"
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if after, ok := strings.CutPrefix(line, "PRETTY_NAME="); ok {
+			return strings.Trim(after, "\"")
+		}
+	}
+	return "Linux"
+}

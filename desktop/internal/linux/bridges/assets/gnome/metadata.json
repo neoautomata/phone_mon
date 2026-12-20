@@ -1,0 +1,7 @@
+{
+  "uuid": "phonemon@neoautomata.local",
+  "name": "PhoneMon Focus Bridge",
+  "description": "Reports active window app ID, PID, and keep-above state to the local PhoneMon session helper without reading window text.",
+  "shell-version": ["46", "47", "48", "49"],
+  "version": 1
+}

@@ -1,0 +1,4 @@
+/org/gnome/shell/enabled-extensions
+/org/gnome/shell/disabled-extensions
+/org/gnome/shell/disable-user-extensions
+/org/gnome/shell/development-tools
