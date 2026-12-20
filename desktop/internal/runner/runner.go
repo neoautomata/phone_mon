@@ -1,0 +1,234 @@
+// Package runner coordinates clock checks, serialized session flushes, SQLite buffering,
+// and signed mTLS uploads for all allowlisted desktop users.
+package runner
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"net/http"
+	"time"
+
+	"phone_mon/desktop/internal/clock"
+	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/store"
+	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/wire"
+)
+
+// PlatformInfo describes the host OS and agent version reported in heartbeats.
+type PlatformInfo struct {
+	AppVersion  string
+	DeviceModel string
+	Platform    string // "linux" or "windows"
+	OSVersion   string
+}
+
+// HealthStatus reports live capability status for one monitored desktop user.
+type HealthStatus struct {
+	SessionMonitorOK  bool
+	MediaHelperOK     bool
+	WindowTrackerOK   bool
+	ServiceWatchdogOK bool
+}
+
+// SystemClock provides wall time, boot time (advancing during sleep/hibernate), and boot ID.
+type SystemClock interface {
+	WallNowMs() int64
+	BootNowMs() int64
+	BootID() string
+}
+
+// Transport abstracts phonemon-server /ingest/v1 calls for deterministic testing.
+type Transport interface {
+	Ping(ctx context.Context, deviceID string, seq uint64, signer crypto.Signer) (wire.PingResponse, error)
+	UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) error
+}
+
+// Coordinator manages telemetry persistence and upload for allowlisted users.
+type Coordinator struct {
+	cfg      config.Config
+	platform PlatformInfo
+	sysClock SystemClock
+	engine   *tracker.Engine
+	store    *store.Store
+	client   Transport
+	signers  map[string]crypto.Signer // deviceID -> Signer
+}
+
+// New creates a Coordinator with explicit injected dependencies.
+func New(
+	cfg config.Config,
+	platform PlatformInfo,
+	sysClock SystemClock,
+	engine *tracker.Engine,
+	st *store.Store,
+	client Transport,
+	signers map[string]crypto.Signer,
+) *Coordinator {
+	return &Coordinator{
+		cfg:      cfg,
+		platform: platform,
+		sysClock: sysClock,
+		engine:   engine,
+		store:    st,
+		client:   client,
+		signers:  signers,
+	}
+}
+
+// FlushAndRecord serializes clock jump verification, session chunking, and sealed SQLite storage.
+func (c *Coordinator) FlushAndRecord(
+	ctx context.Context,
+	user config.MonitoredUser,
+	source string,
+	health HealthStatus,
+	extraAlerts []string,
+) error {
+	signer := c.signers[user.DeviceID]
+	nowWall := c.sysClock.WallNowMs()
+	nowBoot := c.sysClock.BootNowMs()
+	bootID := c.sysClock.BootID()
+
+	var alerts []string
+	alerts = append(alerts, extraAlerts...)
+
+	prevBL, err := c.store.LoadClockBaseline(ctx, user.DeviceID)
+	if err == nil {
+		res := clock.CheckJump(prevBL, nowWall, nowBoot, bootID, clock.DefaultThresholdMs)
+		alerts = append(alerts, res.Alerts...)
+		_ = c.store.SaveClockBaseline(ctx, user.DeviceID, res.UpdatedBaseline)
+	}
+
+	snap := c.engine.FlushAndChunk(user.DeviceID, nowWall)
+	hb := &wire.Heartbeat{
+		DeviceID:                  user.DeviceID,
+		TimestampMs:               nowWall,
+		UsageAccessGranted:        health.SessionMonitorOK,
+		NotificationAccessGranted: health.MediaHelperOK,
+		AccessibilityEnabled:      health.WindowTrackerOK,
+		BatteryOptIgnored:         health.ServiceWatchdogOK,
+		AppVersion:                c.platform.AppVersion,
+		AndroidSDK:                0,
+		DeviceModel:               c.platform.DeviceModel,
+		ReportIntervalMinutes:     c.cfg.ReportIntervalMinutes,
+		Source:                    source,
+		DeviceClass:               "desktop",
+		Platform:                  c.platform.Platform,
+		OSVersion:                 c.platform.OSVersion,
+	}
+	return c.store.AppendTelemetry(ctx, user.DeviceID, snap, hb, alerts, signer, nowWall)
+}
+
+// SyncUser pings phonemon-server (auditing BIOS/RTC drift) and uploads any pending sealed batch.
+func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) error {
+	signer := c.signers[user.DeviceID]
+	if signer == nil {
+		return fmt.Errorf("no signer configured for device %s", user.DeviceID)
+	}
+
+	// 1. Live signed ping to verify reachability and detect BIOS/RTC clock drift.
+	pingSeq, err := c.store.NextSeq(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	pingResp, pingErr := c.client.Ping(ctx, user.DeviceID, pingSeq, signer)
+	if pingErr != nil {
+		var httpErr *syncclient.HTTPError
+		if errors.As(pingErr, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized {
+			// Record local audit alert if server rejected signed timestamp due to BIOS clock skew.
+			_ = c.store.AppendTelemetry(
+				ctx, user.DeviceID, tracker.Snapshot{}, nil,
+				[]string{"server_ping_rejected_clock_or_sig"}, signer, c.sysClock.WallNowMs(),
+			)
+		}
+		return pingErr
+	}
+	if driftAlert, drifted := clock.CheckServerDrift(c.sysClock.WallNowMs(), pingResp.ServerTimeMs, clock.DefaultThresholdMs); drifted {
+		_ = c.store.AppendTelemetry(
+			ctx, user.DeviceID, tracker.Snapshot{}, nil,
+			[]string{driftAlert}, signer, c.sysClock.WallNowMs(),
+		)
+	}
+
+	// 2. Load pending sealed rows and upload as one signed batch.
+	pending, maxRowID, err := c.store.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		return err
+	}
+	if maxRowID == 0 {
+		return nil
+	}
+
+	nowWall := c.sysClock.WallNowMs()
+	batch := wire.ReportBatch{
+		BatchID:         fmt.Sprintf("%s-%d-%d", user.DeviceID, nowWall, maxRowID),
+		DeviceID:        user.DeviceID,
+		DeviceLabel:     user.DeviceLabel,
+		SentAtMs:        nowWall,
+		AppSessions:     pending.AppSessions,
+		PipSessions:     pending.PipSessions,
+		MediaSessions:   pending.MediaSessions,
+		HotspotSessions: pending.HotspotSessions,
+		Heartbeats:      pending.Heartbeats,
+		IntegrityAlerts: trimAlerts(pending.Alerts, 16),
+	}
+	if batch.AppSessions == nil {
+		batch.AppSessions = []wire.AppSession{}
+	}
+	if batch.PipSessions == nil {
+		batch.PipSessions = []wire.PipSession{}
+	}
+	if batch.MediaSessions == nil {
+		batch.MediaSessions = []wire.MediaSession{}
+	}
+
+	repSeq, err := c.store.NextSeq(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	if err := c.client.UploadReport(ctx, batch, repSeq, signer); err != nil {
+		var httpErr *syncclient.HTTPError
+		if errors.As(err, &httpErr) &&
+			(httpErr.StatusCode == http.StatusConflict ||
+				httpErr.StatusCode == http.StatusBadRequest ||
+				httpErr.StatusCode == http.StatusUnprocessableEntity) {
+			// Quarantine rejected batch rows so future reports never enter a retry loop.
+			_ = c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer)
+			_ = c.store.AppendTelemetry(
+				ctx, user.DeviceID, tracker.Snapshot{}, nil,
+				[]string{fmt.Sprintf("batch_quarantined_http_%d", httpErr.StatusCode)},
+				signer, nowWall,
+			)
+		}
+		return err
+	}
+	return c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer)
+}
+
+// HandleLifecycleTransition closes open user intervals, writes a clean lifecycle heartbeat
+// ("shutdown", "sleep", or "user_logout"), and attempts a best-effort upload before exit.
+func (c *Coordinator) HandleLifecycleTransition(
+	ctx context.Context,
+	user config.MonitoredUser,
+	source string,
+	health HealthStatus,
+) error {
+	nowWall := c.sysClock.WallNowMs()
+	c.engine.CloseUserSession(user.AccountID, nowWall)
+	if err := c.FlushAndRecord(ctx, user, source, health, nil); err != nil {
+		return err
+	}
+	syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	return c.SyncUser(syncCtx, user)
+}
+
+func trimAlerts(in []string, maxCount int) []string {
+	if len(in) <= maxCount {
+		return in
+	}
+	return in[len(in)-maxCount:]
+}

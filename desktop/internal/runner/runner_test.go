@@ -1,0 +1,122 @@
+package runner
+
+import (
+	"context"
+	"net/http"
+	"testing"
+
+	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/store"
+	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/wire"
+)
+
+type fakeClock struct {
+	wallMs int64
+	bootMs int64
+	bootID string
+}
+
+func (f *fakeClock) WallNowMs() int64 { return f.wallMs }
+func (f *fakeClock) BootNowMs() int64 { return f.bootMs }
+func (f *fakeClock) BootID() string   { return f.bootID }
+
+type fakeTransport struct {
+	pingResp  wire.PingResponse
+	pingErr   error
+	uploadErr error
+	lastBatch wire.ReportBatch
+	uploadCnt int
+	pingCnt   int
+}
+
+func (f *fakeTransport) Ping(_ context.Context, _ string, _ uint64, _ crypto.Signer) (wire.PingResponse, error) {
+	f.pingCnt++
+	return f.pingResp, f.pingErr
+}
+
+func (f *fakeTransport) UploadReport(_ context.Context, batch wire.ReportBatch, _ uint64, _ crypto.Signer) error {
+	f.uploadCnt++
+	f.lastBatch = batch
+	return f.uploadErr
+}
+
+func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() { _ = st.Close() }()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	cfg := config.Config{
+		IngestURL:             "https://pm.example.com/ingest/v1",
+		ClientCertPEM:         "/tmp/c.crt",
+		ClientKeyPEM:          "/tmp/c.key",
+		ReportIntervalMinutes: 15,
+		StateDir:              "/tmp/pm",
+		MonitoredUsers:        []config.MonitoredUser{user},
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	tr := &fakeTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: 1700000000000, PairedVerified: true},
+	}
+	coord := New(cfg, PlatformInfo{AppVersion: "0.1.0", DeviceModel: "ThinkPad", Platform: "linux", OSVersion: "Debian testing"}, clk, eng, st, tr, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+
+	health := HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: true, ServiceWatchdogOK: true}
+	eng.SetScreenActive("1001", true, clk.wallMs)
+	clk.wallMs += 15 * 60 * 1000
+	clk.bootMs += 15 * 60 * 1000
+	tr.pingResp.ServerTimeMs = clk.wallMs
+
+	if err := coord.FlushAndRecord(ctx, user, "periodic", health, nil); err != nil {
+		t.Fatalf("FlushAndRecord 1: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser 1: %v", err)
+	}
+	if tr.uploadCnt != 1 || len(tr.lastBatch.AppSessions) != 1 {
+		t.Fatalf("unexpected upload 1: cnt=%d apps=%d", tr.uploadCnt, len(tr.lastBatch.AppSessions))
+	}
+
+	// Simulate reboot with BIOS clock set backward by 2 hours.
+	clk.bootID = "boot-2"
+	clk.bootMs = 5_000
+	clk.wallMs -= 2 * 60 * 60 * 1000
+	if err := coord.FlushAndRecord(ctx, user, "boot", health, nil); err != nil {
+		t.Fatalf("FlushAndRecord BIOS jump: %v", err)
+	}
+
+	// Server rejects report with 409; coordinator must quarantine rejected rows so sync recovers.
+	tr.uploadErr = &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "backdated"}
+	if err := coord.SyncUser(ctx, user); err == nil {
+		t.Fatalf("expected 409 error on SyncUser")
+	}
+	if len(tr.lastBatch.IntegrityAlerts) == 0 {
+		t.Fatalf("expected BIOS clock jump alert in uploaded batch")
+	}
+
+	// Pending rows from the 409 batch were quarantined and replaced by a quarantine alert.
+	pending, _, err := st.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		t.Fatalf("LoadPending after quarantine: %v", err)
+	}
+	if len(pending.Heartbeats) != 0 || len(pending.Alerts) != 1 {
+		t.Fatalf("expected quarantined batch cleared with 1 quarantine alert, got %+v", pending)
+	}
+}

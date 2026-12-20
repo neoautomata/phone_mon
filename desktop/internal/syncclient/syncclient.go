@@ -1,0 +1,243 @@
+// Package syncclient implements HTTPS mTLS communication and ECDSA P-256 request signing
+// against phonemon-server's /ingest/v1 endpoints.
+package syncclient
+
+import (
+	"bytes"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"os"
+	"strconv"
+	"strings"
+	"time"
+
+	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/wire"
+)
+
+const (
+	headerDeviceID  = "X-PhoneMon-Device-Id"
+	headerTimestamp = "X-PhoneMon-Timestamp"
+	headerSeq       = "X-PhoneMon-Seq"
+	headerSignature = "X-PhoneMon-Signature"
+)
+
+// HTTPError represents a non-2xx HTTP response from phonemon-server.
+type HTTPError struct {
+	StatusCode int
+	Body       string
+}
+
+func (e *HTTPError) Error() string {
+	return fmt.Sprintf("server returned HTTP %d: %s", e.StatusCode, e.Body)
+}
+
+// Client sends signed mTLS requests to phonemon-server.
+type Client struct {
+	ingestURL  string
+	httpClient *http.Client
+	now        func() time.Time
+}
+
+// Options configures TLS credentials and timeouts for Client.
+type Options struct {
+	IngestURL     string
+	ClientCertPEM string
+	ClientKeyPEM  string
+	CustomCAPEM   string
+	HTTPClient    *http.Client // Optional override for tests.
+	Now           func() time.Time
+}
+
+// New constructs an mTLS HTTPS Client that enforces TLS 1.2+ and disables HTTP redirects.
+func New(opts Options) (*Client, error) {
+	ingest := strings.TrimRight(strings.TrimSpace(opts.IngestURL), "/")
+	if !strings.HasPrefix(ingest, "https://") {
+		return nil, errors.New("ingest_url must use https")
+	}
+	nowFn := opts.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+
+	httpClient := opts.HTTPClient
+	if httpClient == nil {
+		tlsCfg, err := buildTLSConfig(opts.ClientCertPEM, opts.ClientKeyPEM, opts.CustomCAPEM)
+		if err != nil {
+			return nil, err
+		}
+		httpClient = &http.Client{
+			Timeout: 30 * time.Second,
+			Transport: &http.Transport{
+				TLSClientConfig: tlsCfg,
+			},
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	return &Client{
+		ingestURL:  ingest,
+		httpClient: httpClient,
+		now:        nowFn,
+	}, nil
+}
+
+func buildTLSConfig(certPEMPath, keyPEMPath, customCAPEMPath string) (*tls.Config, error) {
+	cert, err := tls.LoadX509KeyPair(certPEMPath, keyPEMPath)
+	if err != nil {
+		return nil, fmt.Errorf("load client cert/key PEM: %w", err)
+	}
+	pool, err := x509.SystemCertPool()
+	if err != nil || pool == nil {
+		pool = x509.NewCertPool()
+	}
+	if strings.TrimSpace(customCAPEMPath) != "" {
+		caPEM, err := os.ReadFile(customCAPEMPath)
+		if err != nil {
+			return nil, fmt.Errorf("read custom CA PEM: %w", err)
+		}
+		if !pool.AppendCertsFromPEM(caPEM) {
+			return nil, errors.New("custom CA PEM contains no valid certificates")
+		}
+	}
+	return &tls.Config{
+		MinVersion:   tls.VersionTLS12,
+		Certificates: []tls.Certificate{cert},
+		RootCAs:      pool,
+	}, nil
+}
+
+// Pair registers signer's public key with phonemon-server using a one-time pairing token.
+func (c *Client) Pair(ctx context.Context, deviceID, deviceLabel, token string, signer crypto.Signer) (wire.PairResponse, error) {
+	tsMs := c.now().UnixMilli()
+	spki := signer.PublicKeySPKI()
+	payload := crypto.CanonicalPairPayload(deviceID, crypto.HashToken(token), tsMs, crypto.SHA256Hex(spki))
+	sig, err := signer.SignPayload(payload)
+	if err != nil {
+		return wire.PairResponse{}, fmt.Errorf("sign pair request: %w", err)
+	}
+
+	reqBody := wire.PairRequest{
+		PairingToken:     strings.TrimSpace(token),
+		DeviceID:         deviceID,
+		DeviceLabel:      deviceLabel,
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spki),
+		HardwareBacked:   signer.HardwareBacked(),
+		TimestampMs:      tsMs,
+		SignatureB64:     base64.StdEncoding.EncodeToString(sig),
+	}
+	raw, err := json.Marshal(reqBody)
+	if err != nil {
+		return wire.PairResponse{}, fmt.Errorf("marshal pair request: %w", err)
+	}
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ingestURL+"/pair", bytes.NewReader(raw))
+	if err != nil {
+		return wire.PairResponse{}, err
+	}
+	req.Header.Set("Content-Type", "application/json")
+
+	respBody, err := c.doJSON(req)
+	if err != nil {
+		return wire.PairResponse{}, err
+	}
+	var out wire.PairResponse
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return wire.PairResponse{}, fmt.Errorf("decode pair response: %w", err)
+	}
+	return out, nil
+}
+
+// Ping sends a signed live check-in with explicit device_id and client_time_ms.
+func (c *Client) Ping(ctx context.Context, deviceID string, seq uint64, signer crypto.Signer) (wire.PingResponse, error) {
+	tsMs := c.now().UnixMilli()
+	q := url.Values{}
+	q.Set("device_id", deviceID)
+	q.Set("client_time_ms", strconv.FormatInt(tsMs, 10))
+	fullURL := c.ingestURL + "/ping?" + q.Encode()
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
+	if err != nil {
+		return wire.PingResponse{}, err
+	}
+	if err := signRequest(req, deviceID, tsMs, seq, nil, signer); err != nil {
+		return wire.PingResponse{}, err
+	}
+	respBody, err := c.doJSON(req)
+	if err != nil {
+		return wire.PingResponse{}, err
+	}
+	var out wire.PingResponse
+	if err := json.Unmarshal(respBody, &out); err != nil {
+		return wire.PingResponse{}, fmt.Errorf("decode ping response: %w", err)
+	}
+	return out, nil
+}
+
+// UploadReport sends a signed telemetry batch to POST /ingest/v1/report.
+func (c *Client) UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) error {
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		return fmt.Errorf("marshal report batch: %w", err)
+	}
+	tsMs := c.now().UnixMilli()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ingestURL+"/report", bytes.NewReader(raw))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Content-Type", "application/json")
+	if err := signRequest(req, batch.DeviceID, tsMs, seq, raw, signer); err != nil {
+		return err
+	}
+	_, err = c.doJSON(req)
+	return err
+}
+
+func signRequest(req *http.Request, deviceID string, tsMs int64, seq uint64, rawBody []byte, signer crypto.Signer) error {
+	canonical := crypto.CanonicalRequestPayload(
+		req.Method,
+		req.URL.Path,
+		deviceID,
+		tsMs,
+		seq,
+		crypto.SHA256Hex(rawBody),
+	)
+	sig, err := signer.SignPayload(canonical)
+	if err != nil {
+		return fmt.Errorf("sign request: %w", err)
+	}
+	req.Header.Set(headerDeviceID, deviceID)
+	req.Header.Set(headerTimestamp, strconv.FormatInt(tsMs, 10))
+	req.Header.Set(headerSeq, strconv.FormatUint(seq, 10))
+	req.Header.Set(headerSignature, base64.StdEncoding.EncodeToString(sig))
+	return nil
+}
+
+func (c *Client) doJSON(req *http.Request) ([]byte, error) {
+	resp, err := c.httpClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
+	return body, nil
+}

@@ -1,0 +1,78 @@
+package crypto
+
+import (
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestEncodeP1363ToASN1Verifies(t *testing.T) {
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("GenerateKey: %v", err)
+	}
+	payload := CanonicalRequestPayload("POST", "/ingest/v1/report", "pc-linux-alex", 1700000000000, 1, SHA256Hex([]byte("{}")))
+	digest := sha256.Sum256(payload)
+	r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
+	if err != nil {
+		t.Fatalf("Sign: %v", err)
+	}
+
+	p1363 := make([]byte, 64)
+	r.FillBytes(p1363[:32])
+	s.FillBytes(p1363[32:])
+
+	der, err := EncodeP1363ToASN1(p1363)
+	if err != nil {
+		t.Fatalf("EncodeP1363ToASN1: %v", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("MarshalPKIXPublicKey: %v", err)
+	}
+	if !VerifySignature(spki, payload, der) {
+		t.Fatalf("VerifySignature returned false for valid P1363-converted signature")
+	}
+}
+
+func TestEncodeP1363ToASN1RejectsInvalidInputs(t *testing.T) {
+	if _, err := EncodeP1363ToASN1(make([]byte, 63)); err == nil {
+		t.Fatalf("expected error for 63-byte input")
+	}
+	if _, err := EncodeP1363ToASN1(make([]byte, 64)); err == nil {
+		t.Fatalf("expected error for zero scalars")
+	}
+}
+
+func TestLoadOrCreateSoftwareSignerPersistsAndRejectsSymlink(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "device.key")
+
+	s1, err := LoadOrCreateSoftwareSigner(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateSoftwareSigner create: %v", err)
+	}
+	if s1.HardwareBacked() {
+		t.Fatalf("expected HardwareBacked=false")
+	}
+	s2, err := LoadOrCreateSoftwareSigner(keyPath)
+	if err != nil {
+		t.Fatalf("LoadOrCreateSoftwareSigner reload: %v", err)
+	}
+	if KeyFingerprint(s1.PublicKeySPKI()) != KeyFingerprint(s2.PublicKeySPKI()) {
+		t.Fatalf("reloaded key fingerprint changed")
+	}
+
+	linkPath := filepath.Join(dir, "link.key")
+	if err := os.Symlink(keyPath, linkPath); err != nil {
+		t.Fatalf("Symlink: %v", err)
+	}
+	if _, err := LoadOrCreateSoftwareSigner(linkPath); err == nil {
+		t.Fatalf("expected symlink key path to be rejected")
+	}
+}
