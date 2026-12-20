@@ -260,6 +260,55 @@ Xiaomi devices stop background services and revoke Accessibility services unless
 1. **Disable hibernation**: Open **Settings** > **Apps** > **Manage apps** > **PhoneMon** and turn `Remove permissions if app isn't used` **Off**.
 1. **Prevent Accessibility revocation**: Open **Settings** > **Battery** > **Additional features** (gear icon) and set `Clear cache when device is locked` to **Never**.
 
+## Desktop agents (Linux and Windows)
+
+PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (Home and Pro) through the shared Go module in `desktop/` and the Windows session helper in `windows/session-helper/`.
+
+### Selective user monitoring and privacy
+
+- Install the agent as `root` (Linux) or `NT AUTHORITY\SYSTEM` (Windows).
+- Configure an explicit allowlist of monitored child accounts (numeric UIDs on Linux, SIDs on Windows).
+- Unlisted parent and administrator accounts remain unmonitored and produce zero telemetry.
+- Assign one `device_id` per monitored user per OS (for example, `familypc-linux-alex` and `familypc-win-alex`) and group them under the child's dashboard profile.
+
+### Desktop lifecycle and BIOS clock tamper auditing
+
+- Desktop agents send clean `"shutdown"`, `"sleep"`, `"wake"`, and `"user_logout"` heartbeats so powered-off or sleeping computers display as `"inactive"` rather than triggering missed-check-in alarms or downgrading mobile profile health.
+- Agents chunk open desktop sessions every 15 minutes to prevent false `report_backdated_start` tamper events during long sessions.
+- Both Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits, backward BIOS clock changes across reboots, and NTP steps correcting BIOS clock drift. The server also records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events.
+
+### Install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
+
+```bash
+sudo ./install-linux.sh
+sudo phonemonctl pair \
+  -user <child> \
+  -device-id <host-child> \
+  -cert-pem /etc/phonemon/client.crt \
+  -key-pem /etc/phonemon/client.key \
+  -pair-uri 'phonemon://pair?...'
+sudo systemctl enable --now phonemon-agentd.service
+```
+
+Monitored Linux users can view their own 7-day read-only activity summary (without media titles or tamper events) by running `phonemonctl status`.
+
+### Install on Windows (10 / 11 Home & Pro)
+
+Run in an elevated Administrator PowerShell prompt:
+
+```powershell
+.\windows\install-windows.ps1
+& "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
+  -user <child> `
+  -device-id <pc-child> `
+  -cert-pem "C:\ProgramData\PhoneMon\client.crt" `
+  -key-pem "C:\ProgramData\PhoneMon\client.key" `
+  -pair-uri "phonemon://pair?..."
+Start-Service PhoneMonService
+```
+
+A WiX Toolset v4/v5 MSI definition is also provided in `windows/phonemon.wxs`.
+
 ## Running tests
 
 Run the Go `-race` tests, TypeScript typecheck, Android JVM unit and mTLS tests, and live binary smoke test:

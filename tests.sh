@@ -12,6 +12,17 @@ echo "=== 1. Go unit and mTLS integration tests (-race) ==="
   go test -race -count=1 -v ./...
 )
 
+echo "=== 1a. Desktop Go unit tests (-race) and Linux/Windows build checks ==="
+if [[ -d "$ROOT_DIR/desktop" ]]; then
+  (
+    cd -- "$ROOT_DIR/desktop"
+    go test -race -count=1 ./...
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-agentd
+    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemonctl
+    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-winservice
+  )
+fi
+
 echo "=== 1b. TypeScript dashboard typecheck ==="
 if command -v tsc >/dev/null 2>&1; then
   tsc --noEmit -p "$ROOT_DIR/server/internal/web/tsconfig.json"

@@ -1,0 +1,63 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <Package Name="PhoneMon Windows Agent"
+           Manufacturer="NeoAutomata"
+           Version="0.2.0.0"
+           UpgradeCode="7D6D4E52-6F9C-4E1C-A3E4-9D081D1A4B11"
+           Scope="perMachine">
+
+    <MajorUpgrade DowngradeErrorMessage="A newer version of PhoneMon Windows Agent is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="PhoneMon" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATADIR" Name="PhoneMon" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="PhoneMonComponents" Directory="INSTALLFOLDER">
+      <Component Id="ServiceBinary" Bitness="always64">
+        <File Id="PhoneMonWinServiceExe" Source="build\phonemon-winservice.exe" KeyPath="yes" />
+        <ServiceInstall Id="PhoneMonServiceInstall"
+                        Name="PhoneMonService"
+                        DisplayName="PhoneMon Desktop Monitoring Service"
+                        Description="Monitors allowlisted Windows user sessions and reports signed telemetry to phonemon-server."
+                        Type="ownProcess"
+                        Start="auto"
+                        Account="LocalSystem"
+                        ErrorControl="normal"
+                        Arguments="-config &quot;C:\ProgramData\PhoneMon\config.json&quot;">
+          <util:ServiceConfig FirstFailureActionType="restart"
+                              SecondFailureActionType="restart"
+                              ThirdFailureActionType="restart"
+                              RestartServiceDelayInSeconds="5"
+                              ResetPeriodInDays="1" />
+        </ServiceInstall>
+        <ServiceControl Id="PhoneMonServiceControl"
+                        Name="PhoneMonService"
+                        Stop="both"
+                        Remove="uninstall"
+                        Wait="yes" />
+      </Component>
+
+      <Component Id="HelperBinary" Bitness="always64">
+        <File Id="PhoneMonSessionHelperExe" Source="build\phonemon-session-helper.exe" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Component Id="ProtectedDataDir" Directory="DATADIR" Bitness="always64">
+      <CreateFolder>
+        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
+        <util:PermissionEx User="Administrators" GenericAll="yes" />
+      </CreateFolder>
+    </Component>
+
+    <Feature Id="MainFeature" Title="PhoneMon Windows Agent" Level="1">
+      <ComponentGroupRef Id="PhoneMonComponents" />
+      <ComponentRef Id="ProtectedDataDir" />
+    </Feature>
+  </Package>
+</Wix>
