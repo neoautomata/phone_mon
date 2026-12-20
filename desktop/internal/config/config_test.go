@@ -58,4 +58,62 @@ func TestConfigSaveLoadAndValidation(t *testing.T) {
 	if _, err := Load(linkPath); err == nil {
 		t.Fatalf("expected symlink config to fail")
 	}
+
+	// Verify saved config file permissions are 0600.
+	info, err := os.Stat(cfgPath)
+	if err != nil {
+		t.Fatalf("Stat saved config: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("saved config mode = %o, want 0600", info.Mode().Perm())
+	}
+}
+
+func TestConfigLoadRejectsNonRegularAndTrailingJSON(t *testing.T) {
+	dir := t.TempDir()
+	if _, err := Load(dir); err == nil {
+		t.Fatalf("expected directory path to fail")
+	}
+
+	trailingPath := filepath.Join(dir, "trailing.json")
+	raw := `{"ingest_url":"https://pm.example.com/ingest/v1","client_cert_pem":"/c.crt","client_key_pem":"/c.key","report_interval_minutes":15,"state_dir":"/var/lib/pm","monitored_users":[]} {"extra":1}`
+	if err := os.WriteFile(trailingPath, []byte(raw), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	if _, err := Load(trailingPath); err == nil {
+		t.Fatalf("expected trailing JSON token to fail")
+	}
+}
+
+func TestConfigValidateRejectsBadURLsAndP12(t *testing.T) {
+	base := Config{
+		IngestURL:             "https://pm.example.com/ingest/v1",
+		ClientCertPEM:         "/etc/phonemon/client.crt",
+		ClientKeyPEM:          "/etc/phonemon/client.key",
+		ReportIntervalMinutes: 15,
+		StateDir:              "/var/lib/phonemon",
+	}
+
+	badURLs := []string{
+		"https://user:pass@pm.example.com/ingest/v1",
+		"https://pm.example.com/ingest/v1?foo=bar",
+		"https://pm.example.com/ingest/v1?",
+		"https://pm.example.com/ingest/v1#frag",
+		"https://pm.example.com/ingest/v1#",
+	}
+	for _, u := range badURLs {
+		c := base
+		c.IngestURL = u
+		if err := c.Validate(); err == nil {
+			t.Errorf("expected Validate to reject ingest_url %q", u)
+		}
+	}
+
+	p12Cfg := base
+	p12Cfg.ClientCertPEM = ""
+	p12Cfg.ClientKeyPEM = ""
+	p12Cfg.ClientCertP12 = "/etc/phonemon/client.p12"
+	if err := p12Cfg.Validate(); err == nil {
+		t.Fatalf("expected Validate to reject client_cert_p12")
+	}
 }

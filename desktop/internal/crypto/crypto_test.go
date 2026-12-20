@@ -75,4 +75,14 @@ func TestLoadOrCreateSoftwareSignerPersistsAndRejectsSymlink(t *testing.T) {
 	if _, err := LoadOrCreateSoftwareSigner(linkPath); err == nil {
 		t.Fatalf("expected symlink key path to be rejected")
 	}
+	if err := s1.SavePKCS8(linkPath); err == nil {
+		t.Fatalf("expected SavePKCS8 to reject symlink path")
+	}
+	info, err := os.Stat(keyPath)
+	if err != nil {
+		t.Fatalf("Stat keyPath: %v", err)
+	}
+	if info.Mode().Perm() != 0o600 {
+		t.Fatalf("key file mode = %o, want 0600", info.Mode().Perm())
+	}
 }

@@ -119,6 +119,9 @@ func ParseSoftwareSigner(pkcs8DER []byte) (*SoftwareSigner, error) {
 
 // SavePKCS8 writes the private key atomically with 0600 permissions.
 func (s *SoftwareSigner) SavePKCS8(path string) error {
+	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
+		return errors.New("key path must not be a symlink")
+	}
 	der, err := x509.MarshalPKCS8PrivateKey(s.priv)
 	if err != nil {
 		return fmt.Errorf("marshal PKCS#8 key: %w", err)
@@ -127,19 +130,57 @@ func (s *SoftwareSigner) SavePKCS8(path string) error {
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create key directory: %w", err)
 	}
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, der, 0o600); err != nil {
-		return fmt.Errorf("write temporary key file: %w", err)
+	f, err := os.CreateTemp(dir, ".key-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temporary key file: %w", err)
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			// Best-effort cleanup because the original write or rename error takes precedence.
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		// Ignore close failure because the chmod error takes precedence.
+		_ = f.Close()
 		return fmt.Errorf("set key file permissions: %w", err)
 	}
+	if _, err := f.Write(der); err != nil {
+		// Ignore close failure because the write error takes precedence.
+		_ = f.Close()
+		return fmt.Errorf("write temporary key file: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		// Ignore close failure because the sync error takes precedence.
+		_ = f.Close()
+		return fmt.Errorf("sync temporary key file: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temporary key file: %w", err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("replace key file: %w", err)
 	}
+	committed = true
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync key directory: %w", err)
+	}
 	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 // PublicKeySPKI returns a copy of the X.509 SPKI DER public key bytes.

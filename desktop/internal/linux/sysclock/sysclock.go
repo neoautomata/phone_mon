@@ -54,7 +54,10 @@ func WatchClockSet(ctx context.Context, onEvent func()) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = unix.Close(fd) }()
+	defer func() {
+		// Ignore close error on timerfd teardown.
+		_ = unix.Close(fd)
+	}()
 
 	arm := func() error {
 		target := time.Now().Add(time.Duration(farFutureYears) * 365 * 24 * time.Hour)
@@ -88,12 +91,16 @@ func WatchClockSet(ctx context.Context, onEvent func()) error {
 			if onEvent != nil {
 				onEvent()
 			}
-			_ = arm()
+			if err := arm(); err != nil {
+				return err
+			}
 			continue
 		}
 		if rerr != nil && !errors.Is(rerr, unix.EAGAIN) {
 			return rerr
 		}
-		_ = arm()
+		if err := arm(); err != nil {
+			return err
+		}
 	}
 }

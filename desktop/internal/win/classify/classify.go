@@ -84,11 +84,11 @@ func IsPiPWindow(w WindowInfo) bool {
 	if strings.Contains(lowerTitle, "picture-in-picture") || strings.Contains(lowerTitle, "picture in picture") {
 		return true
 	}
-	// Document PiP and UWP CompactOverlay use arbitrary page/app titles; accept small topmost windows.
+	// Document PiP and UWP CompactOverlay use arbitrary window titles. Accept small topmost windows.
 	return w.MonitorArea > 0 && (w.Width*w.Height)*100 <= w.MonitorArea*35
 }
 
-// Event4616 holds parsed fields from Windows Security Event ID 4616 ("The system time was changed").
+// Event4616 holds parsed fields from Windows Security Event ID 4616 for system time changes.
 type Event4616 struct {
 	SubjectUserSID string
 	ProcessName    string
@@ -97,8 +97,8 @@ type Event4616 struct {
 }
 
 // EvaluateEvent4616 returns an integrity alert when a time change exceeds thresholdMs
-// and is not a benign small W32Time NTP adjustment. Unmonitored non-system admin SIDs
-// are ignored to protect parent privacy unless drift exceeds thresholdMs.
+// and is not a small W32Time NTP adjustment.
+// It ignores unmonitored non-system admin SIDs to protect parent privacy.
 func EvaluateEvent4616(ev Event4616, allowedSIDs map[string]bool, thresholdMs int64) (string, bool) {
 	if thresholdMs <= 0 {
 		thresholdMs = 5 * 60 * 1000
@@ -146,9 +146,9 @@ func winBase(p string) string {
 	return filepath.Base(p)
 }
 
-// IsMobileHotspotActive requires either WinRT TetheringOperationalState == "On" OR
-// icssvc running with a Wi-Fi Direct Virtual Adapter assigned an ICS IPv4 address
-// (192.168.137.x) so Miracast wireless display does not trigger false positives.
+// IsMobileHotspotActive returns true when WinRT tethering is on or icssvc runs with a
+// 192.168.137.x Wi-Fi Direct adapter.
+// Requiring the ICS subnet prevents Miracast wireless display from causing false positives.
 func IsMobileHotspotActive(winrtOn, icssvcRunning, wifiDirectUp bool, ipv4Addr string) bool {
 	if winrtOn {
 		return true

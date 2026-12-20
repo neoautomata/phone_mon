@@ -72,11 +72,55 @@ func TestEvaluateEvent4616AndHotspot(t *testing.T) {
 		t.Fatalf("got (%q, %v), want win_ntp_corrected_bios_drift", alert, ok)
 	}
 
-	// Miracast brings up Wi-Fi Direct without 192.168.137.x ICS IP; must not trigger hotspot.
+	// Miracast brings up Wi-Fi Direct without 192.168.137.x ICS IP. It must not trigger hotspot.
 	if IsMobileHotspotActive(false, true, true, "169.254.10.2") {
 		t.Fatalf("Miracast link-local IP must not classify as Mobile Hotspot")
 	}
 	if !IsMobileHotspotActive(false, true, true, "192.168.137.1") {
 		t.Fatalf("ICS 192.168.137.1 must classify as Mobile Hotspot")
+	}
+}
+
+func TestBypassEnvironment(t *testing.T) {
+	cases := []struct {
+		exe    string
+		want   string
+		wantOK bool
+	}{
+		{`C:\Windows\System32\wsl.exe`, "win_bypass_wsl2:wsl.exe", true},
+		{`C:\Program Files\WSL\msrdc.exe`, "win_bypass_wsl2:msrdc.exe", true},
+		{`C:\Windows\System32\WindowsSandboxClient.exe`, "win_bypass_sandbox:windowssandboxclient.exe", true},
+		{`C:\Program Files\Oracle\VirtualBox\VirtualBoxVM.exe`, "win_bypass_vm:virtualboxvm.exe", true},
+		{`C:\Program Files\VMware\vmware-vmx.exe`, "win_bypass_vm:vmware-vmx.exe", true},
+		{`C:\Program Files\Mozilla Firefox\firefox.exe`, "", false},
+	}
+	for _, tc := range cases {
+		got, ok := BypassEnvironment(tc.exe)
+		if ok != tc.wantOK || got != tc.want {
+			t.Errorf("BypassEnvironment(%q) = (%q, %v), want (%q, %v)", tc.exe, got, ok, tc.want, tc.wantOK)
+		}
+	}
+}
+
+func TestClassifyAdapter(t *testing.T) {
+	cases := []struct {
+		desc       string
+		wantTether bool
+		wantVPN    bool
+	}{
+		{"Remote NDIS based Internet Sharing Device", true, false},
+		{"Apple Mobile Device Ethernet", true, false},
+		{"Android USB Ethernet/RNDIS", true, false},
+		{"WireGuard Tunnel", false, true},
+		{"Wintun Userspace Tunnel", false, true},
+		{"Tailscale Tunnel", false, true},
+		{"Cloudflare WARP", false, true},
+		{"Intel(R) Wi-Fi 6E AX211 160MHz", false, false},
+	}
+	for _, tc := range cases {
+		tether, vpn := ClassifyAdapter(tc.desc)
+		if tether != tc.wantTether || vpn != tc.wantVPN {
+			t.Errorf("ClassifyAdapter(%q) = (%v, %v), want (%v, %v)", tc.desc, tether, vpn, tc.wantTether, tc.wantVPN)
+		}
 	}
 }

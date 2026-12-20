@@ -238,6 +238,7 @@ const H = requireHelpers();
 const {
 	classifyReportFreshness,
 	formatLastSeenText,
+	isDesktopInactiveHeartbeat,
 	aggregateProfileFreshness,
 	isEmptyFutureBucket,
 	canStepForwardPeriod,
@@ -711,11 +712,7 @@ function renderHealthForSelection(sel: DashboardSelection | null): void {
 		hb?.device_class === "desktop" ||
 		hb?.platform === "linux" ||
 		hb?.platform === "windows";
-	const isCleanInactive =
-		isDesktop &&
-		(hb?.source === "shutdown" ||
-			hb?.source === "sleep" ||
-			hb?.source === "user_logout");
+	const isCleanInactive = isDesktopInactiveHeartbeat(hb);
 	const freshness = isCleanInactive
 		? "ok"
 		: classifyReportFreshness(
@@ -1643,9 +1640,7 @@ function renderSummary(data: TimelineSummary): void {
 		const nowMs = Date.now();
 		const isFuture = b.start_ms > nowMs;
 		const st =
-			b.status === "alive" ||
-			b.status === "degraded" ||
-			b.status === "inactive"
+			b.status === "alive" || b.status === "degraded" || b.status === "inactive"
 				? b.status
 				: "missing";
 		const canGoNext = canStepForwardPeriod(
@@ -1814,9 +1809,7 @@ function renderSummary(data: TimelineSummary): void {
 		}
 		const statusStrip = document.createElement("div");
 		const st =
-			b.status === "alive" ||
-			b.status === "degraded" ||
-			b.status === "inactive"
+			b.status === "alive" || b.status === "degraded" || b.status === "inactive"
 				? b.status
 				: "missing";
 		const isEmptyFutureAtRender = isEmptyFutureBucket(b);

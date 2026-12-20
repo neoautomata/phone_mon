@@ -2,7 +2,9 @@ package store
 
 import (
 	"context"
+	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"phone_mon/desktop/internal/clock"
@@ -18,7 +20,11 @@ func TestStoreSealDetectsTamperingAndQueriesLocalActivity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Open: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
 
 	signer, err := crypto.NewSoftwareSigner()
 	if err != nil {
@@ -68,7 +74,7 @@ func TestStoreSealDetectsTamperingAndQueriesLocalActivity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryLocalActivity7d: %v", err)
 	}
-	if act.TotalScreenOnMs != 600_000 || act.TotalForegoundMs != 600_000 || len(act.AppTotals) != 1 {
+	if act.TotalScreenOnMs != 600_000 || act.TotalForegroundMs != 600_000 || len(act.AppTotals) != 1 {
 		t.Fatalf("unexpected local activity summary: %+v", act)
 	}
 
@@ -88,5 +94,103 @@ func TestStoreSealDetectsTamperingAndQueriesLocalActivity(t *testing.T) {
 	s2, err := st.NextSeq(ctx, "pc-linux-alex")
 	if err != nil || s2 != 2 {
 		t.Fatalf("NextSeq 2 = (%d, %v)", s2, err)
+	}
+}
+
+func TestStoreAckPendingUpToAndCorruptRowAlert(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+
+	const nowMs int64 = 1700000000000
+	snap1 := tracker.Snapshot{
+		AppSessions: []wire.AppSession{
+			{ID: "fg-1", PackageName: "org.mozilla.firefox", AppLabel: "Firefox", StartMs: nowMs - 60_000, EndMs: nowMs, Category: "foreground"},
+		},
+	}
+	if err := st.AppendTelemetry(ctx, "dev-1", snap1, nil, nil, signer, nowMs); err != nil {
+		t.Fatalf("AppendTelemetry 1: %v", err)
+	}
+	_, firstMaxID, err := st.LoadPending(ctx, "dev-1", signer)
+	if err != nil || firstMaxID <= 0 {
+		t.Fatalf("LoadPending 1 = (maxID=%d, err=%v)", firstMaxID, err)
+	}
+
+	snap2 := tracker.Snapshot{
+		AppSessions: []wire.AppSession{
+			{ID: "fg-2", PackageName: "org.mozilla.firefox", AppLabel: "Firefox", StartMs: nowMs, EndMs: nowMs + 60_000, Category: "foreground"},
+		},
+	}
+	if err := st.AppendTelemetry(ctx, "dev-1", snap2, nil, nil, signer, nowMs+60_000); err != nil {
+		t.Fatalf("AppendTelemetry 2: %v", err)
+	}
+
+	if err := st.AckPendingUpTo(ctx, "dev-1", firstMaxID, signer); err != nil {
+		t.Fatalf("AckPendingUpTo: %v", err)
+	}
+	remaining, _, err := st.LoadPending(ctx, "dev-1", signer)
+	if err != nil {
+		t.Fatalf("LoadPending after ack: %v", err)
+	}
+	if remaining.SealViolated || len(remaining.AppSessions) != 1 || remaining.AppSessions[0].ID != "fg-2" {
+		t.Fatalf("unexpected remaining batch after ack: %+v", remaining)
+	}
+
+	// Corrupt a pending row payload to verify LoadPending emits pending_row_corrupt:app.
+	if _, err := st.db.ExecContext(ctx, `UPDATE pending_rows SET payload_json = '{bad-json' WHERE row_key = 'fg-2'`); err != nil {
+		t.Fatalf("corrupt row: %v", err)
+	}
+	corruptBatch, _, err := st.LoadPending(ctx, "dev-1", nil)
+	if err != nil {
+		t.Fatalf("LoadPending corrupt: %v", err)
+	}
+	if !slices.Contains(corruptBatch.Alerts, "pending_row_corrupt:app") {
+		t.Fatalf("expected pending_row_corrupt:app alert, got %v", corruptBatch.Alerts)
+	}
+}
+
+func TestStoreOpenRejectsSymlinks(t *testing.T) {
+	dir := t.TempDir()
+	target := filepath.Join(dir, "real.db")
+	if err := os.WriteFile(target, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile target: %v", err)
+	}
+	link := filepath.Join(dir, "link.db")
+	if err := os.Symlink(target, link); err != nil {
+		t.Fatalf("Symlink db: %v", err)
+	}
+	if st, err := Open(link); err == nil {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+		t.Fatalf("expected Open to reject symlink db path")
+	}
+
+	// Also reject a symlinked WAL sidecar.
+	dbPath := filepath.Join(dir, "waltest.db")
+	walTarget := filepath.Join(dir, "real.wal")
+	if err := os.WriteFile(walTarget, nil, 0o600); err != nil {
+		t.Fatalf("WriteFile walTarget: %v", err)
+	}
+	if err := os.Symlink(walTarget, dbPath+"-wal"); err != nil {
+		t.Fatalf("Symlink wal: %v", err)
+	}
+	if st, err := Open(dbPath); err == nil {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+		t.Fatalf("expected Open to reject symlinked WAL sidecar")
 	}
 }

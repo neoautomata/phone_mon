@@ -651,8 +651,8 @@ func verifySignedRequest(
 	tsMs, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil || !isWithinClockSkew(nowMs, tsMs, deviceauth.MaxClockSkewMs) {
 		details := "signed timestamp outside allowed skew"
-		if err == nil {
-			driftSec := (tsMs - nowMs) / 1000
+		if err == nil && tsMs > 0 {
+			driftSec := tsMs/1000 - nowMs/1000
 			details = "signed timestamp drifted " + strconv.FormatInt(driftSec, 10) + "s from server time (outside allowed skew)"
 		}
 		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", details, nowMs)

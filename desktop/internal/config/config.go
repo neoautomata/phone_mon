@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -86,7 +87,7 @@ func ParsePairingURI(raw string) (PairingParams, error) {
 	}, nil
 }
 
-// Validate checks all configuration fields and uniqueness invariants.
+// Validate validates all configuration fields and uniqueness invariants.
 func (c *Config) Validate() error {
 	if err := validateIngestURL(c.IngestURL); err != nil {
 		return err
@@ -102,11 +103,14 @@ func (c *Config) Validate() error {
 	}
 	hasPEM := strings.TrimSpace(c.ClientCertPEM) != "" || strings.TrimSpace(c.ClientKeyPEM) != ""
 	hasP12 := strings.TrimSpace(c.ClientCertP12) != ""
+	if hasP12 {
+		return errors.New("client_cert_p12 is unsupported: convert the .p12 bundle to PEM files and set client_cert_pem and client_key_pem")
+	}
 	if hasPEM && (strings.TrimSpace(c.ClientCertPEM) == "" || strings.TrimSpace(c.ClientKeyPEM) == "") {
 		return errors.New("client_cert_pem and client_key_pem must both be set")
 	}
-	if !hasPEM && !hasP12 {
-		return errors.New("client certificate must be configured with PEM or PKCS#12")
+	if !hasPEM {
+		return errors.New("client_cert_pem and client_key_pem must be set")
 	}
 
 	seenAccounts := make(map[string]struct{}, len(c.MonitoredUsers))
@@ -156,7 +160,7 @@ func (c *Config) FindByDeviceID(deviceID string) (MonitoredUser, bool) {
 	return MonitoredUser{}, false
 }
 
-// Load reads and validates configuration from path, rejecting symlinks.
+// Load reads and validates configuration from path, rejecting symlinks and non-regular files.
 func Load(path string) (Config, error) {
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -164,6 +168,9 @@ func Load(path string) (Config, error) {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return Config{}, errors.New("config path must not be a symlink")
+	}
+	if !info.Mode().IsRegular() {
+		return Config{}, errors.New("config path must be a regular file")
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil {
@@ -174,6 +181,10 @@ func Load(path string) (Config, error) {
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(&cfg); err != nil {
 		return Config{}, fmt.Errorf("decode config: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); !errors.Is(err, io.EOF) {
+		return Config{}, errors.New("decode config: unexpected trailing data")
 	}
 	if err := cfg.Validate(); err != nil {
 		return Config{}, err
@@ -189,7 +200,8 @@ func Save(path string, cfg Config) error {
 	if info, err := os.Lstat(path); err == nil && info.Mode()&os.ModeSymlink != 0 {
 		return errors.New("config path must not be a symlink")
 	}
-	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+	dir := filepath.Dir(path)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return fmt.Errorf("create config directory: %w", err)
 	}
 	raw, err := json.MarshalIndent(cfg, "", "  ")
@@ -197,19 +209,57 @@ func Save(path string, cfg Config) error {
 		return fmt.Errorf("encode config: %w", err)
 	}
 	raw = append(raw, '\n')
-	tmp := path + ".tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
-		return fmt.Errorf("write temp config: %w", err)
+	f, err := os.CreateTemp(dir, ".config-*.tmp")
+	if err != nil {
+		return fmt.Errorf("create temp config: %w", err)
 	}
-	if err := os.Chmod(tmp, 0o600); err != nil {
-		_ = os.Remove(tmp)
+	tmp := f.Name()
+	committed := false
+	defer func() {
+		if !committed {
+			// Best-effort cleanup because the original write or rename error takes precedence.
+			_ = os.Remove(tmp)
+		}
+	}()
+	if err := f.Chmod(0o600); err != nil {
+		// Ignore close failure because the chmod error takes precedence.
+		_ = f.Close()
 		return fmt.Errorf("chmod temp config: %w", err)
 	}
+	if _, err := f.Write(raw); err != nil {
+		// Ignore close failure because the write error takes precedence.
+		_ = f.Close()
+		return fmt.Errorf("write temp config: %w", err)
+	}
+	if err := f.Sync(); err != nil {
+		// Ignore close failure because the sync error takes precedence.
+		_ = f.Close()
+		return fmt.Errorf("sync temp config: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return fmt.Errorf("close temp config: %w", err)
+	}
 	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
 		return fmt.Errorf("replace config: %w", err)
 	}
+	committed = true
+	if err := syncDir(dir); err != nil {
+		return fmt.Errorf("sync config directory: %w", err)
+	}
 	return nil
+}
+
+func syncDir(dir string) error {
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func validateIngestURL(raw string) error {
@@ -223,6 +273,15 @@ func validateIngestURL(raw string) error {
 	}
 	if u.Scheme != "https" {
 		return errors.New("ingest_url must use https")
+	}
+	if u.User != nil {
+		return errors.New("ingest_url must not include userinfo")
+	}
+	if u.RawQuery != "" || u.ForceQuery {
+		return errors.New("ingest_url must not include a query string")
+	}
+	if u.Fragment != "" || strings.Contains(trimmed, "#") {
+		return errors.New("ingest_url must not include a fragment")
 	}
 	return nil
 }

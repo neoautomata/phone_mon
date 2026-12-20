@@ -19,8 +19,8 @@ flowchart LR
 PhoneMon runs four components:
 
 1. **Android app (`android/`, `com.neoautomata.phonemon.app`)**: Collects usage events, PiP window overlays, hotspot intervals, and locked media playback into local SQLite storage. It sends signed JSON batches over HTTPS with a PKCS#12 client certificate.
-1. **Linux root agent (`desktop/`, `install-linux.sh`)**: Runs as a `root` systemd daemon (`phonemon-agentd`) and monitors only allowlisted Linux UIDs. It embeds GNOME 46–49+ Wayland, KDE Plasma 6, X11, and PipeWire monitoring with TPM 2.0 or root-owned ECDSA P-256 signing.
-1. **Windows SYSTEM service (`desktop/`, `windows/`)**: Runs as `NT AUTHORITY\SYSTEM` (`PhoneMonService`) on Windows 10 and 11 (x64 and ARM64, Home and Pro) and monitors only allowlisted user SIDs. It pairs with the Rust `windows-rs` session helper (`windows/session-helper/`).
+1. **Linux root agent (`desktop/`, `install-linux.sh`)**: Runs as a `root` systemd daemon (`phonemon-agentd`) and monitors only allowlisted Linux UIDs. It embeds GNOME 46–49+ Wayland, KDE Plasma 6, X11, and PipeWire monitoring. It currently signs batches with a `root`-owned `0600` software ECDSA P-256 key (`hardware_backed=false`).
+1. **Windows SYSTEM service (`desktop/`, `windows/`)**: Runs as `NT AUTHORITY\SYSTEM` (`PhoneMonService`) on Windows 10 and 11 (x64 and ARM64, Home and Pro). It gates telemetry on active allowlisted WTS user SIDs. It pairs with the Rust keepalive helper scaffold (`windows/session-helper/`) and uses a `SYSTEM`-protected `0600` software key.
 1. **Go server (`server/`)**: Stores batches in SQLite and serves an embedded web dashboard. It separates public report ingestion (`/ingest/v1/`) from the private dashboard (`/` and `/api/v1/`).
 
 ### Detection methods and local UI
@@ -62,7 +62,7 @@ The Android app enforces seven local protections:
 - **Hardware-backed signing key**: `DeviceKeyStore` generates a non-extractable ECDSA P-256 key pair inside Android Keystore hardware (StrongBox with TEE fallback). The private key never leaves secure hardware and cannot move to another app. Pairing generates a staging key alias and replaces the active key only after the server accepts pairing. `POST /ingest/v1/pair` returns `unlock_public_key_spki_b64` and `last_reported_point_ms` so re-paired devices advance `lastUsageQueryMs` and quarantine pre-cursor unsynced rows.
 - **Anti-replay and tamper detection**: Paired devices sign `POST /ingest/v1/report` and `GET /ingest/v1/ping` requests with `X-PhoneMon-Device-Id`, `X-PhoneMon-Timestamp`, `X-PhoneMon-Seq`, and `X-PhoneMon-Signature`. The signature covers method, path, device ID, timestamp, sequence number, and SHA-256 body hash. The server rejects invalid signatures (`401`), stale timestamps (`401`), unsigned paired pings (`401`), and replayed sequence numbers (`409`), and logs every failure in `tamper_events`.
 - **Settings lock and unlock QR**: After pairing, `MainActivity` locks Settings against local changes. To unlock Settings for 10 minutes, scan a 3-minute single-use ECDSA P-256 unlock QR code (`POST /api/v1/unlock/start`). `UnlockQrVerifier` rejects expired codes, mismatched `device_id` values, invalid signatures, and reused nonces.
-- **SQLite integrity seal and clock checks**: `LocalDatabase` verifies the integrity seal before every write mutation. It reseals unsynced rows on every write with a monotonic sequence, SHA-256 digest, and Android Keystore ECDSA P-256 signature. `ClockJumpDetector` flags wall-clock jumps beyond 5 minutes against `elapsedRealtime`, including backward jumps across device reboots. `MediaMonitorService` observes `ACTION_TIME_CHANGED` broadcasts, and `BootReceiver` checks the clock on boot. `SyncRunner` verifies the seal before upload and sends mismatches, rollbacks, or clock jumps in `integrity_alerts` for server logging in `tamper_events`. On HTTP `409`, `400`, or `422` rejections, `SyncRunner` quarantines the rejected rows and sends a fallback alert and fresh heartbeat to resume sync.
+- **SQLite integrity seal and clock checks**: `LocalDatabase` checks the integrity seal before every write mutation. It reseals unsynced rows on every write with a monotonic sequence, SHA-256 digest, and Android Keystore ECDSA P-256 signature. `ClockJumpDetector` flags wall-clock jumps beyond 5 minutes against `elapsedRealtime`, including backward jumps across device reboots. `MediaMonitorService` observes `ACTION_TIME_CHANGED` broadcasts, and `BootReceiver` checks the clock on boot. `SyncRunner` checks the seal before upload and sends mismatches, rollbacks, or clock jumps in `integrity_alerts` for server logging in `tamper_events`. On HTTP `409`, `400`, or `422` rejections, `SyncRunner` quarantines the rejected rows and sends a fallback alert and fresh heartbeat to resume sync.
 - **Persistent config storage**: `AppConfig` commits critical settings synchronously to `SharedPreferences` (`commit()`) and mirrors them to an fsynced atomic JSON file (`PersistentConfigStore`) in app-private storage. The mirrored snapshot includes `pendingIntegrityAlerts` and `clockBaseline` fields so integrity state survives process kills.
 - **Transport security**: `AndroidManifest.xml` sets `android:usesCleartextTraffic="false"`. `MtlsSslContextBuilder` requires HTTPS with `ConnectionSpec.MODERN_TLS` and disables HTTP redirects. When you import a custom server CA PEM, `MtlsSslContextBuilder` adds it to system root CAs and does not pin it exclusively.
 - **Private key storage and backup exclusion**: `ClientCertStore` writes the `.p12` bundle and optional custom CA PEM file to app-private storage. It encrypts the `.p12` password with an Android Keystore AES-256-GCM key. `AndroidManifest.xml` sets `android:allowBackup="false"`, and `data_extraction_rules.xml` excludes all app domains from cloud backups and device transfers.
@@ -91,7 +91,7 @@ flowchart LR
 
 - **WAL permissions and symlink checks**: `phonemon.db` runs in SQLite WAL mode with `0600` permissions on `.db`, `-wal`, and `-shm`. `phonemon-server` rejects symlinks on all three paths.
 - **Consistent live backups**: Backup jobs must exclude raw `phonemon.db*` files (for example `pm-data:phonemon.db*` in `podman/stacks/pm/stack.toml`). Direct file copies can capture inconsistent WAL state.
-- **SQLite backup hook**: Live backups must run `sqlite3 .backup` (or `VACUUM INTO`) through `restic-ops`'s `[[hooks.sqlite]]` hook before archiving. `restic-ops` verifies regular non-symlink paths, checks the `SQLite format 3` header, sets `0600` mode, and renames the snapshot atomically.
+- **SQLite backup hook**: Live backups must run `sqlite3 .backup` (or `VACUUM INTO`) through `restic-ops`'s `[[hooks.sqlite]]` hook before archiving. `restic-ops` checks regular non-symlink paths, inspects the `SQLite format 3` header, sets `0600` mode, and renames the snapshot atomically.
 
 ## Design rationale
 
@@ -266,27 +266,30 @@ Xiaomi devices stop background services and revoke Accessibility services unless
 
 ## Desktop agents (Linux and Windows)
 
-PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (x64 and ARM64, Home and Pro) through the shared Go module in `desktop/` and the Windows session helper in `windows/session-helper/`.
+PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (x64 and ARM64, Home and Pro). Both agents share the Go module in `desktop/`, and Windows pairs it with `windows/session-helper/`.
 
-### Selective user monitoring and privacy
+### Selective user monitoring, signing keys, and mTLS
 
 - Install the agent as `root` (Linux) or `NT AUTHORITY\SYSTEM` (Windows).
 - Configure an explicit allowlist of monitored non-admin child accounts (numeric UIDs on Linux, SIDs on Windows).
 - Unlisted parent and administrator accounts remain unmonitored and produce zero telemetry.
 - Assign one `device_id` per monitored user per OS (for example, `familypc-linux-alex` and `familypc-win-alex`) and group them under the child's dashboard profile.
+- Linux and Windows agents currently use `root`-owned or `SYSTEM`-owned `0600` software ECDSA P-256 keys (`hardware_backed=false`).
+- `desktop/internal/crypto` implements raw `(R,S)` and IEEE P1363 ASN.1 DER encoding ready for TPM 2.0 and Windows CNG hardware keys.
+- Desktop agents require PEM client certificates (`client_cert_pem` and `client_key_pem`). Convert `.p12` bundles with `openssl pkcs12` because desktop config rejects `client_cert_p12`.
 
 ### Desktop lifecycle and BIOS clock tamper auditing
 
-- Desktop agents send clean `"shutdown"`, `"sleep"`, `"wake"`, and `"user_logout"` heartbeats so powered-off or sleeping computers display as `"inactive"` rather than triggering missed-check-in alarms or downgrading mobile profile health.
+- Desktop agents send `"shutdown"`, `"sleep"`, `"wake"`, and `"user_logout"` heartbeats. Powered-off or sleeping computers then show as `"inactive"` instead of triggering missed-check-in alarms or downgrading profile health.
 - Agents chunk open desktop sessions every 15 minutes to prevent false `report_backdated_start` tamper events during long sessions.
-- Both Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits, backward BIOS clock changes across reboots, and NTP steps correcting BIOS clock drift.
+- Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits. Both platforms also detect backward BIOS clock changes across reboots and NTP steps correcting BIOS clock drift.
 - The server records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events whenever local time falls outside the allowed 5-minute range.
 
 ### Build and install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
 
 Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
 
-1. Convert your client `.p12` certificate to PEM files owned by `root` (`0600`):
+1. Convert your client `.p12` certificate to PEM files (`client_cert_pem` and `client_key_pem`) owned by `root` (`0600`):
 
    ```bash
    sudo install -d -m 0700 -o root -g root /etc/phonemon
@@ -295,13 +298,13 @@ Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dco
    sudo chmod 0600 /etc/phonemon/client.crt /etc/phonemon/client.key
    ```
 
-1. Run the idempotent root installer (runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs GNOME 46–49+ extension, dconf locks, KDE Plasma 6 KWin script, and systemd unit):
+1. Run the idempotent root installer. It runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs the desktop bridges and systemd unit:
 
    ```bash
    sudo ./install-linux.sh
    ```
 
-1. Generate a pairing URI on the PhoneMon dashboard (**Device Pairing (QR Code)**) and pair each monitored non-admin Linux account (never add parent or `sudo` accounts):
+1. Generate a pairing URI on the PhoneMon dashboard (**Device Pairing (QR Code)**). Pair each monitored non-admin Linux account (never add parent or `sudo` accounts):
 
    ```bash
    sudo phonemonctl pair \
@@ -312,14 +315,14 @@ Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dco
      -pair-uri 'phonemon://pair?...'
    ```
 
-1. Enable and start the daemon:
+1. Enable and start the daemon (`phonemon-agentd.service` uses `Type=notify`, `WatchdogSec=60s`, and `RuntimeDirectory=phonemon`):
 
    ```bash
    sudo systemctl enable --now phonemon-agentd.service
    sudo systemctl status phonemon-agentd.service
    ```
 
-1. Verify local 7-day read-only activity as the monitored user (excludes media titles and tamper events):
+1. Check local 7-day read-only activity as the monitored user (excludes media titles and tamper events):
 
    ```bash
    phonemonctl status
@@ -339,15 +342,17 @@ Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dco
 
 Prerequisites: Go 1.26 or newer (supports both `amd64` and `arm64` native and cross builds). Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` on x64 or `aarch64-pc-windows-msvc` on Windows on ARM) to build `phonemon-session-helper.exe`.
 
-1. Place your mTLS client PEM files (`client.crt` and `client.key`, converted from `.p12` with `openssl pkcs12` if needed) into `C:\ProgramData\PhoneMon\`.
+`PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. Currently, `windows/session-helper/` (`phonemon-session-helper.exe`) runs as a 5-second JSON keepalive scaffold. It reports `WindowTrackerOK: false` and `MediaHelperOK: false` until future builds enable live WinRT and Win32 collectors.
 
-1. Open an elevated Administrator PowerShell prompt and run the idempotent installer. It auto-detects `amd64` vs `arm64` (or pass `-Arch arm64` / `-Arch amd64` explicitly), locks `C:\ProgramData\PhoneMon` to `SYSTEM` and `Administrators` only, installs `PhoneMonService`, and configures automatic 5-second restart recovery:
+1. Convert your `.p12` bundle to PEM files (`client_cert_pem` and `client_key_pem`) with `openssl pkcs12`. Place `client.crt` and `client.key` in `C:\ProgramData\PhoneMon\`.
+
+1. Open an elevated Administrator PowerShell prompt and run the idempotent installer. It auto-detects `amd64` vs `arm64` (or accepts `-Arch arm64` / `-Arch amd64`). The script locks `C:\ProgramData\PhoneMon` to `SYSTEM` and `Administrators`, installs `PhoneMonService`, and sets 5-second restart recovery:
 
    ```powershell
    .\windows\install-windows.ps1
    ```
 
-1. Generate a pairing URI on the PhoneMon dashboard and pair each monitored Standard User account (never add parent or Administrator accounts):
+1. Generate a pairing URI on the PhoneMon dashboard. Pair each monitored Standard User account (never add parent or Administrator accounts):
 
    ```powershell
    & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `

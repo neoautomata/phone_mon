@@ -32,7 +32,7 @@
                         Start="auto"
                         Account="LocalSystem"
                         ErrorControl="normal"
-                        Arguments="-config &quot;C:\ProgramData\PhoneMon\config.json&quot;">
+                        Arguments="-config &quot;[DATADIR]config.json&quot;">
           <util:ServiceConfig FirstFailureActionType="restart"
                               SecondFailureActionType="restart"
                               ThirdFailureActionType="restart"
@@ -53,8 +53,7 @@
 
     <Component Id="ProtectedDataDir" Directory="DATADIR" Bitness="always64">
       <CreateFolder>
-        <util:PermissionEx User="SYSTEM" GenericAll="yes" />
-        <util:PermissionEx User="Administrators" GenericAll="yes" />
+        <util:PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
 

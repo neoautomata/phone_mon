@@ -1,14 +1,13 @@
 //! Per-session Windows helper for PhoneMonService.
 //!
-//! Runs in two privilege-separated modes inside an allowlisted user's interactive session:
-//! - `--mode ui`: Launched at High Integrity (SYSTEM in Session N) so UIPI blocks standard
-//!   users from sending WM_CLOSE/WM_QUIT or opening process/thread handles. Collects
-//!   foreground windows, ApplicationFrameHost.exe child UWP AUMIDs, DWMWA_CLOAKED-filtered
-//!   PiP overlays, GetLastInputInfo idle state, OpenInputDesktop secondary-desktop checks,
-//!   and SHQueryUserNotificationState fullscreen D3D state.
-//! - `--mode media`: Launched under the monitored user's token with SYSTEM owner and
-//!   hardened process/thread DACLs. Collects WinRT GSMTC media metadata, WASAPI active
-//!   non-silent audio peaks, audio endpoint form factor, and NetworkOperatorTetheringManager.
+//! Currently emits authenticated 5-second JSON keepalives as a scaffold for live UI and media hooks.
+//! PhoneMonService runs the helper in two privilege-separated modes inside an allowlisted user session:
+//! - `--mode ui`: Runs at High Integrity (SYSTEM in Session N) so UIPI blocks standard users
+//!   from sending WM_CLOSE or opening handles. Future hook target covers foreground windows,
+//!   UWP AUMIDs, PiP overlays, idle state, secondary desktops, and fullscreen D3D state.
+//! - `--mode media`: Runs under the monitored user token with hardened process DACLs.
+//!   Future hook target covers WinRT GSMTC media metadata, WASAPI audio peaks,
+//!   audio endpoint form factors, and NetworkOperatorTetheringManager.
 
 use serde::Serialize;
 use std::env;

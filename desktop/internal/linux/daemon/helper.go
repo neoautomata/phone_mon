@@ -17,15 +17,27 @@ import (
 	"phone_mon/desktop/internal/linux/pipewire"
 )
 
-// RunHelper executes the unprivileged per-session user helper spawned by phonemon-agentd.
-// It streams GNOME/KWin bridge focus events, PipeWire audio streams, and 5-second keepalives
-// back to the root daemon over inherited socketpair file descriptor 3.
+const (
+	bridgeMaxConcurrent = 8
+	bridgeReadTimeout   = 5 * time.Second
+)
+
+// RunHelper runs the unprivileged per-session user helper for phonemon-agentd.
+// It streams GNOME bridge focus events from $XDG_RUNTIME_DIR/phonemon-bridge.sock,
+// PipeWire audio streams, and 5-second keepalives over inherited socketpair fd 3.
+// The root daemon keeps windowOK false until a desktop bridge reports focus.
 func RunHelper(ctx context.Context) error {
 	parentConn := os.NewFile(3, "daemon-socketpair")
 	if parentConn == nil {
 		return os.ErrInvalid
 	}
-	defer func() { _ = parentConn.Close() }()
+	defer func() {
+		// Ignore close error on process exit.
+		_ = parentConn.Close()
+	}()
+
+	helperCtx, helperCancel := context.WithCancel(ctx)
+	defer helperCancel()
 
 	var writeMu sync.Mutex
 	send := func(ev ipc.HelperEvent) {
@@ -36,16 +48,19 @@ func RunHelper(ctx context.Context) error {
 		}
 		writeMu.Lock()
 		defer writeMu.Unlock()
-		_, _ = parentConn.Write(append(raw, '\n'))
+		if _, err := parentConn.Write(append(raw, '\n')); err != nil {
+			// Parent closed the socketpair. Stop the helper to avoid an orphan process.
+			helperCancel()
+		}
 	}
 
-	// 1. Keepalive loop every 5 seconds so root daemon detects SIGSTOP freezes.
+	// 1. Send a keepalive every 5 seconds so the root daemon detects SIGSTOP freezes.
 	go func() {
 		t := time.NewTicker(5 * time.Second)
 		defer t.Stop()
 		for {
 			select {
-			case <-ctx.Done():
+			case <-helperCtx.Done():
 				return
 			case <-t.C:
 				send(ipc.HelperEvent{Type: "keepalive"})
@@ -55,36 +70,60 @@ func RunHelper(ctx context.Context) error {
 
 	// 2. Listen on $XDG_RUNTIME_DIR/phonemon-bridge.sock for GNOME Shell extension events.
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
-		go serveBridgeSocket(ctx, filepath.Join(runtimeDir, "phonemon-bridge.sock"), send)
+		go serveBridgeSocket(helperCtx, filepath.Join(runtimeDir, "phonemon-bridge.sock"), send)
 	}
 
-	// 3. Stream PipeWire audio playback and sink classification via `pw-dump -m`.
-	go watchPipeWire(ctx, send)
+	// 3. Stream PipeWire audio playback and sink classification via pw-dump -m.
+	go watchPipeWire(helperCtx, send)
 
-	<-ctx.Done()
+	<-helperCtx.Done()
 	return nil
 }
 
 func serveBridgeSocket(ctx context.Context, sockPath string, send func(ipc.HelperEvent)) {
+	// Remove any stale socket file before binding. Missing file is normal.
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return
 	}
-	_ = os.Chmod(sockPath, 0o600)
+	if err := os.Chmod(sockPath, 0o600); err != nil {
+		// Close listener if permission hardening fails.
+		_ = ln.Close()
+		// Remove socket file if permission hardening fails.
+		_ = os.Remove(sockPath)
+		return
+	}
 	go func() {
 		<-ctx.Done()
+		// Ignore close error during helper shutdown.
 		_ = ln.Close()
+		// Ignore unlink error during helper shutdown.
 		_ = os.Remove(sockPath)
 	}()
 
+	sem := make(chan struct{}, bridgeMaxConcurrent)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			return
 		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			// Ignore close error during helper shutdown.
+			_ = conn.Close()
+			return
+		}
 		go func(c net.Conn) {
-			defer func() { _ = c.Close() }()
+			defer func() {
+				<-sem
+				// Ignore close error after reading one bridge event.
+				_ = c.Close()
+			}()
+			if err := c.SetReadDeadline(time.Now().Add(bridgeReadTimeout)); err != nil {
+				return
+			}
 			sc := bufio.NewScanner(c)
 			for sc.Scan() {
 				var ev ipc.HelperEvent
@@ -108,13 +147,14 @@ func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
 			continue
 		}
 		if err := cmd.Start(); err != nil {
-			send(ipc.HelperEvent{Type: "bridge_status", WindowOK: true, MediaOK: false})
+			send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: false})
 			time.Sleep(10 * time.Second)
 			continue
 		}
+		send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: true})
 
 		activeByPID := make(map[int]pipewire.ActiveStream)
-		_ = pipewire.ReadStream(stdout, func(streams []pipewire.ActiveStream) {
+		if err := pipewire.ReadStream(stdout, func(streams []pipewire.ActiveStream) {
 			seen := make(map[int]pipewire.ActiveStream, len(streams))
 			for _, s := range streams {
 				seen[s.PID] = s
@@ -139,7 +179,10 @@ func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
 				}
 			}
 			activeByPID = seen
-		})
+		}); err != nil && ctx.Err() == nil {
+			send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: false})
+		}
+		// Reap pw-dump before restarting the monitor loop.
 		_ = cmd.Wait()
 		time.Sleep(3 * time.Second)
 	}

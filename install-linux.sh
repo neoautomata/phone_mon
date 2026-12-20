@@ -20,6 +20,22 @@ for cmd in go systemctl; do
   fi
 done
 
+install -d -m 0755 -- "$INSTALL_BIN_DIR"
+
+for bin in phonemon-agentd phonemonctl; do
+  target="$INSTALL_BIN_DIR/$bin"
+  if [[ -L "$target" || -d "$target" ]]; then
+    echo "Error: Target path '$target' is a symlink or directory." >&2
+    exit 1
+  fi
+done
+
+STAGE_DIR="$(mktemp -d "$INSTALL_BIN_DIR/.phonemon-stage.XXXXXX")"
+cleanup() {
+  rm -rf -- "$STAGE_DIR"
+}
+trap cleanup EXIT INT TERM HUP
+
 echo "Running desktop Go tests (-race)..."
 (
   cd -- "$ROOT_DIR/desktop"
@@ -29,10 +45,13 @@ echo "Running desktop Go tests (-race)..."
 echo "Building phonemon-agentd and phonemonctl..."
 (
   cd -- "$ROOT_DIR/desktop"
-  CGO_ENABLED=0 go build -trimpath -o "$INSTALL_BIN_DIR/phonemon-agentd" ./cmd/phonemon-agentd
-  CGO_ENABLED=0 go build -trimpath -o "$INSTALL_BIN_DIR/phonemonctl" ./cmd/phonemonctl
+  CGO_ENABLED=0 go build -trimpath -o "$STAGE_DIR/phonemon-agentd" ./cmd/phonemon-agentd
+  CGO_ENABLED=0 go build -trimpath -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
 )
-chmod 0755 "$INSTALL_BIN_DIR/phonemon-agentd" "$INSTALL_BIN_DIR/phonemonctl"
+chmod 0755 -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
+
+mv -fT -- "$STAGE_DIR/phonemon-agentd" "$INSTALL_BIN_DIR/phonemon-agentd"
+mv -fT -- "$STAGE_DIR/phonemonctl" "$INSTALL_BIN_DIR/phonemonctl"
 
 install -d -m 0700 -o root -g root /etc/phonemon /var/lib/phonemon
 

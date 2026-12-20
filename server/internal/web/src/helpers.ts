@@ -67,6 +67,11 @@ interface PhoneMonHelpersModule {
 		nowMs?: number,
 	): ReportFreshness;
 	formatLastSeenText(lastSeenMs: number, nowMs?: number): string;
+	isDesktopInactiveHeartbeat(hb?: {
+		device_class?: string;
+		platform?: string;
+		source?: string;
+	}): boolean;
 	aggregateProfileFreshness(
 		devices: readonly ProfileDeviceFreshnessInput[],
 		nowMs?: number,
@@ -503,6 +508,7 @@ interface Window {
 	global.PhoneMonHelpers = {
 		classifyReportFreshness,
 		formatLastSeenText,
+		isDesktopInactiveHeartbeat,
 		aggregateProfileFreshness,
 		isEmptyFutureBucket,
 		canStepForwardPeriod,

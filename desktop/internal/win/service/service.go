@@ -12,7 +12,9 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+	"unsafe"
 
+	"golang.org/x/sys/windows"
 	"golang.org/x/sys/windows/svc"
 
 	"phone_mon/desktop/internal/config"
@@ -28,7 +30,22 @@ import (
 const (
 	ServiceName = "PhoneMonService"
 	AppVersion  = "0.2.0-windows"
+
+	wtsConsoleConnect    = 1
+	wtsConsoleDisconnect = 2
+	wtsRemoteConnect     = 3
+	wtsRemoteDisconnect  = 4
+	wtsSessionLogon      = 5
+	wtsSessionLogoff     = 6
+	wtsSessionLock       = 7
+	wtsSessionUnlock     = 8
 )
+
+// wtsSessionNotification matches the Win32 WTSSESSION_NOTIFICATION structure.
+type wtsSessionNotification struct {
+	Size      uint32
+	SessionID uint32
+}
 
 // Handler implements svc.Handler for the Windows Service Control Manager.
 type Handler struct {
@@ -50,7 +67,10 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		log.Printf("PhoneMonService failed to open store: %v", err)
 		return false, 1
 	}
-	defer func() { _ = st.Close() }()
+	defer func() {
+		// Ignore store close errors during service shutdown.
+		_ = st.Close()
+	}()
 
 	client, err := syncclient.New(syncclient.Options{
 		IngestURL:     cfg.IngestURL,
@@ -77,9 +97,9 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 
 	eng := tracker.NewEngine(allowed)
 	clk := sysclock.New()
-	host, _ := os.Hostname()
-	if host == "" {
-		host = "Windows PC"
+	host := "Windows PC"
+	if name, err := os.Hostname(); err == nil && name != "" {
+		host = name
 	}
 	coord := runner.New(cfg, runner.PlatformInfo{
 		AppVersion:  AppVersion,
@@ -91,15 +111,23 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	// Boot clock check for every allowlisted user (detects BIOS backward clock edits).
+	// Report WindowTrackerOK and MediaHelperOK as false until live helper telemetry arrives.
 	baseHealth := runner.HealthStatus{
 		SessionMonitorOK:  true,
-		MediaHelperOK:     true,
-		WindowTrackerOK:   true,
+		MediaHelperOK:     false,
+		WindowTrackerOK:   false,
 		ServiceWatchdogOK: true,
 	}
+
+	// Track active monitored sessions. Default to false at startup until a WTS logon arrives.
+	activeSessions := make(map[string]bool)
+	sessionToAccount := make(map[uint32]string)
+
+	// Run a boot clock check for each allowlisted user to detect backward BIOS clock edits.
 	for _, u := range cfg.MonitoredUsers {
-		_ = coord.FlushAndRecord(ctx, u, "boot", baseHealth, nil)
+		if err := coord.FlushAndRecord(ctx, u, "boot", baseHealth, nil); err != nil {
+			log.Printf("PhoneMonService boot flush %s failed: %v", u.DeviceID, err)
+		}
 	}
 
 	reportTicker := time.NewTicker(time.Duration(cfg.ReportIntervalMinutes) * time.Minute)
@@ -111,8 +139,17 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		select {
 		case <-reportTicker.C:
 			for _, u := range cfg.MonitoredUsers {
-				_ = coord.FlushAndRecord(ctx, u, "periodic", baseHealth, nil)
-				_ = coord.SyncUser(ctx, u)
+				if !activeSessions[u.AccountID] {
+					// Skip periodic heartbeats while the user stays logged out.
+					continue
+				}
+				if err := coord.FlushAndRecord(ctx, u, "periodic", baseHealth, nil); err != nil {
+					log.Printf("PhoneMonService flush %s failed: %v", u.DeviceID, err)
+					continue
+				}
+				if err := coord.SyncUser(ctx, u); err != nil {
+					log.Printf("PhoneMonService sync %s failed: %v", u.DeviceID, err)
+				}
 			}
 
 		case c := <-r:
@@ -123,28 +160,113 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				changes <- svc.Status{State: svc.StopPending}
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				for _, u := range cfg.MonitoredUsers {
-					_ = coord.HandleLifecycleTransition(shutCtx, u, "shutdown", baseHealth)
+					if err := coord.HandleLifecycleTransition(shutCtx, u, "shutdown", baseHealth); err != nil {
+						log.Printf("PhoneMonService shutdown heartbeat %s failed: %v", u.DeviceID, err)
+					}
 				}
 				shutCancel()
 				return false, 0
 			case svc.PowerEvent:
-				// PBT_APMSUSPEND (4) -> clean sleep heartbeat; PBT_APMRESUMEAUTOMATIC (18) -> wake.
+				// PBT_APMSUSPEND (4) records a sleep heartbeat. PBT_APMRESUMEAUTOMATIC (18) records wake.
 				switch c.EventType {
 				case 4:
 					for _, u := range cfg.MonitoredUsers {
-						_ = coord.HandleLifecycleTransition(ctx, u, "sleep", baseHealth)
+						if err := coord.HandleLifecycleTransition(ctx, u, "sleep", baseHealth); err != nil {
+							log.Printf("PhoneMonService sleep heartbeat %s failed: %v", u.DeviceID, err)
+						}
 					}
 				case 18:
 					for _, u := range cfg.MonitoredUsers {
-						_ = coord.FlushAndRecord(ctx, u, "wake", baseHealth, nil)
+						if err := coord.FlushAndRecord(ctx, u, "wake", baseHealth, nil); err != nil {
+							log.Printf("PhoneMonService wake heartbeat %s failed: %v", u.DeviceID, err)
+						}
 					}
 				}
 			case svc.SessionChange:
-				// Session transitions are gated by WTSQueryUserToken SID against cfg.MonitoredUsers.
-				log.Printf("PhoneMonService observed WTS session event %d", c.EventType)
+				handleSessionChange(ctx, c, cfg, eng, coord, clk, baseHealth, activeSessions, sessionToAccount)
 			}
 		}
 	}
+}
+
+func handleSessionChange(
+	ctx context.Context,
+	c svc.ChangeRequest,
+	cfg config.Config,
+	eng *tracker.Engine,
+	coord *runner.Coordinator,
+	clk sysclock.Clock,
+	health runner.HealthStatus,
+	activeSessions map[string]bool,
+	sessionToAccount map[uint32]string,
+) {
+	sessionID, ok := extractSessionID(c.EventData)
+	if !ok {
+		log.Printf("PhoneMonService observed WTS session event %d without session ID", c.EventType)
+		return
+	}
+
+	nowMs := clk.WallNowMs()
+	accountID, known := sessionToAccount[sessionID]
+	if !known {
+		if sid, err := sessionUserSID(sessionID); err == nil {
+			if u, monitored := cfg.FindByAccountID(sid); monitored {
+				accountID = u.AccountID
+				sessionToAccount[sessionID] = accountID
+				known = true
+			}
+		}
+	}
+	if !known {
+		// Ignore session events for unmonitored accounts to protect privacy.
+		return
+	}
+	u, monitored := cfg.FindByAccountID(accountID)
+	if !monitored {
+		delete(sessionToAccount, sessionID)
+		delete(activeSessions, accountID)
+		return
+	}
+
+	switch c.EventType {
+	case wtsSessionLogon, wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
+		activeSessions[accountID] = true
+		eng.SetScreenActive(accountID, true, nowMs)
+	case wtsSessionLock, wtsConsoleDisconnect, wtsRemoteDisconnect:
+		eng.SetScreenActive(accountID, false, nowMs)
+	case wtsSessionLogoff:
+		delete(sessionToAccount, sessionID)
+		activeSessions[accountID] = false
+		eng.SetScreenActive(accountID, false, nowMs)
+		if err := coord.HandleLifecycleTransition(ctx, u, "user_logout", health); err != nil {
+			log.Printf("PhoneMonService logout heartbeat %s failed: %v", u.DeviceID, err)
+		}
+	}
+}
+
+func extractSessionID(eventData uintptr) (uint32, bool) {
+	if eventData == 0 {
+		return 0, false
+	}
+	//nolint:govet // SCM passes a pointer to WTSSESSION_NOTIFICATION in EventData.
+	notif := (*wtsSessionNotification)(unsafe.Pointer(eventData))
+	return notif.SessionID, true
+}
+
+func sessionUserSID(sessionID uint32) (string, error) {
+	var token windows.Token
+	if err := windows.WTSQueryUserToken(sessionID, &token); err != nil {
+		return "", err
+	}
+	defer func() {
+		// Ignore token close error after reading the user SID.
+		_ = token.Close()
+	}()
+	tu, err := token.GetTokenUser()
+	if err != nil {
+		return "", err
+	}
+	return tu.User.Sid.String(), nil
 }
 
 // Run starts the Windows service via the Service Control Manager.

@@ -1,13 +1,16 @@
 package syncclient
 
 import (
+	"bytes"
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -30,30 +33,60 @@ func TestPairPingAndUploadReportSignatures(t *testing.T) {
 				http.Error(w, err.Error(), http.StatusBadRequest)
 				return
 			}
-			spki, _ := base64.StdEncoding.DecodeString(req.PublicKeySPKIB64)
-			sig, _ := base64.StdEncoding.DecodeString(req.SignatureB64)
+			spki, err := base64.StdEncoding.DecodeString(req.PublicKeySPKIB64)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sig, err := base64.StdEncoding.DecodeString(req.SignatureB64)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			canon := crypto.CanonicalPairPayload(req.DeviceID, crypto.HashToken(req.PairingToken), req.TimestampMs, crypto.SHA256Hex(spki))
 			if !crypto.VerifySignature(spki, canon, sig) {
 				http.Error(w, "bad pair sig", http.StatusUnauthorized)
 				return
 			}
-			_ = json.NewEncoder(w).Encode(wire.PairResponse{Status: "paired", KeyFingerprint: crypto.KeyFingerprint(spki)})
+			if err := json.NewEncoder(w).Encode(wire.PairResponse{Status: "paired", KeyFingerprint: crypto.KeyFingerprint(spki)}); err != nil {
+				t.Errorf("encode pair response: %v", err)
+			}
 		case "/ingest/v1/ping", "/ingest/v1/report":
-			raw, _ := io.ReadAll(r.Body)
+			raw, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			devID := r.Header.Get(headerDeviceID)
-			tsMs, _ := strconv.ParseInt(r.Header.Get(headerTimestamp), 10, 64)
-			seq, _ := strconv.ParseUint(r.Header.Get(headerSeq), 10, 64)
-			sig, _ := base64.StdEncoding.DecodeString(r.Header.Get(headerSignature))
+			tsMs, err := strconv.ParseInt(r.Header.Get(headerTimestamp), 10, 64)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			seq, err := strconv.ParseUint(r.Header.Get(headerSeq), 10, 64)
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
+			sig, err := base64.StdEncoding.DecodeString(r.Header.Get(headerSignature))
+			if err != nil {
+				http.Error(w, err.Error(), http.StatusBadRequest)
+				return
+			}
 			canon := crypto.CanonicalRequestPayload(r.Method, r.URL.Path, devID, tsMs, seq, crypto.SHA256Hex(raw))
 			if !crypto.VerifySignature(signer.PublicKeySPKI(), canon, sig) {
 				http.Error(w, "bad req sig", http.StatusUnauthorized)
 				return
 			}
 			if r.URL.Path == "/ingest/v1/ping" {
-				_ = json.NewEncoder(w).Encode(wire.PingResponse{Status: "ok", ServerTimeMs: fixedNow.UnixMilli(), PairedVerified: true})
+				if err := json.NewEncoder(w).Encode(wire.PingResponse{Status: "ok", ServerTimeMs: fixedNow.UnixMilli(), PairedVerified: true}); err != nil {
+					t.Errorf("encode ping response: %v", err)
+				}
 				return
 			}
-			_ = json.NewEncoder(w).Encode(map[string]string{"status": "accepted"})
+			if err := json.NewEncoder(w).Encode(map[string]string{"status": "accepted"}); err != nil {
+				t.Errorf("encode report response: %v", err)
+			}
 		default:
 			http.NotFound(w, r)
 		}
@@ -88,5 +121,58 @@ func TestPairPingAndUploadReportSignatures(t *testing.T) {
 	}, 2, signer)
 	if err != nil {
 		t.Fatalf("UploadReport: %v", err)
+	}
+}
+
+func TestDoJSONNon2xxAndOversizedResponse(t *testing.T) {
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	fixedNow := time.UnixMilli(1700000000000)
+
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/status/ping":
+			w.WriteHeader(http.StatusConflict)
+			if _, err := w.Write([]byte("clock skew")); err != nil {
+				t.Errorf("write error body: %v", err)
+			}
+		case "/overflow/ping":
+			w.WriteHeader(http.StatusOK)
+			if _, err := w.Write(bytes.Repeat([]byte("a"), maxResponseBytes+1)); err != nil {
+				t.Errorf("write oversized body: %v", err)
+			}
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	statusClient, err := New(Options{
+		IngestURL:  srv.URL + "/status",
+		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("New statusClient: %v", err)
+	}
+	_, err = statusClient.Ping(context.Background(), "dev-1", 1, signer)
+	var httpErr *HTTPError
+	if !errors.As(err, &httpErr) || httpErr.StatusCode != http.StatusConflict || httpErr.Body != "clock skew" {
+		t.Fatalf("expected HTTPError 409 'clock skew', got %v", err)
+	}
+
+	overflowClient, err := New(Options{
+		IngestURL:  srv.URL + "/overflow",
+		HTTPClient: srv.Client(),
+		Now:        func() time.Time { return fixedNow },
+	})
+	if err != nil {
+		t.Fatalf("New overflowClient: %v", err)
+	}
+	_, err = overflowClient.Ping(context.Background(), "dev-1", 2, signer)
+	if err == nil || !strings.Contains(err.Error(), "exceeds") {
+		t.Fatalf("expected oversized response error, got %v", err)
 	}
 }

@@ -230,8 +230,10 @@ func propInt(m map[string]any, key string) int {
 	case float64:
 		return int(t)
 	case string:
-		n, _ := strconv.Atoi(t)
-		return n
+		if n, err := strconv.Atoi(t); err == nil {
+			return n
+		}
+		return 0
 	default:
 		return 0
 	}

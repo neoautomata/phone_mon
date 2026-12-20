@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strconv"
@@ -347,5 +348,97 @@ func TestUnauthenticatedReportDoesNotLogClockDriftOrFutureData(t *testing.T) {
 		if ev.EventType == "report_clock_drift" || ev.EventType == "report_future_data" {
 			t.Fatalf("unauthenticated report must not log %q tamper event: %+v", ev.EventType, events)
 		}
+	}
+}
+
+func TestSigClockSkewDetailsAndClientTimeMsAlias(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1700000000000)
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	sendSignedPing := func(deviceID, tsHeader string) *httptest.ResponseRecorder {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id="+deviceID, nil)
+		req.Header.Set("X-Client-Cert-CN", "cn-"+deviceID)
+		req.Header.Set("X-PhoneMon-Device-Id", deviceID)
+		req.Header.Set("X-PhoneMon-Timestamp", tsHeader)
+		req.Header.Set("X-PhoneMon-Seq", "1")
+		req.Header.Set("X-PhoneMon-Signature", "AAAA")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Positive drifted timestamp logs exact drift in seconds.
+	if rec := sendSignedPing("dev-skew-pos", strconv.FormatInt(nowMs+10*60*1000, 10)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for positive drifted signature, got %d: %s", rec.Code, rec.Body.String())
+	}
+	posEvents, err := store.ListTamperEventsFiltered(context.Background(), "dev-skew-pos", "sig_clock_skew", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered pos: %v", err)
+	}
+	wantPos := "signed timestamp drifted 600s from server time (outside allowed skew)"
+	if len(posEvents) != 1 || posEvents[0].Details != wantPos {
+		t.Fatalf("unexpected positive skew details: %+v, want %q", posEvents, wantPos)
+	}
+
+	// math.MinInt64 avoids int64 underflow and keeps the generic skew message.
+	if rec := sendSignedPing("dev-skew-min", strconv.FormatInt(math.MinInt64, 10)); rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for MinInt64 signature timestamp, got %d: %s", rec.Code, rec.Body.String())
+	}
+	minEvents, err := store.ListTamperEventsFiltered(context.Background(), "dev-skew-min", "sig_clock_skew", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered min: %v", err)
+	}
+	const wantGeneric = "signed timestamp outside allowed skew"
+	if len(minEvents) != 1 || minEvents[0].Details != wantGeneric {
+		t.Fatalf("unexpected MinInt64 skew details: %+v, want %q", minEvents, wantGeneric)
+	}
+
+	// client_time_ms query parameter acts as an alias for phone_time_ms on /ingest/v1/ping.
+	driftedClientMs := nowMs - 7*60*1000
+	aliasReq := httptest.NewRequest(
+		http.MethodGet,
+		"/ingest/v1/ping?device_id=dev-alias&client_time_ms="+strconv.FormatInt(driftedClientMs, 10),
+		nil,
+	)
+	aliasReq.Header.Set("X-Client-Cert-CN", "cn-alias")
+	aliasRec := httptest.NewRecorder()
+	h.ServeHTTP(aliasRec, aliasReq)
+	if aliasRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for client_time_ms ping, got %d: %s", aliasRec.Code, aliasRec.Body.String())
+	}
+	var aliasResp struct {
+		ClockDriftDetected bool `json:"clock_drift_detected"`
+	}
+	if err := json.Unmarshal(aliasRec.Body.Bytes(), &aliasResp); err != nil {
+		t.Fatalf("decode client_time_ms ping response: %v", err)
+	}
+	if !aliasResp.ClockDriftDetected {
+		t.Fatalf("expected clock_drift_detected=true for drifted client_time_ms")
+	}
+	driftEvents, err := store.ListTamperEventsFiltered(context.Background(), "dev-alias", "ping_clock_drift", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered alias: %v", err)
+	}
+	if len(driftEvents) != 1 {
+		t.Fatalf("expected 1 ping_clock_drift event for client_time_ms, got %+v", driftEvents)
+	}
+
+	// Invalid client_time_ms fails with 400.
+	badAliasReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=dev-alias&client_time_ms=0", nil)
+	badAliasReq.Header.Set("X-Client-Cert-CN", "cn-alias")
+	badAliasRec := httptest.NewRecorder()
+	h.ServeHTTP(badAliasRec, badAliasReq)
+	if badAliasRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for non-positive client_time_ms, got %d", badAliasRec.Code)
 	}
 }

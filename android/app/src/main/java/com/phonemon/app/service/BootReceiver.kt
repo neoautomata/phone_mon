@@ -9,16 +9,26 @@ import com.phonemon.app.sync.SyncScheduler
 
 class BootReceiver : BroadcastReceiver() {
     override fun onReceive(context: Context, intent: Intent) {
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED) {
-            // Clear stale carry-over state so powered-off time does not count as active usage.
-            AppConfig(context).usageCarryOverState = null
-        }
-        if (intent.action == Intent.ACTION_BOOT_COMPLETED ||
-            intent.action == Intent.ACTION_MY_PACKAGE_REPLACED
+        val action = intent.action
+        if (action != Intent.ACTION_BOOT_COMPLETED &&
+            action != Intent.ACTION_MY_PACKAGE_REPLACED
         ) {
-            SyncRunner.checkWallClockJump(context)
-            SyncRunner.recordLocalHeartbeat(context, source = "boot")
-            SyncScheduler.ensureScheduled(context)
+            return
         }
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        Thread({
+            try {
+                if (action == Intent.ACTION_BOOT_COMPLETED) {
+                    // Clear stale carry-over state so powered-off time does not count as active usage.
+                    AppConfig(appContext).usageCarryOverState = null
+                }
+                SyncRunner.checkWallClockJump(appContext)
+                SyncRunner.recordLocalHeartbeat(appContext, source = "boot")
+                SyncScheduler.ensureScheduled(appContext)
+            } finally {
+                pendingResult.finish()
+            }
+        }, "phonemon-boot-receiver").start()
     }
 }

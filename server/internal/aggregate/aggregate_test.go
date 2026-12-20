@@ -933,3 +933,197 @@ func TestAttachHealthDesktopDisabledPermissionsLabels(t *testing.T) {
 		t.Fatalf("DisabledPermissions = %v, want [media_helper window_tracker]", got)
 	}
 }
+
+func TestAttachMissedCheckinsResetsPhaseAfterDesktopWake(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	t.Run("post-wake checkin within interval after wake is not missed", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		// Desktop checks in at +0m, shuts down at +5m, wakes at +28m, and checks in at +38m.
+		// Pre-shutdown phase would expect +30m, but post-wake schedule expects +43m (+28m + 15m).
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base,
+				ReportIntervalMinutes: 15,
+				Source:                "periodic",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 5*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "shutdown",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 28*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "startup",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base, Endpoint: "ping"},
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base + 38*minMs, Endpoint: "ping"},
+		}
+		AttachMissedCheckins(&summary, hbs, checkins, base+45*minMs)
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0 after wake reset", summary.TotalMissedCheckins)
+		}
+	})
+
+	t.Run("missing post-wake checkin flags post-wake expected slot", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		// Desktop wakes at +28m but does not check in until +55m (past +28m + 15m + 5m leeway).
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base,
+				ReportIntervalMinutes: 15,
+				Source:                "periodic",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 5*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "shutdown",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 28*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "startup",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base, Endpoint: "ping"},
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base + 55*minMs, Endpoint: "ping"},
+		}
+		AttachMissedCheckins(&summary, hbs, checkins, base+60*minMs)
+		if summary.TotalMissedCheckins != 1 {
+			t.Fatalf("TotalMissedCheckins = %d, want 1", summary.TotalMissedCheckins)
+		}
+		// Expected post-wake check-in at +43m falls in bucket 8 [40m..45m).
+		if !summary.Buckets[8].MissedCheckin {
+			t.Fatalf("expected Buckets[8].MissedCheckin = true")
+		}
+		if summary.Buckets[6].MissedCheckin {
+			t.Fatalf("expected pre-shutdown phase Buckets[6].MissedCheckin = false")
+		}
+	})
+
+	t.Run("consecutive inactive spans re-check later spans", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		// Shutdown [+5m..+28m), wake at +28m (next expected +43m), second sleep [+40m..+50m).
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base,
+				ReportIntervalMinutes: 15,
+				Source:                "periodic",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 5*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "shutdown",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 28*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "startup",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 40*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "sleep",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+			{
+				DeviceID:              "pc-linux-alex",
+				TimestampMs:           base + 50*minMs,
+				ReportIntervalMinutes: 15,
+				Source:                "startup",
+				DeviceClass:           "desktop",
+				Platform:              "linux",
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base, Endpoint: "ping"},
+			{DeviceID: "pc-linux-alex", ReceivedAtMs: base + 58*minMs, Endpoint: "ping"},
+		}
+		AttachMissedCheckins(&summary, hbs, checkins, base+60*minMs)
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0 across consecutive inactive spans", summary.TotalMissedCheckins)
+		}
+	})
+}
+
+func TestAttachHealthMultiDeviceProfileAllCleanlyInactive(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+	// Both profile devices shut down cleanly 30 minutes before the window starts.
+	hbs := []model.Heartbeat{
+		{
+			DeviceID:                  "pc-linux-1",
+			TimestampMs:               base - 30*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+			Source:                    "shutdown",
+			DeviceClass:               "desktop",
+			Platform:                  "linux",
+		},
+		{
+			DeviceID:                  "pc-win-2",
+			TimestampMs:               base - 30*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+			Source:                    "sleep",
+			DeviceClass:               "desktop",
+			Platform:                  "windows",
+		},
+	}
+
+	AttachHealth(&summary, hbs, nil, "pc-linux-1", "pc-win-2")
+	if summary.InactiveBuckets != 12 {
+		t.Fatalf("InactiveBuckets = %d, want 12", summary.InactiveBuckets)
+	}
+	if summary.AliveBuckets != 0 || summary.DegradedBuckets != 0 || summary.MissingBuckets != 0 {
+		t.Fatalf("unexpected counts alive=%d degraded=%d missing=%d, want 0/0/0",
+			summary.AliveBuckets, summary.DegradedBuckets, summary.MissingBuckets)
+	}
+	for i, b := range summary.Buckets {
+		if b.Status != "inactive" {
+			t.Fatalf("Buckets[%d].Status = %q, want inactive", i, b.Status)
+		}
+	}
+}

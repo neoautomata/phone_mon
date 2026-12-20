@@ -62,7 +62,7 @@ type helperHandle struct {
 	cancel      context.CancelFunc
 }
 
-// Run starts the root Linux PhoneMon daemon and blocks until ctx is canceled or SIGTERM/SIGINT arrives.
+// Run starts the root Linux PhoneMon daemon and blocks until ctx ends or a termination signal arrives.
 func Run(ctx context.Context, cfgPath string) error {
 	cfg, err := config.Load(cfgPath)
 	if err != nil {
@@ -76,7 +76,10 @@ func Run(ctx context.Context, cfgPath string) error {
 	if err != nil {
 		return fmt.Errorf("open store: %w", err)
 	}
-	defer func() { _ = st.Close() }()
+	defer func() {
+		// Ignore store close errors during daemon shutdown.
+		_ = st.Close()
+	}()
 
 	client, err := syncclient.New(syncclient.Options{
 		IngestURL:     cfg.IngestURL,
@@ -112,7 +115,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	runCtx, stop := signal.NotifyContext(ctx, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
 	defer stop()
 
-	// 1. Start SO_PEERCRED-authenticated read-only 7-day local Activity socket.
+	// 1. Start the SO_PEERCRED-authenticated read-only 7-day local activity socket.
 	go func() {
 		if err := ipc.ServeActivitySocket(runCtx, ActivitySockPath, func(c context.Context, uidStr string) (store.LocalActivitySummary, bool, error) {
 			u, ok := cfg.FindByAccountID(uidStr)
@@ -126,24 +129,18 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 	}()
 
-	// 2. Watch CLOCK_REALTIME jumps (catches manual clock edits and NTP correcting BIOS clock drift).
-	go func() {
-		_ = sysclock.WatchClockSet(runCtx, func() {
-			for _, u := range cfg.MonitoredUsers {
-				_ = coord.FlushAndRecord(runCtx, u, "periodic", runner.HealthStatus{
-					SessionMonitorOK:  true,
-					MediaHelperOK:     true,
-					WindowTrackerOK:   true,
-					ServiceWatchdogOK: true,
-				}, nil)
-			}
-		})
-	}()
-
 	helpers := make(map[string]*helperHandle) // uid -> helperHandle
 	var helpersMu sync.Mutex
 	var pendingAlertsMu sync.Mutex
 	pendingAlerts := make(map[string][]string) // deviceID -> alerts
+	var screenActiveMu sync.RWMutex
+	screenActiveByUID := make(map[string]bool)
+
+	isScreenActive := func(uid string) bool {
+		screenActiveMu.RLock()
+		defer screenActiveMu.RUnlock()
+		return screenActiveByUID[uid]
+	}
 
 	addAlert := func(deviceID, alert string) {
 		pendingAlertsMu.Lock()
@@ -158,15 +155,37 @@ func Run(ctx context.Context, cfgPath string) error {
 		return out
 	}
 
-	// 3. Boot check for every allowlisted user (detects backward BIOS clock edit across reboot).
+	// 2. Watch CLOCK_REALTIME jumps to detect manual clock edits and NTP corrections.
+	go func() {
+		if err := sysclock.WatchClockSet(runCtx, func() {
+			for _, u := range cfg.MonitoredUsers {
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, nil); err != nil {
+					log.Printf("clock-jump flush %s failed: %v", u.DeviceID, err)
+				}
+			}
+		}); err != nil && runCtx.Err() == nil {
+			log.Printf("clock watcher stopped: %v", err)
+		}
+	}()
+
+	// 3. Record a boot check for each allowlisted user to detect backward BIOS clock edits.
 	for _, u := range cfg.MonitoredUsers {
-		_ = coord.FlushAndRecord(runCtx, u, "boot", runner.HealthStatus{
+		bootHealth := runner.HealthStatus{
 			SessionMonitorOK:  true,
-			MediaHelperOK:     true,
-			WindowTrackerOK:   true,
+			MediaHelperOK:     false,
+			WindowTrackerOK:   false,
 			ServiceWatchdogOK: true,
-		}, nil)
+		}
+		if err := coord.FlushAndRecord(runCtx, u, "boot", bootHealth, nil); err != nil {
+			log.Printf("boot flush %s failed: %v", u.DeviceID, err)
+		}
 	}
+
+	if err := sdNotify("READY=1\n"); err != nil {
+		log.Printf("systemd ready notify failed: %v", err)
+	}
+	startWatchdog(runCtx)
 
 	pollTicker := time.NewTicker(5 * time.Second)
 	defer pollTicker.Stop()
@@ -180,15 +199,13 @@ func Run(ctx context.Context, cfgPath string) error {
 	for {
 		select {
 		case <-runCtx.Done():
-			// Clean shutdown lifecycle heartbeat for every allowlisted user.
+			// Record a clean shutdown heartbeat for each allowlisted user.
 			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 			for _, u := range cfg.MonitoredUsers {
-				_ = coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", runner.HealthStatus{
-					SessionMonitorOK:  true,
-					MediaHelperOK:     true,
-					WindowTrackerOK:   true,
-					ServiceWatchdogOK: true,
-				})
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
+					log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
+				}
 			}
 			cancel()
 			return nil
@@ -203,14 +220,17 @@ func Run(ctx context.Context, cfgPath string) error {
 			for _, sess := range sessions {
 				u, monitored := cfg.FindByAccountID(sess.UID)
 				if !monitored {
-					// Strict privacy boundary: ignore unmonitored parent/admin sessions completely.
+					// Enforce strict privacy: skip unmonitored parent and admin sessions.
 					continue
 				}
 				seenActive[sess.UID] = true
 				screenActive := sess.Active && !sess.Locked && dpmsOn
+				screenActiveMu.Lock()
+				screenActiveByUID[sess.UID] = screenActive
+				screenActiveMu.Unlock()
 				eng.SetScreenActive(sess.UID, screenActive, nowMs)
 
-				// Gate network hotspot/tethering attribution strictly on active allowlisted user.
+				// Gate network hotspot attribution on the active allowlisted user.
 				if sess.Active && !sess.Locked && netSnap.HotspotActive {
 					eng.SetHotspot(sess.UID, true, netSnap.HotspotSource, nowMs)
 				} else {
@@ -220,14 +240,19 @@ func Run(ctx context.Context, cfgPath string) error {
 					addAlert(u.DeviceID, "linux_vpn_bypass:"+strings.Join(netSnap.VPNBypassIfaces, ","))
 				}
 
-				// Audit compositor env and user extension shadowing.
+				// Audit compositor environment variables and user extension shadowing.
 				if sess.Type == "wayland" || sess.Type == "x11" {
+					if sess.LeaderPID > 0 {
+						for _, alert := range auditSessionLeaderEnv(sess.LeaderPID) {
+							addAlert(u.DeviceID, alert)
+						}
+					}
 					if homeDir := lookupHomeDir(u.Username); homeDir != "" {
 						for _, sh := range procmeta.CheckUserExtensionShadow(homeDir, bridges.GNOMEExtensionUUID, bridges.KWinScriptID) {
 							addAlert(u.DeviceID, sh)
 						}
 					}
-					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, addAlert, clk)
+					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, isScreenActive, addAlert, clk)
 				} else if sess.Active && (sess.Type == "tty" || sess.Type == "unspecified") {
 					eng.SetForeground(sess.UID, "linux."+sess.Type, strings.ToUpper(sess.Type)+" Session", nowMs)
 				}
@@ -236,14 +261,15 @@ func Run(ctx context.Context, cfgPath string) error {
 			// Detect logouts of previously active allowlisted users.
 			for uid, wasActive := range activeByUID {
 				if wasActive && !seenActive[uid] {
+					screenActiveMu.Lock()
+					delete(screenActiveByUID, uid)
+					screenActiveMu.Unlock()
 					if u, ok := cfg.FindByAccountID(uid); ok {
+						health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
 						stopHelper(&helpersMu, helpers, uid)
-						_ = coord.HandleLifecycleTransition(runCtx, u, "user_logout", runner.HealthStatus{
-							SessionMonitorOK:  true,
-							MediaHelperOK:     true,
-							WindowTrackerOK:   true,
-							ServiceWatchdogOK: true,
-						})
+						if err := coord.HandleLifecycleTransition(runCtx, u, "user_logout", health); err != nil {
+							log.Printf("logout heartbeat %s failed: %v", u.DeviceID, err)
+						}
 					}
 				}
 			}
@@ -252,8 +278,8 @@ func Run(ctx context.Context, cfgPath string) error {
 		case <-reportTicker.C:
 			for _, u := range cfg.MonitoredUsers {
 				if !activeByUID[u.AccountID] {
-					// Do not emit active periodic heartbeats while user is logged out
-					// (prevents leaking parent PC power-on times into child timelines).
+					// Skip periodic heartbeats while the user stays logged out.
+					// This prevents leaking parent PC power-on times into child timelines.
 					continue
 				}
 				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
@@ -270,12 +296,28 @@ func Run(ctx context.Context, cfgPath string) error {
 	}
 }
 
+func auditSessionLeaderEnv(pid int) []string {
+	pidStr := strconv.Itoa(pid)
+	rawEnv, err := os.ReadFile(filepath.Join("/proc", pidStr, "environ"))
+	if err != nil {
+		return nil
+	}
+	comm := "session-leader"
+	if rawComm, err := os.ReadFile(filepath.Join("/proc", pidStr, "comm")); err == nil {
+		if trimmed := strings.TrimSpace(string(rawComm)); trimmed != "" {
+			comm = trimmed
+		}
+	}
+	return procmeta.AuditCompositorEnv(comm, procmeta.ReadProcEnviron(rawEnv))
+}
+
 func ensureHelperRunning(
 	ctx context.Context,
 	mu *sync.Mutex,
 	helpers map[string]*helperHandle,
 	u config.MonitoredUser,
 	eng *tracker.Engine,
+	isScreenActive func(uid string) bool,
 	addAlert func(deviceID, alert string),
 	clk sysclock.Clock,
 ) {
@@ -288,7 +330,7 @@ func ensureHelperRunning(
 			mu.Unlock()
 			return
 		}
-		// Helper stalled (possible SIGSTOP freeze); record tamper alert and respawn.
+		// The helper stalled (possible SIGSTOP freeze). Record a tamper alert and respawn it.
 		addAlert(u.DeviceID, "linux_helper_stalled:uid="+u.AccountID)
 		existing.cancel()
 		delete(helpers, u.AccountID)
@@ -315,7 +357,9 @@ func ensureHelperRunning(
 
 	exe, err := os.Executable()
 	if err != nil {
+		// Close the parent socketpair end after executable lookup fails.
 		_ = parentFile.Close()
+		// Close the child socketpair end after executable lookup fails.
 		_ = childFile.Close()
 		return
 	}
@@ -324,29 +368,41 @@ func ensureHelperRunning(
 	cmd := exec.CommandContext(hCtx, exe, "--helper")
 	cmd.ExtraFiles = []*os.File{childFile} // Inherited as fd 3 in child.
 	cmd.Env = []string{
+		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"XDG_RUNTIME_DIR=/run/user/" + u.AccountID,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + u.AccountID + "/bus",
 		"HOME=" + lookupHomeDir(u.Username),
 	}
 	cmd.SysProcAttr = &syscall.SysProcAttr{
+		Setpgid: true,
 		Credential: &syscall.Credential{
 			Uid: uint32(uidNum),
 			Gid: uint32(gidNum),
 		},
 	}
+	cmd.Cancel = func() error {
+		if cmd.Process == nil {
+			return nil
+		}
+		return syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
+	}
+	cmd.WaitDelay = 3 * time.Second
 
 	if err := cmd.Start(); err != nil {
+		// Close the parent socketpair end when helper startup fails.
 		_ = parentFile.Close()
+		// Close the child socketpair end when helper startup fails.
 		_ = childFile.Close()
 		hCancel()
 		return
 	}
+	// Close the parent copy of the child socketpair descriptor after fork.
 	_ = childFile.Close()
 
 	hh := &helperHandle{
 		cmd:         cmd,
 		lastAliveMs: clk.WallNowMs(),
-		windowOK:    true,
+		windowOK:    false,
 		mediaOK:     true,
 		cancel:      hCancel,
 	}
@@ -356,7 +412,9 @@ func ensureHelperRunning(
 
 	go func() {
 		defer func() {
+			// Close the parent socketpair end on helper exit.
 			_ = parentFile.Close()
+			// Reap the helper process on exit. Exit status is tracked via hCtx.
 			_ = cmd.Wait()
 			mu.Lock()
 			if helpers[u.AccountID] == hh {
@@ -377,9 +435,16 @@ func ensureHelperRunning(
 			nowMs := clk.WallNowMs()
 			hh.mu.Lock()
 			hh.lastAliveMs = nowMs
-			if ev.Type == "bridge_status" {
-				hh.windowOK = ev.WindowOK
-				hh.mediaOK = ev.MediaOK
+			switch ev.Type {
+			case "focus":
+				hh.windowOK = true
+			case "bridge_status":
+				if ev.Bridge == "pipewire" {
+					hh.mediaOK = ev.MediaOK
+				} else {
+					hh.windowOK = ev.WindowOK
+					hh.mediaOK = ev.MediaOK
+				}
 			}
 			hh.mu.Unlock()
 
@@ -401,10 +466,14 @@ func ensureHelperRunning(
 				if out == "" {
 					out = "other"
 				}
+				screenState := "locked"
+				if isScreenActive(u.AccountID) {
+					screenState = "screen_on"
+				}
 				eng.SetMedia(u.AccountID, tracker.MediaKey{
 					PackageName: id.PackageName,
 					AppLabel:    id.AppLabel,
-					ScreenState: "screen_on",
+					ScreenState: screenState,
 					AudioOutput: out,
 					MediaTitle:  ev.MediaTitle,
 					MediaArtist: ev.MediaArtist,
@@ -501,7 +570,9 @@ func queryLogindSessions() []activeSession {
 			case "Type":
 				s.Type = v
 			case "Leader":
-				s.LeaderPID, _ = strconv.Atoi(v)
+				if pid, err := strconv.Atoi(v); err == nil {
+					s.LeaderPID = pid
+				}
 			}
 		}
 		sessions = append(sessions, s)
@@ -537,8 +608,7 @@ func hostModel() string {
 			return s
 		}
 	}
-	h, _ := os.Hostname()
-	if h != "" {
+	if h, err := os.Hostname(); err == nil && h != "" {
 		return h
 	}
 	return "Linux Desktop"

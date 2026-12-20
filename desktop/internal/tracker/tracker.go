@@ -105,7 +105,7 @@ func (u *userState) nextID(prefix string, startMs int64) string {
 }
 
 // SetScreenActive updates screen-active state for accountID.
-// Unlisted accounts are ignored to preserve parent/admin privacy.
+// The engine ignores unlisted accounts to preserve parent and admin privacy.
 func (e *Engine) SetScreenActive(accountID string, active bool, nowMs int64) {
 	e.mu.Lock()
 	defer e.mu.Unlock()
@@ -255,9 +255,8 @@ func (e *Engine) CloseAll(nowMs int64) {
 	}
 }
 
-// FlushAndChunk splits any currently open sessions at nowMs so no session exceeds the report
-// interval (preventing >2h report_backdated_start alerts) and returns all completed sessions
-// for deviceID.
+// FlushAndChunk splits open sessions at nowMs so no session exceeds the report interval.
+// It returns all completed sessions for deviceID and prevents backdated-start alerts.
 func (e *Engine) FlushAndChunk(deviceID string, nowMs int64) Snapshot {
 	e.mu.Lock()
 	defer e.mu.Unlock()

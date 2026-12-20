@@ -79,7 +79,7 @@ func New(
 	}
 }
 
-// FlushAndRecord serializes clock jump verification, session chunking, and sealed SQLite storage.
+// FlushAndRecord serializes clock jump checks, session chunking, and sealed SQLite storage.
 func (c *Coordinator) FlushAndRecord(
 	ctx context.Context,
 	user config.MonitoredUser,
@@ -96,10 +96,13 @@ func (c *Coordinator) FlushAndRecord(
 	alerts = append(alerts, extraAlerts...)
 
 	prevBL, err := c.store.LoadClockBaseline(ctx, user.DeviceID)
-	if err == nil {
-		res := clock.CheckJump(prevBL, nowWall, nowBoot, bootID, clock.DefaultThresholdMs)
-		alerts = append(alerts, res.Alerts...)
-		_ = c.store.SaveClockBaseline(ctx, user.DeviceID, res.UpdatedBaseline)
+	if err != nil {
+		return fmt.Errorf("load clock baseline: %w", err)
+	}
+	res := clock.CheckJump(prevBL, nowWall, nowBoot, bootID, clock.DefaultThresholdMs)
+	alerts = append(alerts, res.Alerts...)
+	if err := c.store.SaveClockBaseline(ctx, user.DeviceID, res.UpdatedBaseline); err != nil {
+		return fmt.Errorf("save clock baseline: %w", err)
 	}
 
 	snap := c.engine.FlushAndChunk(user.DeviceID, nowWall)
@@ -129,7 +132,7 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 		return fmt.Errorf("no signer configured for device %s", user.DeviceID)
 	}
 
-	// 1. Live signed ping to verify reachability and detect BIOS/RTC clock drift.
+	// 1. Send a live signed ping to check reachability and detect BIOS/RTC clock drift.
 	pingSeq, err := c.store.NextSeq(ctx, user.DeviceID)
 	if err != nil {
 		return err
@@ -138,7 +141,7 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 	if pingErr != nil {
 		var httpErr *syncclient.HTTPError
 		if errors.As(pingErr, &httpErr) && httpErr.StatusCode == http.StatusUnauthorized {
-			// Record local audit alert if server rejected signed timestamp due to BIOS clock skew.
+			// Ignore store errors on this best-effort audit alert because pingErr takes precedence.
 			_ = c.store.AppendTelemetry(
 				ctx, user.DeviceID, tracker.Snapshot{}, nil,
 				[]string{"server_ping_rejected_clock_or_sig"}, signer, c.sysClock.WallNowMs(),
@@ -147,10 +150,12 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 		return pingErr
 	}
 	if driftAlert, drifted := clock.CheckServerDrift(c.sysClock.WallNowMs(), pingResp.ServerTimeMs, clock.DefaultThresholdMs); drifted {
-		_ = c.store.AppendTelemetry(
+		if err := c.store.AppendTelemetry(
 			ctx, user.DeviceID, tracker.Snapshot{}, nil,
 			[]string{driftAlert}, signer, c.sysClock.WallNowMs(),
-		)
+		); err != nil {
+			return fmt.Errorf("record server drift alert: %w", err)
+		}
 	}
 
 	// 2. Load pending sealed rows and upload as one signed batch.
@@ -196,7 +201,10 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 				httpErr.StatusCode == http.StatusBadRequest ||
 				httpErr.StatusCode == http.StatusUnprocessableEntity) {
 			// Quarantine rejected batch rows so future reports never enter a retry loop.
-			_ = c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer)
+			if ackErr := c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer); ackErr != nil {
+				return fmt.Errorf("quarantine rejected batch (HTTP %d): %w", httpErr.StatusCode, ackErr)
+			}
+			// Ignore store errors on this best-effort quarantine alert because err takes precedence.
 			_ = c.store.AppendTelemetry(
 				ctx, user.DeviceID, tracker.Snapshot{}, nil,
 				[]string{fmt.Sprintf("batch_quarantined_http_%d", httpErr.StatusCode)},

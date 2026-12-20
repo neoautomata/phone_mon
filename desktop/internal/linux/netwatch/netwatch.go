@@ -60,8 +60,10 @@ func ScanSysfs(sysClassNet string) NetworkSnapshot {
 			continue
 		}
 		ifaceDir := filepath.Join(sysClassNet, name)
-		operRaw, _ := os.ReadFile(filepath.Join(ifaceDir, "operstate"))
-		oper := strings.TrimSpace(string(operRaw))
+		oper := ""
+		if operRaw, err := os.ReadFile(filepath.Join(ifaceDir, "operstate")); err == nil {
+			oper = strings.TrimSpace(string(operRaw))
+		}
 		driver := ""
 		if target, err := os.Readlink(filepath.Join(ifaceDir, "device", "driver")); err == nil {
 			driver = filepath.Base(target)

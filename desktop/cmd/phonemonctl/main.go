@@ -7,6 +7,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"net"
@@ -22,6 +23,19 @@ import (
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 )
+
+type usageError struct {
+	msg string
+}
+
+func (e usageError) Error() string {
+	return e.msg
+}
+
+func writeStderr(format string, args ...any) {
+	// Ignore stderr write errors because the process exits after reporting.
+	_, _ = fmt.Fprintf(os.Stderr, format, args...)
+}
 
 func main() {
 	if len(os.Args) < 2 {
@@ -44,13 +58,17 @@ func main() {
 		os.Exit(2)
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+		writeStderr("Error: %v\n", err)
+		var ue usageError
+		if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
+			os.Exit(2)
+		}
 		os.Exit(1)
 	}
 }
 
 func printUsage() {
-	fmt.Fprintln(os.Stderr, "Usage: phonemonctl <pair|install-bridges|status> [flags]")
+	writeStderr("Usage: phonemonctl <pair|install-bridges|status> [flags]\n")
 }
 
 func runPair(args []string) error {
@@ -68,7 +86,10 @@ func runPair(args []string) error {
 	caPEM := fs.String("ca-pem", "", "Optional path to custom server CA PEM")
 	interval := fs.Int("interval", 15, "Report interval in minutes (15 to 1440)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "pair accepts no positional arguments"}
 	}
 
 	if *pairURI != "" {
@@ -94,14 +115,20 @@ func runPair(args []string) error {
 	}
 
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
-		return fmt.Errorf("flags -user, -device-id, -url, and -token (or -pair-uri) are required")
+		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
 	}
 	usr, err := user.Lookup(*username)
 	if err != nil {
 		return fmt.Errorf("lookup Linux user %q: %w", *username, err)
 	}
+	if usr.Uid == "0" {
+		return fmt.Errorf("cannot pair root user (UID 0)")
+	}
 	if *deviceLabel == "" {
-		host, _ := os.Hostname()
+		host := "linux"
+		if h, err := os.Hostname(); err == nil && h != "" {
+			host = h
+		}
 		*deviceLabel = fmt.Sprintf("%s (%s)", host, *username)
 	}
 
@@ -128,6 +155,9 @@ func runPair(args []string) error {
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
+		}
 		cfg = config.Config{
 			IngestURL:             *ingestURL,
 			ClientCertPEM:         *certPEM,
@@ -166,14 +196,19 @@ func runInstallBridges(args []string) error {
 	fs := flag.NewFlagSet("install-bridges", flag.ContinueOnError)
 	rootDir := fs.String("root", "/", "Target root directory")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "install-bridges accepts no positional arguments"}
 	}
 	if err := bridges.InstallAll(*rootDir); err != nil {
 		return err
 	}
 	if *rootDir == "/" {
 		if _, err := exec.LookPath("dconf"); err == nil {
-			_ = exec.Command("dconf", "update").Run()
+			if err := exec.Command("dconf", "update").Run(); err != nil {
+				return fmt.Errorf("run dconf update: %w", err)
+			}
 		}
 	}
 	fmt.Println("Installed GNOME Shell extension, dconf locks, KDE Plasma 6 KWin script, and systemd unit.")
@@ -184,13 +219,19 @@ func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ContinueOnError)
 	sockPath := fs.String("socket", daemon.ActivitySockPath, "Path to PhoneMon activity Unix socket")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "status accepts no positional arguments"}
 	}
 	conn, err := net.DialTimeout("unix", *sockPath, 3*time.Second)
 	if err != nil {
 		return fmt.Errorf("connect to %s: %w", *sockPath, err)
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		// Ignore close error after reading the status response.
+		_ = conn.Close()
+	}()
 
 	var raw map[string]any
 	if err := json.NewDecoder(conn).Decode(&raw); err != nil {
@@ -200,13 +241,16 @@ func runStatus(args []string) error {
 		fmt.Println("This user account is not monitored by PhoneMon.")
 		return nil
 	}
-	encoded, _ := json.Marshal(raw)
+	encoded, err := json.Marshal(raw)
+	if err != nil {
+		return fmt.Errorf("marshal status payload: %w", err)
+	}
 	var sum store.LocalActivitySummary
 	if err := json.Unmarshal(encoded, &sum); err != nil {
 		return err
 	}
 	fmt.Printf("Device: %s (last 7 days)\n", sum.DeviceID)
-	fmt.Printf("Screen On: %d min | Foreground: %d min\n", sum.TotalScreenOnMs/60000, sum.TotalForegoundMs/60000)
+	fmt.Printf("Screen On: %d min | Foreground: %d min\n", sum.TotalScreenOnMs/60000, sum.TotalForegroundMs/60000)
 	for _, app := range sum.AppTotals {
 		fmt.Printf("  %-28s %d min\n", app.AppLabel, app.DurationMs/60000)
 	}

@@ -54,7 +54,7 @@ export default class PhoneMonBridgeExtension extends Extension {
             out.write_all(`${JSON.stringify(obj)}\n`, null);
             conn.close(null);
         } catch (_err) {
-            // Helper is absent for unmonitored users; ignore silently.
+            // Unmonitored users do not run the helper. Ignore connection errors.
         }
     }
 }

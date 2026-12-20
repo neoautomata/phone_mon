@@ -18,6 +18,22 @@ param(
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
+function Assert-NoReparsePoints {
+    param([Parameter(Mandatory = $true)][string]$TargetPath)
+    if (-not (Test-Path -LiteralPath $TargetPath)) {
+        return
+    }
+    $rootItem = Get-Item -LiteralPath $TargetPath -Force
+    if ($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "Refusing to modify ACLs on reparse point: $TargetPath"
+    }
+    Get-ChildItem -LiteralPath $TargetPath -Force -Recurse -ErrorAction Stop | ForEach-Object {
+        if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to modify ACLs on reparse point: $($_.FullName)"
+        }
+    }
+}
+
 if ($Arch -eq "auto") {
     $osArch = [System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture.ToString().ToLowerInvariant()
     switch ($osArch) {
@@ -36,11 +52,22 @@ foreach ($tool in @("go", "sc.exe", "icacls.exe")) {
     }
 }
 
+Assert-NoReparsePoints -TargetPath $DataDir
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+Assert-NoReparsePoints -TargetPath $DataDir
 
-# Lock C:\ProgramData\PhoneMon to SYSTEM and Administrators only (standard users denied).
+# Lock C:\ProgramData\PhoneMon to SYSTEM and Administrators only (deny standard users).
 & icacls.exe $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed with exit code $LASTEXITCODE" }
+
+$existing = Get-Service -Name "PhoneMonService" -ErrorAction SilentlyContinue
+$wasRunning = $existing -and ($existing.Status -eq "Running")
+if ($wasRunning) {
+    Write-Host "Stopping PhoneMonService before updating binaries..."
+    Stop-Service -Name "PhoneMonService" -Force
+    $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+}
 
 Write-Host "Building phonemon-winservice.exe (GOOS=windows GOARCH=$Arch)..."
 Push-Location (Join-Path $RepoRoot "desktop")
@@ -65,19 +92,26 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
         Pop-Location
     }
 } else {
-    Write-Warning "cargo is not installed; skipping phonemon-session-helper.exe build. Install Rust with target $rustTarget to build the session helper."
+    Write-Warning "cargo is not installed. Skipping phonemon-session-helper.exe build. Install Rust with target $rustTarget to build the session helper."
 }
 
 $binPath = "`"$InstallDir\phonemon-winservice.exe`" -config `"$DataDir\config.json`""
-$existing = Get-Service -Name "PhoneMonService" -ErrorAction SilentlyContinue
 if (-not $existing) {
     & sc.exe create PhoneMonService binPath= $binPath start= auto obj= LocalSystem DisplayName= "PhoneMon Desktop Monitoring Service" | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
 } else {
     & sc.exe config PhoneMonService binPath= $binPath start= auto | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
 }
 
 # Configure automatic restart after 5 seconds on every failure.
 & sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed with exit code $LASTEXITCODE" }
+
+if ($wasRunning) {
+    Write-Host "Restarting PhoneMonService..."
+    Start-Service -Name "PhoneMonService"
+}
 
 Write-Host ""
 Write-Host "PhoneMon Windows service ($Arch) is installed."

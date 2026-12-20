@@ -24,7 +24,7 @@ type Clock struct {
 // New creates a Windows Clock with a boot identifier derived from the current boot epoch.
 func New() Clock {
 	c := Clock{}
-	// Approximate boot epoch bucketed to 1-minute resolution; changes on reboot.
+	// Approximate the boot epoch to 1-minute resolution. This value changes on reboot.
 	bootEpochMin := (c.WallNowMs() - c.BootNowMs()) / 60000
 	c.bootID = fmt.Sprintf("win-boot-%d", bootEpochMin)
 	return c
@@ -37,6 +37,7 @@ func (Clock) WallNowMs() int64 {
 
 // BootNowMs returns GetTickCount64 in milliseconds, which includes sleep and hibernate time.
 func (Clock) BootNowMs() int64 {
+	// GetTickCount64 never fails on Windows, so ignore secondary return values.
 	ret, _, _ := procGetTick64.Call()
 	return int64(ret)
 }

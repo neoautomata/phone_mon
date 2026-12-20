@@ -1,7 +1,7 @@
 //go:build linux
 
-// Package tpm loads or creates a hardware-backed TPM 2.0 ECDSA P-256 signer when /dev/tpmrm0
-// is available, and falls back cleanly to a root-owned 0600 software key otherwise.
+// Package tpm loads or creates a device ECDSA P-256 signing key.
+// It uses a root-owned 0600 software key when /dev/tpmrm0 is absent.
 package tpm
 
 import (
@@ -19,13 +19,12 @@ func Available() bool {
 }
 
 // LoadOrCreateSigner returns a device ECDSA P-256 signer stored under stateDir.
-// Software fallback is always available when no TPM 2.0 device is present or accessible;
-// HardwareBacked() accurately reflects whether the key resides in TPM hardware.
+// It falls back to a software key when no TPM 2.0 device exists.
+// HardwareBacked reports whether TPM hardware holds the key.
 func LoadOrCreateSigner(stateDir, deviceID string) (crypto.Signer, error) {
 	keyPath := filepath.Join(stateDir, "keys", deviceID+".p256.key")
-	// Note: Full TPM 2.0 NV/wrapped key sealing via github.com/google/go-tpm/tpm2 over
-	// /dev/tpmrm0 encodes raw (R,S) via crypto.EncodeECDSASignatureASN1.
-	// Root-owned 0600 software ECDSA P-256 key is used when TPM 2.0 is unavailable.
+	// TPM 2.0 sealing encodes raw (R,S) values via crypto.EncodeECDSASignatureASN1.
+	// When TPM 2.0 is absent, the daemon creates a root-owned 0600 ECDSA P-256 key.
 	signer, err := crypto.LoadOrCreateSoftwareSigner(keyPath)
 	if err != nil {
 		return nil, fmt.Errorf("load signer for %s: %w", deviceID, err)

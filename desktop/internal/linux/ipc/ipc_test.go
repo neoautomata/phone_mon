@@ -15,16 +15,20 @@ import (
 	"phone_mon/desktop/internal/store"
 )
 
-func TestServeActivitySocketAuthenticatesPeerUID(t *testing.T) {
+func TestServeActivityListenerAuthenticatesPeerUID(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
 	sockPath := filepath.Join(t.TempDir(), "activity.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
 	myUID := strconv.Itoa(os.Getuid())
 
 	errCh := make(chan error, 1)
 	go func() {
-		errCh <- ServeActivitySocket(ctx, sockPath, func(_ context.Context, uidStr string) (store.LocalActivitySummary, bool, error) {
+		errCh <- ServeActivityListener(ctx, ln, func(_ context.Context, uidStr string) (store.LocalActivitySummary, bool, error) {
 			if uidStr != myUID {
 				return store.LocalActivitySummary{}, false, nil
 			}
@@ -35,20 +39,14 @@ func TestServeActivitySocketAuthenticatesPeerUID(t *testing.T) {
 		})
 	}()
 
-	// Wait briefly for listener creation.
-	var conn net.Conn
-	var err error
-	for i := 0; i < 20; i++ {
-		conn, err = net.DialTimeout("unix", sockPath, time.Second)
-		if err == nil {
-			break
-		}
-		time.Sleep(25 * time.Millisecond)
-	}
+	conn, err := net.DialTimeout("unix", sockPath, time.Second)
 	if err != nil {
 		t.Fatalf("dial activity socket: %v", err)
 	}
-	defer func() { _ = conn.Close() }()
+	defer func() {
+		// Ignore close error during test teardown.
+		_ = conn.Close()
+	}()
 
 	var got store.LocalActivitySummary
 	if err := json.NewDecoder(conn).Decode(&got); err != nil {
@@ -59,5 +57,7 @@ func TestServeActivitySocketAuthenticatesPeerUID(t *testing.T) {
 	}
 
 	cancel()
-	<-errCh
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeActivityListener returned error: %v", err)
+	}
 }

@@ -61,3 +61,48 @@ func TestEngineAllowlistAndChunking(t *testing.T) {
 		t.Fatalf("expected empty snap4 after close, got %+v", snap4)
 	}
 }
+
+func TestEngineSetPipAndCloseAll(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60_000
+
+	eng := NewEngine(map[string]string{
+		"1001": "dev-1",
+		"1002": "dev-2",
+	})
+
+	// Unlisted account produces no PiP session.
+	eng.SetPip("9999", "firefox", "Firefox", "code", "VS Code", "overlay", base)
+
+	// Start PiP for user 1001, repeat identical state, then switch PiP source.
+	eng.SetPip("1001", "firefox", "Firefox", "code", "VS Code", "overlay", base)
+	eng.SetPip("1001", "firefox", "Firefox", "code", "VS Code", "overlay", base+minMs)
+	eng.SetPip("1001", "vlc", "VLC", "code", "VS Code", "overlay", base+2*minMs)
+
+	// Open intervals for user 1002 as well.
+	eng.SetScreenActive("1002", true, base)
+	eng.SetForeground("1002", "org.chromium.Chromium", "Chromium", base)
+	eng.SetHotspot("1002", true, "ics", base)
+
+	// CloseAll closes every open interval across all allowlisted users.
+	eng.CloseAll(base + 5*minMs)
+
+	snap1 := eng.FlushAndChunk("dev-1", base+10*minMs)
+	if len(snap1.PipSessions) != 2 {
+		t.Fatalf("dev-1 pip sessions = %+v, want 2", snap1.PipSessions)
+	}
+	if snap1.PipSessions[0].PipPackage != "firefox" || snap1.PipSessions[0].EndMs != base+2*minMs {
+		t.Fatalf("unexpected first pip session: %+v", snap1.PipSessions[0])
+	}
+	if snap1.PipSessions[1].PipPackage != "vlc" || snap1.PipSessions[1].EndMs != base+5*minMs {
+		t.Fatalf("unexpected second pip session: %+v", snap1.PipSessions[1])
+	}
+
+	snap2 := eng.FlushAndChunk("dev-2", base+10*minMs)
+	if len(snap2.AppSessions) != 2 || len(snap2.HotspotSessions) != 1 {
+		t.Fatalf("dev-2 snap after CloseAll = %+v, want 2 app and 1 hotspot session", snap2)
+	}
+	if snap2.HotspotSessions[0].EndMs != base+5*minMs {
+		t.Fatalf("unexpected hotspot end time: %+v", snap2.HotspotSessions[0])
+	}
+}

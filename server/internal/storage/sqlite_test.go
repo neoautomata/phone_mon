@@ -1547,11 +1547,7 @@ func TestQueryHealthIncludesPriorCheckinAndHeartbeatDeviceID(t *testing.T) {
 
 func TestDesktopHeartbeatFieldsAndMultiDayPriorLookup(t *testing.T) {
 	ctx := context.Background()
-	store, err := OpenSQLite(":memory:")
-	if err != nil {
-		t.Fatalf("OpenSQLite: %v", err)
-	}
-	defer func() { _ = store.Close() }()
+	store := openTestStore(t)
 
 	const dayMs int64 = 24 * 60 * 60 * 1000
 	const shutdownTs int64 = 1700000000000
@@ -1580,7 +1576,7 @@ func TestDesktopHeartbeatFieldsAndMultiDayPriorLookup(t *testing.T) {
 		t.Fatalf("SaveBatch: inserted=%v err=%v", inserted, err)
 	}
 
-	// Query 3 days later (beyond 24h healthLookaroundMs); prior shutdown heartbeat must still be returned.
+	// Query 3 days later (beyond 24h healthLookaroundMs). QueryHealth must still return the prior shutdown heartbeat.
 	winStart := shutdownTs + 3*dayMs
 	winEnd := winStart + dayMs
 	hbs, _, err := store.QueryHealth(ctx, "pc-linux-alex", winStart, winEnd)
@@ -1592,6 +1588,24 @@ func TestDesktopHeartbeatFieldsAndMultiDayPriorLookup(t *testing.T) {
 	}
 	if hbs[0].Source != "shutdown" || hbs[0].DeviceClass != "desktop" || hbs[0].Platform != "linux" || hbs[0].OSVersion != "Debian testing" {
 		t.Fatalf("unexpected desktop heartbeat metadata: %+v", hbs[0])
+	}
+
+	// QueryProfileHealth must also return the multi-day prior shutdown heartbeat for assigned desktop devices.
+	if err := store.UpsertProfile(ctx, "p-desk", "Alex Desktop Profile", shutdownTs); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "pc-linux-alex", "p-desk"); err != nil {
+		t.Fatalf("AssignDeviceProfile: %v", err)
+	}
+	phbs, _, err := store.QueryProfileHealth(ctx, "p-desk", winStart, winEnd)
+	if err != nil {
+		t.Fatalf("QueryProfileHealth: %v", err)
+	}
+	if len(phbs) != 1 {
+		t.Fatalf("expected 1 prior profile shutdown heartbeat, got %d", len(phbs))
+	}
+	if phbs[0].DeviceID != "pc-linux-alex" || phbs[0].Source != "shutdown" || phbs[0].DeviceClass != "desktop" || phbs[0].Platform != "linux" || phbs[0].OSVersion != "Debian testing" {
+		t.Fatalf("unexpected profile desktop heartbeat metadata: %+v", phbs[0])
 	}
 
 	devs, err := store.ListDevices(ctx)

@@ -862,13 +862,13 @@ func AttachMissedCheckins(
 		}
 
 		inactiveSpans := desktopInactiveIntervals(devHBs, horizonMs)
-		inInactiveSpan := func(tsMs int64) bool {
+		findInactiveSpan := func(tsMs int64) (interval, bool) {
 			for _, iv := range inactiveSpans {
 				if tsMs >= iv.start && tsMs < iv.end {
-					return true
+					return iv, true
 				}
 			}
-			return false
+			return interval{}, false
 		}
 
 		markMissedRange := func(startCheckinMs, endBoundMs int64) {
@@ -888,8 +888,10 @@ func AttachMissedCheckins(
 					firstExpected += expectedIntervalMs
 				}
 			}
-			for expectedMs := firstExpected; expectedMs < horizonMs && expectedMs+checkinLeewayMs < endBoundMs; expectedMs += expectedIntervalMs {
-				if inInactiveSpan(expectedMs) {
+			for expectedMs := firstExpected; expectedMs < horizonMs && expectedMs+checkinLeewayMs < endBoundMs; {
+				if iv, ok := findInactiveSpan(expectedMs); ok {
+					expectedIntervalMs = resolveExpectedIntervalMs(devHBs, iv.end)
+					expectedMs = iv.end + expectedIntervalMs
 					continue
 				}
 				idx := int((expectedMs - summary.WindowStartMs) / bucketMs)
@@ -897,6 +899,7 @@ func AttachMissedCheckins(
 					summary.Buckets[idx].MissedCheckin = true
 					summary.TotalMissedCheckins++
 				}
+				expectedMs += expectedIntervalMs
 			}
 		}
 

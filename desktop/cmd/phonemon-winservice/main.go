@@ -6,10 +6,12 @@ package main
 
 import (
 	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
 	"os/user"
+	"strings"
 	"time"
 
 	"phone_mon/desktop/internal/config"
@@ -23,10 +25,27 @@ const (
 	defaultStateDir = `C:\ProgramData\PhoneMon`
 )
 
+type usageError struct {
+	msg string
+}
+
+func (e usageError) Error() string {
+	return e.msg
+}
+
+func writeStderr(format string, args ...any) {
+	// Ignore stderr write errors because the process exits after reporting.
+	_, _ = fmt.Fprintf(os.Stderr, format, args...)
+}
+
 func main() {
 	if len(os.Args) > 1 && os.Args[1] == "pair" {
 		if err := runPair(os.Args[2:]); err != nil {
-			fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+			writeStderr("Error: %v\n", err)
+			var ue usageError
+			if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
+				os.Exit(2)
+			}
 			os.Exit(1)
 		}
 		return
@@ -34,8 +53,12 @@ func main() {
 
 	cfgPath := flag.String("config", defaultCfgPath, "Path to PhoneMon Windows config JSON")
 	flag.Parse()
+	if flag.NArg() > 0 {
+		writeStderr("Error: phonemon-winservice accepts no positional arguments.\n")
+		os.Exit(2)
+	}
 	if err := service.Run(*cfgPath); err != nil {
-		fmt.Fprintf(os.Stderr, "PhoneMonService error: %v\n", err)
+		writeStderr("PhoneMonService error: %v\n", err)
 		os.Exit(1)
 	}
 }
@@ -55,7 +78,10 @@ func runPair(args []string) error {
 	caPEM := fs.String("ca-pem", "", "Optional path to custom server CA PEM")
 	interval := fs.Int("interval", 15, "Report interval in minutes (15 to 1440)")
 	if err := fs.Parse(args); err != nil {
-		return err
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "pair accepts no positional arguments"}
 	}
 
 	if *pairURI != "" {
@@ -81,14 +107,21 @@ func runPair(args []string) error {
 	}
 
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
-		return fmt.Errorf("flags -user, -device-id, -url, and -token (or -pair-uri) are required")
+		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
 	}
 	usr, err := user.Lookup(*username)
 	if err != nil {
 		return fmt.Errorf("lookup Windows user %q: %w", *username, err)
 	}
+	switch strings.ToUpper(usr.Uid) {
+	case "S-1-5-18", "S-1-5-19", "S-1-5-20":
+		return fmt.Errorf("cannot pair built-in system account %s", usr.Uid)
+	}
 	if *deviceLabel == "" {
-		host, _ := os.Hostname()
+		host := "windows"
+		if h, err := os.Hostname(); err == nil && h != "" {
+			host = h
+		}
 		*deviceLabel = fmt.Sprintf("%s (%s)", host, *username)
 	}
 
@@ -115,6 +148,9 @@ func runPair(args []string) error {
 
 	cfg, err := config.Load(*cfgPath)
 	if err != nil {
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
+		}
 		cfg = config.Config{
 			IngestURL:             *ingestURL,
 			ClientCertPEM:         *certPEM,
@@ -126,7 +162,7 @@ func runPair(args []string) error {
 	}
 	entry := config.MonitoredUser{
 		Username:    usr.Username,
-		AccountID:   usr.Uid, // On Windows, os/user.User.Uid is the account SID string.
+		AccountID:   usr.Uid, // On Windows, os/user.User.Uid holds the account SID string.
 		DeviceID:    *deviceID,
 		DeviceLabel: *deviceLabel,
 	}

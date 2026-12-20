@@ -39,7 +39,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -449,10 +449,7 @@ function renderHealthForSelection(sel) {
     const isDesktop = hb?.device_class === "desktop" ||
         hb?.platform === "linux" ||
         hb?.platform === "windows";
-    const isCleanInactive = isDesktop &&
-        (hb?.source === "shutdown" ||
-            hb?.source === "sleep" ||
-            hb?.source === "user_logout");
+    const isCleanInactive = isDesktopInactiveHeartbeat(hb);
     const freshness = isCleanInactive
         ? "ok"
         : classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
@@ -1258,9 +1255,7 @@ function renderSummary(data) {
             return;
         const nowMs = Date.now();
         const isFuture = b.start_ms > nowMs;
-        const st = b.status === "alive" ||
-            b.status === "degraded" ||
-            b.status === "inactive"
+        const st = b.status === "alive" || b.status === "degraded" || b.status === "inactive"
             ? b.status
             : "missing";
         const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
@@ -1402,9 +1397,7 @@ function renderSummary(data) {
             col.appendChild(seg);
         }
         const statusStrip = document.createElement("div");
-        const st = b.status === "alive" ||
-            b.status === "degraded" ||
-            b.status === "inactive"
+        const st = b.status === "alive" || b.status === "degraded" || b.status === "inactive"
             ? b.status
             : "missing";
         const isEmptyFutureAtRender = isEmptyFutureBucket(b);

@@ -30,13 +30,13 @@ const localRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
 // LocalActivitySummary holds the privacy-scoped 7-day activity view for one monitored user.
 // It excludes media titles, artists, tamper events, and check-in markers.
 type LocalActivitySummary struct {
-	DeviceID         string           `json:"device_id"`
-	WindowStartMs    int64            `json:"window_start_ms"`
-	WindowEndMs      int64            `json:"window_end_ms"`
-	TotalScreenOnMs  int64            `json:"total_screen_on_ms"`
-	TotalForegoundMs int64            `json:"total_foreground_ms"`
-	AppTotals        []LocalAppTotal  `json:"app_totals"`
-	Buckets15m       []LocalBucket15m `json:"buckets_15m"`
+	DeviceID          string           `json:"device_id"`
+	WindowStartMs     int64            `json:"window_start_ms"`
+	WindowEndMs       int64            `json:"window_end_ms"`
+	TotalScreenOnMs   int64            `json:"total_screen_on_ms"`
+	TotalForegroundMs int64            `json:"total_foreground_ms"`
+	AppTotals         []LocalAppTotal  `json:"app_totals"`
+	Buckets15m        []LocalBucket15m `json:"buckets_15m"`
 }
 
 // LocalAppTotal holds one application's total foreground duration in the 7-day window.
@@ -91,17 +91,23 @@ func Open(dsn string) (*Store, error) {
 	db.SetMaxOpenConns(1)
 
 	if err := initSchema(db); err != nil {
+		// Ignore close failure because the schema initialization error takes precedence.
 		_ = db.Close()
 		return nil, err
 	}
 	if filePath != "" {
 		for _, p := range []string{filePath, filePath + "-wal", filePath + "-shm"} {
 			if err := ensureNotSymlink(p); err != nil {
+				// Ignore close failure because the symlink rejection error takes precedence.
 				_ = db.Close()
 				return nil, err
 			}
 			if _, statErr := os.Stat(p); statErr == nil {
-				_ = os.Chmod(p, 0o600)
+				if err := os.Chmod(p, 0o600); err != nil {
+					// Ignore close failure because the chmod error takes precedence.
+					_ = db.Close()
+					return nil, fmt.Errorf("set permissions on %s: %w", p, err)
+				}
 			}
 		}
 	}
@@ -173,7 +179,10 @@ func (s *Store) NextSeq(ctx context.Context, deviceID string) (uint64, error) {
 	if err != nil {
 		return 0, fmt.Errorf("begin seq tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
+		_ = tx.Rollback()
+	}()
 
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO device_state(device_id) VALUES (?)`, deviceID); err != nil {
 		return 0, fmt.Errorf("init device_state: %w", err)
@@ -250,13 +259,16 @@ func (s *Store) AppendTelemetry(
 	if err != nil {
 		return fmt.Errorf("begin append tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
+		_ = tx.Rollback()
+	}()
 
 	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO device_state(device_id) VALUES (?)`, deviceID); err != nil {
 		return fmt.Errorf("init device_state: %w", err)
 	}
 
-	// Verify existing seal before mutating so offline DB tampering is recorded.
+	// Check the existing seal before mutating so the store records offline DB tampering.
 	if signer != nil {
 		ok, verifyErr := verifySealTx(ctx, tx, deviceID, signer.PublicKeySPKI())
 		if verifyErr != nil {
@@ -327,7 +339,7 @@ func (s *Store) AppendTelemetry(
 	return tx.Commit()
 }
 
-// LoadPending reads all unsynced rows for deviceID and verifies the integrity seal.
+// LoadPending reads all unsynced rows for deviceID and checks the integrity seal.
 func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.Signer) (PendingBatch, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -336,7 +348,10 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 	if err != nil {
 		return PendingBatch{}, 0, fmt.Errorf("begin load pending tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		// Rollback on a read-only transaction releases the snapshot safely.
+		_ = tx.Rollback()
+	}()
 
 	var out PendingBatch
 	if signer != nil {
@@ -358,7 +373,10 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 	if err != nil {
 		return PendingBatch{}, 0, fmt.Errorf("query pending rows: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		// Row iteration errors are checked via rows.Err before returning.
+		_ = rows.Close()
+	}()
 
 	var maxRowID int64
 	for rows.Next() {
@@ -373,32 +391,44 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 		switch kind {
 		case "app":
 			var v wire.AppSession
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.AppSessions = append(out.AppSessions, v)
 			}
 		case "pip":
 			var v wire.PipSession
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.PipSessions = append(out.PipSessions, v)
 			}
 		case "media":
 			var v wire.MediaSession
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.MediaSessions = append(out.MediaSessions, v)
 			}
 		case "hotspot":
 			var v wire.HotspotSession
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.HotspotSessions = append(out.HotspotSessions, v)
 			}
 		case "heartbeat":
 			var v wire.Heartbeat
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.Heartbeats = append(out.Heartbeats, v)
 			}
 		case "alert":
 			var v string
-			if err := json.Unmarshal([]byte(payload), &v); err == nil {
+			if err := json.Unmarshal([]byte(payload), &v); err != nil {
+				out.Alerts = append(out.Alerts, "pending_row_corrupt:"+kind)
+			} else {
 				out.Alerts = append(out.Alerts, v)
 			}
 		}
@@ -418,7 +448,10 @@ func (s *Store) AckPendingUpTo(ctx context.Context, deviceID string, maxRowID in
 	if err != nil {
 		return fmt.Errorf("begin ack tx: %w", err)
 	}
-	defer func() { _ = tx.Rollback() }()
+	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
+		_ = tx.Rollback()
+	}()
 
 	if _, err := tx.ExecContext(ctx, `DELETE FROM pending_rows WHERE device_id = ? AND id <= ?`, deviceID, maxRowID); err != nil {
 		return fmt.Errorf("delete synced rows: %w", err)
@@ -451,7 +484,10 @@ func (s *Store) QueryLocalActivity7d(ctx context.Context, deviceID string, nowMs
 	if err != nil {
 		return LocalActivitySummary{}, fmt.Errorf("query local activity: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		// Row iteration errors are checked via rows.Err before returning.
+		_ = rows.Close()
+	}()
 
 	bucketCount := int((winEnd - winStart) / bucketMs)
 	buckets := make([]LocalBucket15m, bucketCount)
@@ -541,13 +577,13 @@ func (s *Store) QueryLocalActivity7d(ctx context.Context, deviceID string, nowMs
 	})
 
 	return LocalActivitySummary{
-		DeviceID:         deviceID,
-		WindowStartMs:    winStart,
-		WindowEndMs:      winEnd,
-		TotalScreenOnMs:  totalScreen,
-		TotalForegoundMs: totalFg,
-		AppTotals:        appTotals,
-		Buckets15m:       buckets,
+		DeviceID:          deviceID,
+		WindowStartMs:     winStart,
+		WindowEndMs:       winEnd,
+		TotalScreenOnMs:   totalScreen,
+		TotalForegroundMs: totalFg,
+		AppTotals:         appTotals,
+		Buckets15m:        buckets,
 	}, nil
 }
 
@@ -575,21 +611,29 @@ func computePendingDigestTx(ctx context.Context, tx *sql.Tx, deviceID string, se
 	if err != nil {
 		return "", fmt.Errorf("query rows for seal: %w", err)
 	}
-	defer func() { _ = rows.Close() }()
+	defer func() {
+		// Row iteration errors are checked via rows.Err before returning.
+		_ = rows.Close()
+	}()
 
 	h := sha256.New()
+	// hash.Hash.Write never returns an error.
 	_, _ = h.Write([]byte("seal-v1\n" + deviceID + "\n" + strconv.FormatInt(sealSeq, 10) + "\n"))
+	var buf []byte
 	for rows.Next() {
 		var kind, key, payload string
 		if err := rows.Scan(&kind, &key, &payload); err != nil {
 			return "", fmt.Errorf("scan row for seal: %w", err)
 		}
-		_, _ = h.Write([]byte(kind))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(key))
-		_, _ = h.Write([]byte{0})
-		_, _ = h.Write([]byte(payload))
-		_, _ = h.Write([]byte{'\n'})
+		buf = buf[:0]
+		buf = append(buf, kind...)
+		buf = append(buf, 0)
+		buf = append(buf, key...)
+		buf = append(buf, 0)
+		buf = append(buf, payload...)
+		buf = append(buf, '\n')
+		// hash.Hash.Write never returns an error.
+		_, _ = h.Write(buf)
 	}
 	if err := rows.Err(); err != nil {
 		return "", fmt.Errorf("iterate rows for seal: %w", err)

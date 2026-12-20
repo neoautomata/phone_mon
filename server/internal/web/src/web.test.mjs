@@ -40,6 +40,7 @@ test("bundles export PhoneMonHelpers and PhoneMonQR globals", () => {
 	assert.ok(H, "PhoneMonHelpers must exist");
 	assert.ok(QR, "PhoneMonQR must exist");
 	assert.equal(typeof H.classifyReportFreshness, "function");
+	assert.equal(typeof H.isDesktopInactiveHeartbeat, "function");
 	assert.equal(typeof QR.renderSvg, "function");
 });
 
@@ -93,6 +94,47 @@ test("formatLastSeenText formats never, clock ahead, just now, and elapsed minut
 	assert.equal(H.formatLastSeenText(now - 30_000, now), "just now");
 	assert.equal(H.formatLastSeenText(now - 10 * min, now), "10m ago");
 	assert.equal(H.formatLastSeenText(now - 125 * min, now), "2h 5m ago");
+});
+
+test("isDesktopInactiveHeartbeat identifies clean desktop inactive sources", () => {
+	assert.equal(H.isDesktopInactiveHeartbeat(undefined), false);
+	assert.equal(H.isDesktopInactiveHeartbeat({}), false);
+	assert.equal(
+		H.isDesktopInactiveHeartbeat({
+			device_class: "desktop",
+			source: "shutdown",
+		}),
+		true,
+	);
+	assert.equal(
+		H.isDesktopInactiveHeartbeat({
+			platform: "linux",
+			source: "sleep",
+		}),
+		true,
+	);
+	assert.equal(
+		H.isDesktopInactiveHeartbeat({
+			platform: "windows",
+			source: "user_logout",
+		}),
+		true,
+	);
+	assert.equal(
+		H.isDesktopInactiveHeartbeat({
+			device_class: "desktop",
+			source: "periodic",
+		}),
+		false,
+	);
+	assert.equal(
+		H.isDesktopInactiveHeartbeat({
+			device_class: "mobile",
+			platform: "android",
+			source: "shutdown",
+		}),
+		false,
+	);
 });
 
 test("aggregateProfileFreshness computes worst severity and device counts across a profile", () => {

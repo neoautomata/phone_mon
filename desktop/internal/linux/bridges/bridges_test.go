@@ -18,6 +18,7 @@ func TestInstallAllWritesAllBridges(t *testing.T) {
 		"etc/dconf/db/local.d/locks/00-phonemon",
 		"usr/share/kwin/scripts/phonemon/metadata.json",
 		"usr/share/kwin/scripts/phonemon/contents/code/main.js",
+		"etc/xdg/kwinrc.d/phonemon.conf",
 		"etc/systemd/system/phonemon-agentd.service",
 	}
 	for _, rel := range expected {

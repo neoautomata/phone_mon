@@ -1,7 +1,7 @@
 //go:build linux
 
 // Package ipc implements authenticated local IPC for Linux:
-// 1. socketpair JSON framing between the root daemon and per-session user helpers.
+// 1. Socketpair JSON framing between the root daemon and per-session user helpers.
 // 2. SO_PEERCRED-authenticated read-only 7-day activity Unix socket for monitored users.
 package ipc
 
@@ -42,24 +42,31 @@ type HelperEvent struct {
 type ActivityProvider func(ctx context.Context, uidStr string) (store.LocalActivitySummary, bool, error)
 
 // ServeActivitySocket serves read-only 7-day activity summaries over a Unix socket.
-// Each client is authenticated via kernel SO_PEERCRED and only receives data for its own UID.
+// The handler authenticates each client with kernel SO_PEERCRED and returns only that UID's data.
 func ServeActivitySocket(ctx context.Context, sockPath string, provider ActivityProvider) error {
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
 		return fmt.Errorf("create socket dir: %w", err)
 	}
+	// Remove any stale socket file before binding. Missing file is normal.
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return fmt.Errorf("listen activity socket: %w", err)
 	}
-	// Allow local non-root monitored users to connect; SO_PEERCRED enforces per-UID isolation.
+	// Allow local non-root monitored users to connect. SO_PEERCRED enforces per-UID isolation.
 	if err := os.Chmod(sockPath, 0o666); err != nil {
+		// Close the newly created listener after chmod fails.
 		_ = ln.Close()
 		return fmt.Errorf("chmod activity socket: %w", err)
 	}
+	return ServeActivityListener(ctx, ln, provider)
+}
 
+// ServeActivityListener accepts Unix socket connections on ln and serves 7-day activity summaries.
+func ServeActivityListener(ctx context.Context, ln net.Listener, provider ActivityProvider) error {
 	go func() {
 		<-ctx.Done()
+		// Close the listener to unblock Accept during shutdown.
 		_ = ln.Close()
 	}()
 
@@ -76,8 +83,13 @@ func ServeActivitySocket(ctx context.Context, sockPath string, provider Activity
 }
 
 func handleActivityConn(ctx context.Context, conn net.Conn, provider ActivityProvider) {
-	defer func() { _ = conn.Close() }()
-	_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+	defer func() {
+		// Ignore close error after serving a single request.
+		_ = conn.Close()
+	}()
+	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+		return
+	}
 
 	uid, err := peerUID(conn)
 	if err != nil {
@@ -85,13 +97,16 @@ func handleActivityConn(ctx context.Context, conn net.Conn, provider ActivityPro
 	}
 	summary, ok, err := provider(ctx, strconv.FormatUint(uint64(uid), 10))
 	if err != nil {
+		// Ignore write error if the client already disconnected.
 		_ = json.NewEncoder(conn).Encode(map[string]string{"error": "failed to load activity"})
 		return
 	}
 	if !ok {
+		// Ignore write error if the client already disconnected.
 		_ = json.NewEncoder(conn).Encode(map[string]string{"status": "unmonitored"})
 		return
 	}
+	// Ignore write error if the client already disconnected.
 	_ = json.NewEncoder(conn).Encode(summary)
 }
 

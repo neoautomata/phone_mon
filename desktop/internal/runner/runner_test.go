@@ -49,7 +49,11 @@ func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	defer func() { _ = st.Close() }()
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
 
 	signer, err := crypto.NewSoftwareSigner()
 	if err != nil {
@@ -102,7 +106,7 @@ func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
 		t.Fatalf("FlushAndRecord BIOS jump: %v", err)
 	}
 
-	// Server rejects report with 409; coordinator must quarantine rejected rows so sync recovers.
+	// Server rejects report with 409. Coordinator must quarantine rejected rows so sync recovers.
 	tr.uploadErr = &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "backdated"}
 	if err := coord.SyncUser(ctx, user); err == nil {
 		t.Fatalf("expected 409 error on SyncUser")
@@ -118,5 +122,34 @@ func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
 	}
 	if len(pending.Heartbeats) != 0 || len(pending.Alerts) != 1 {
 		t.Fatalf("expected quarantined batch cleared with 1 quarantine alert, got %+v", pending)
+	}
+}
+
+func TestFlushAndRecordPropagatesStoreErrors(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	if err := st.Close(); err != nil {
+		t.Fatalf("st.Close: %v", err)
+	}
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	coord := New(config.Config{ReportIntervalMinutes: 15}, PlatformInfo{}, clk, eng, st, &fakeTransport{}, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{}, nil); err == nil {
+		t.Fatalf("expected FlushAndRecord to propagate LoadClockBaseline error on closed store")
 	}
 }

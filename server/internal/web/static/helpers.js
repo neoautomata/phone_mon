@@ -332,6 +332,7 @@
     global.PhoneMonHelpers = {
         classifyReportFreshness,
         formatLastSeenText,
+        isDesktopInactiveHeartbeat,
         aggregateProfileFreshness,
         isEmptyFutureBucket,
         canStepForwardPeriod,
