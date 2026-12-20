@@ -151,6 +151,31 @@ test("aggregateProfileFreshness computes worst severity and device counts across
 	assert.equal(mixed.staleOrOverdueCount, 2);
 	assert.equal(mixed.unpairedCount, 1);
 	assert.equal(mixed.newestMs, now - 1 * min);
+
+	// A cleanly shut-down desktop does not mark a multi-device profile overdue.
+	const phonePlusOffDesktop = H.aggregateProfileFreshness(
+		[
+			{
+				last_seen_ms: now - 5 * min,
+				paired: true,
+				latest_heartbeat: { report_interval_minutes: 15 },
+			},
+			{
+				last_seen_ms: now - 12 * 60 * min,
+				paired: true,
+				latest_heartbeat: {
+					report_interval_minutes: 15,
+					device_class: "desktop",
+					platform: "linux",
+					source: "shutdown",
+				},
+			},
+		],
+		now,
+	);
+	assert.equal(phonePlusOffDesktop.freshness, "ok");
+	assert.equal(phonePlusOffDesktop.overdueCount, 0);
+	assert.equal(phonePlusOffDesktop.staleCount, 0);
 });
 
 test("isEmptyFutureBucket returns true only for empty future buckets", () => {

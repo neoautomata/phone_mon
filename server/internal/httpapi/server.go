@@ -162,8 +162,12 @@ func handleIngestPing(
 			phoneTimeMs        int64
 			clockDriftDetected bool
 		)
-		if rawPhoneTime := strings.TrimSpace(r.URL.Query().Get("phone_time_ms")); rawPhoneTime != "" {
-			parsed, err := strconv.ParseInt(rawPhoneTime, 10, 64)
+		rawClientTime := strings.TrimSpace(r.URL.Query().Get("phone_time_ms"))
+		if rawClientTime == "" {
+			rawClientTime = strings.TrimSpace(r.URL.Query().Get("client_time_ms"))
+		}
+		if rawClientTime != "" {
+			parsed, err := strconv.ParseInt(rawClientTime, 10, 64)
 			if err != nil || parsed <= 0 {
 				writeJSONError(w, http.StatusBadRequest, "phone_time_ms must be a positive integer")
 				return
@@ -646,7 +650,12 @@ func verifySignedRequest(
 	}
 	tsMs, err := strconv.ParseInt(tsRaw, 10, 64)
 	if err != nil || !isWithinClockSkew(nowMs, tsMs, deviceauth.MaxClockSkewMs) {
-		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", "signed timestamp outside allowed skew", nowMs)
+		details := "signed timestamp outside allowed skew"
+		if err == nil {
+			driftSec := (tsMs - nowMs) / 1000
+			details = "signed timestamp drifted " + strconv.FormatInt(driftSec, 10) + "s from server time (outside allowed skew)"
+		}
+		recordTamperBestEffort(r, store, deviceID, "sig_clock_skew", details, nowMs)
 		return 0, 0, http.StatusUnauthorized, "signed timestamp exceeds allowed clock skew"
 	}
 	seq, err := strconv.ParseUint(seqRaw, 10, 64)

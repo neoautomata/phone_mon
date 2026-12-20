@@ -808,3 +808,128 @@ func TestAttachHealthMissingAssignedProfileDevice(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachHealthDesktopInactiveAndProfileAggregation(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	// 1-hour window (12 buckets of 5m): desktop sends active heartbeat at +15m,
+	// then clean shutdown at +20m. Remaining buckets must be inactive, not missing.
+	summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+	desktopHBs := []model.Heartbeat{
+		{
+			DeviceID:                  "pc-linux-alex",
+			TimestampMs:               base + 15*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+			Source:                    "periodic",
+			DeviceClass:               "desktop",
+			Platform:                  "linux",
+		},
+		{
+			DeviceID:                  "pc-linux-alex",
+			TimestampMs:               base + 20*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+			Source:                    "shutdown",
+			DeviceClass:               "desktop",
+			Platform:                  "linux",
+		},
+	}
+	checkins := []model.ServerCheckin{{
+		DeviceID:     "pc-linux-alex",
+		ReceivedAtMs: base + 15*minMs,
+		Endpoint:     "ping",
+	}}
+	AttachHealth(&summary, desktopHBs, checkins, "pc-linux-alex")
+	AttachMissedCheckins(&summary, desktopHBs, checkins, base+60*minMs)
+
+	if summary.MissingBuckets != 0 {
+		t.Fatalf("MissingBuckets = %d, want 0 after clean desktop shutdown", summary.MissingBuckets)
+	}
+	if summary.InactiveBuckets == 0 {
+		t.Fatalf("InactiveBuckets = 0, want > 0 after clean desktop shutdown")
+	}
+	if summary.TotalMissedCheckins != 0 {
+		t.Fatalf("TotalMissedCheckins = %d, want 0 during clean desktop shutdown", summary.TotalMissedCheckins)
+	}
+
+	// Multi-device profile: phone is alive across the full hour while laptop is cleanly shut down.
+	// Profile buckets must remain alive, not missing.
+	profSummary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+	phoneHBs := []model.Heartbeat{
+		{
+			DeviceID:                  "phone-alex",
+			TimestampMs:               base + 15*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+		},
+		{
+			DeviceID:                  "phone-alex",
+			TimestampMs:               base + 30*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+		},
+		{
+			DeviceID:                  "phone-alex",
+			TimestampMs:               base + 45*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+		},
+		{
+			DeviceID:                  "phone-alex",
+			TimestampMs:               base + 60*minMs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			ReportIntervalMinutes:     15,
+		},
+	}
+	allHBs := append(phoneHBs, desktopHBs...)
+	AttachHealth(&profSummary, allHBs, nil, "phone-alex", "pc-linux-alex")
+	if profSummary.AliveBuckets != 12 || profSummary.MissingBuckets != 0 {
+		t.Fatalf("profile AliveBuckets=%d MissingBuckets=%d, want 12 and 0", profSummary.AliveBuckets, profSummary.MissingBuckets)
+	}
+}
+
+func TestAttachHealthDesktopDisabledPermissionsLabels(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	summary := BuildTimeline(base, base+15*minMs, 5, nil, nil, nil)
+	hbs := []model.Heartbeat{{
+		DeviceID:                  "pc-win-alex",
+		TimestampMs:               base + 15*minMs,
+		UsageAccessGranted:        true,
+		NotificationAccessGranted: false,
+		AccessibilityEnabled:      false,
+		BatteryOptIgnored:         true,
+		ReportIntervalMinutes:     15,
+		DeviceClass:               "desktop",
+		Platform:                  "windows",
+	}}
+	AttachHealth(&summary, hbs, nil, "pc-win-alex")
+	if summary.DegradedBuckets != 3 {
+		t.Fatalf("DegradedBuckets = %d, want 3", summary.DegradedBuckets)
+	}
+	got := summary.Buckets[0].DisabledPermissions
+	if len(got) != 2 || got[0] != "media_helper" || got[1] != "window_tracker" {
+		t.Fatalf("DisabledPermissions = %v, want [media_helper window_tracker]", got)
+	}
+}

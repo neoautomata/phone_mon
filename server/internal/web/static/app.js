@@ -446,14 +446,25 @@ function renderHealthForSelection(sel) {
         return;
     }
     const hb = dev.latest_heartbeat;
-    const freshness = classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
+    const isDesktop = hb?.device_class === "desktop" ||
+        hb?.platform === "linux" ||
+        hb?.platform === "windows";
+    const isCleanInactive = isDesktop &&
+        (hb?.source === "shutdown" ||
+            hb?.source === "sleep" ||
+            hb?.source === "user_logout");
+    const freshness = isCleanInactive
+        ? "ok"
+        : classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
     const seenText = formatLastSeenText(dev.last_seen_ms);
     const permPill = (ok, label) => {
         const cls = !ok ? "warn" : freshness === "warn" ? "stale" : "ok";
         const title = ok && freshness === "warn" ? ' title="Status may be out of date"' : "";
         return `<span class="pill ${cls}"${title}>${label}: ${ok ? "OK" : "OFF"}</span>`;
     };
-    let html = `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
+    let html = isCleanInactive
+        ? `<span class="pill future">Inactive (${escapeHtml(hb?.source ?? "off")} · ${escapeHtml(seenText)})</span>`
+        : `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
     if (dev.client_cert_cn) {
         html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
     }
@@ -465,11 +476,21 @@ function renderHealthForSelection(sel) {
         html += '<span class="pill warn">Unpaired</span>';
     }
     if (hb) {
-        html += permPill(hb.usage_access_granted, "Usage");
-        html += permPill(hb.notification_access_granted, "Notifications");
-        html += permPill(hb.accessibility_enabled, "Accessibility/PiP");
-        html += permPill(hb.battery_opt_ignored, "No Battery Opt");
-        html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
+        if (isDesktop) {
+            html += permPill(hb.usage_access_granted, "Session");
+            html += permPill(hb.notification_access_granted, "Media");
+            html += permPill(hb.accessibility_enabled, "Window Tracker");
+            html += permPill(hb.battery_opt_ignored, "Watchdog");
+            const osInfo = hb.os_version || hb.platform || "desktop";
+            html += `<span class="mono">${escapeHtml(hb.device_model)} (${escapeHtml(osInfo)}, v${escapeHtml(hb.app_version)})</span>`;
+        }
+        else {
+            html += permPill(hb.usage_access_granted, "Usage");
+            html += permPill(hb.notification_access_granted, "Notifications");
+            html += permPill(hb.accessibility_enabled, "Accessibility/PiP");
+            html += permPill(hb.battery_opt_ignored, "No Battery Opt");
+            html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
+        }
     }
     el.innerHTML = html;
 }
@@ -1237,7 +1258,11 @@ function renderSummary(data) {
             return;
         const nowMs = Date.now();
         const isFuture = b.start_ms > nowMs;
-        const st = b.status === "alive" || b.status === "degraded" ? b.status : "missing";
+        const st = b.status === "alive" ||
+            b.status === "degraded" ||
+            b.status === "inactive"
+            ? b.status
+            : "missing";
         const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
         nextBtn.disabled = !canGoNext;
         if (isFuture && isEmptyFutureBucket(b, nowMs)) {
@@ -1266,12 +1291,20 @@ function renderSummary(data) {
             const tamperList = (b.tamper_events ?? [])
                 .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
                 .join(", ");
-            const statusPillCls = st === "alive" ? "ok" : st === "degraded" ? "warn" : "stale";
+            const statusPillCls = st === "alive"
+                ? "ok"
+                : st === "degraded"
+                    ? "warn"
+                    : st === "inactive"
+                        ? "future"
+                        : "stale";
             const statusText = st === "alive"
                 ? "Alive (all permissions OK)"
                 : st === "degraded"
                     ? `Permissions OFF (${disabledList})`
-                    : "No heartbeat (offline, force-stopped, or uninstalled)";
+                    : st === "inactive"
+                        ? "Inactive (powered off, asleep, or logged out)"
+                        : "No heartbeat (offline, force-stopped, or uninstalled)";
             headerMeta.innerHTML =
                 `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
                     `<span class="pill ${statusPillCls}">${statusText}</span>` +
@@ -1369,7 +1402,11 @@ function renderSummary(data) {
             col.appendChild(seg);
         }
         const statusStrip = document.createElement("div");
-        const st = b.status === "alive" || b.status === "degraded" ? b.status : "missing";
+        const st = b.status === "alive" ||
+            b.status === "degraded" ||
+            b.status === "inactive"
+            ? b.status
+            : "missing";
         const isEmptyFutureAtRender = isEmptyFutureBucket(b);
         statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? "future" : st}`;
         col.appendChild(statusStrip);

@@ -90,7 +90,25 @@ type Heartbeat struct {
 	AndroidSDK                int    `json:"android_sdk"`
 	DeviceModel               string `json:"device_model"`
 	ReportIntervalMinutes     int    `json:"report_interval_minutes,omitempty"`
-	Source                    string `json:"source,omitempty"` // "periodic", "boot", "sync", or "manual"
+	Source                    string `json:"source,omitempty"`       // "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", or "user_logout"
+	DeviceClass               string `json:"device_class,omitempty"` // "", "mobile", or "desktop"
+	Platform                  string `json:"platform,omitempty"`     // "", "android", "linux", or "windows"
+	OSVersion                 string `json:"os_version,omitempty"`
+}
+
+// IsDesktop reports whether hb originates from a desktop or laptop agent.
+func (hb Heartbeat) IsDesktop() bool {
+	return hb.DeviceClass == "desktop" || hb.Platform == "linux" || hb.Platform == "windows"
+}
+
+// IsDesktopInactiveSource reports whether source marks a clean desktop inactive transition.
+func IsDesktopInactiveSource(source string) bool {
+	switch source {
+	case "shutdown", "sleep", "user_logout":
+		return true
+	default:
+		return false
+	}
 }
 
 // ServerCheckin records one live HTTP contact observed by the server.
@@ -107,6 +125,8 @@ type DeviceSummary struct {
 	DeviceLabel     string     `json:"device_label"`
 	ProfileID       string     `json:"profile_id,omitempty"`
 	ClientCertCN    string     `json:"client_cert_cn,omitempty"`
+	DeviceClass     string     `json:"device_class,omitempty"`
+	Platform        string     `json:"platform,omitempty"`
 	LastSeenMs      int64      `json:"last_seen_ms"`
 	Paired          bool       `json:"paired"`
 	PairedAtMs      int64      `json:"paired_at_ms,omitempty"`
@@ -404,9 +424,22 @@ func validateHeartbeat(hb Heartbeat) error {
 		return fmt.Errorf("source must not exceed %d bytes", maxFieldBytes)
 	}
 	switch hb.Source {
-	case "", "periodic", "boot", "sync", "manual":
+	case "", "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_logout":
 	default:
-		return errors.New("source must be periodic, boot, sync, or manual")
+		return errors.New("source must be periodic, boot, sync, manual, shutdown, sleep, wake, or user_logout")
+	}
+	switch hb.DeviceClass {
+	case "", "mobile", "desktop":
+	default:
+		return errors.New("device_class must be mobile or desktop")
+	}
+	switch hb.Platform {
+	case "", "android", "linux", "windows":
+	default:
+		return errors.New("platform must be android, linux, or windows")
+	}
+	if len(hb.OSVersion) > maxFieldBytes {
+		return fmt.Errorf("os_version must not exceed %d bytes", maxFieldBytes)
 	}
 	return nil
 }

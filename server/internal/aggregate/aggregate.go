@@ -30,7 +30,7 @@ type Bucket struct {
 	PipMs               int64               `json:"pip_ms"`
 	LockedMediaMs       int64               `json:"locked_media_ms"`
 	HotspotMs           int64               `json:"hotspot_ms"`
-	Status              string              `json:"status,omitempty"` // "alive", "degraded", or "missing"
+	Status              string              `json:"status,omitempty"` // "alive", "degraded", "inactive", or "missing"
 	HeartbeatCount      int                 `json:"heartbeat_count"`
 	ServerCheckinCount  int                 `json:"server_checkin_count"`
 	MissedCheckin       bool                `json:"missed_checkin,omitempty"`
@@ -82,6 +82,7 @@ type TimelineSummary struct {
 	TotalTamperEvents   int                    `json:"total_tamper_events"`
 	AliveBuckets        int                    `json:"alive_buckets"`
 	DegradedBuckets     int                    `json:"degraded_buckets"`
+	InactiveBuckets     int                    `json:"inactive_buckets"`
 	MissingBuckets      int                    `json:"missing_buckets"`
 	Buckets             []Bucket               `json:"buckets"`
 	AppTotals           []AppTotal             `json:"app_totals"`
@@ -611,14 +612,23 @@ func AttachHealth(
 	multiDevice := len(devIndex) > 1
 
 	covered := make([]bool, len(summary.Buckets))
+	inactive := make([]bool, len(summary.Buckets))
 	var devCovered [][]bool
+	var devInactive [][]bool
 	if multiDevice {
 		devCovered = make([][]bool, len(devIndex))
+		devInactive = make([][]bool, len(devIndex))
 		for d := range devCovered {
 			devCovered[d] = make([]bool, len(summary.Buckets))
+			devInactive[d] = make([]bool, len(summary.Buckets))
 		}
 	}
 	disabledSets := make([]map[string]struct{}, len(summary.Buckets))
+
+	hbsByDev := make(map[string][]model.Heartbeat)
+	for _, hb := range sortedHBs {
+		hbsByDev[hb.DeviceID] = append(hbsByDev[hb.DeviceID], hb)
+	}
 
 	for _, hb := range sortedHBs {
 		intervalMin := hb.ReportIntervalMinutes
@@ -660,47 +670,125 @@ func AttachHealth(
 		}
 	}
 
-	if multiDevice {
-		for i := range summary.Buckets {
-			allCovered := true
-			for d := range devCovered {
-				if !devCovered[d][i] {
-					allCovered = false
-					break
+	for devID, devHBs := range hbsByDev {
+		dIdx, hasDev := devIndex[devID]
+		for _, iv := range desktopInactiveIntervals(devHBs, summary.WindowEndMs) {
+			clippedStart, clippedEnd, ok := clip(iv.start, iv.end, summary.WindowStartMs, summary.WindowEndMs)
+			if !ok {
+				continue
+			}
+			firstIdx := int((clippedStart - summary.WindowStartMs) / bucketMs)
+			lastIdx := int((clippedEnd - 1 - summary.WindowStartMs) / bucketMs)
+			if firstIdx < 0 {
+				firstIdx = 0
+			}
+			if lastIdx >= len(summary.Buckets) {
+				lastIdx = len(summary.Buckets) - 1
+			}
+			for i := firstIdx; i <= lastIdx; i++ {
+				if multiDevice {
+					if hasDev {
+						devInactive[dIdx][i] = true
+					}
+				} else {
+					inactive[i] = true
 				}
 			}
-			covered[i] = allCovered
 		}
 	}
 
-	var alive, degraded, missing int
+	if multiDevice {
+		for i := range summary.Buckets {
+			allAccounted := true
+			anyCovered := false
+			for d := range devCovered {
+				if devCovered[d][i] {
+					anyCovered = true
+				} else if !devInactive[d][i] {
+					allAccounted = false
+					break
+				}
+			}
+			if allAccounted {
+				if anyCovered {
+					covered[i] = true
+				} else {
+					inactive[i] = true
+				}
+			}
+		}
+	}
+
+	var alive, degraded, inactiveCount, missing int
 	for i := range summary.Buckets {
-		if !covered[i] {
-			summary.Buckets[i].Status = "missing"
-			missing++
+		if covered[i] {
+			if len(disabledSets[i]) > 0 {
+				summary.Buckets[i].Status = "degraded"
+				perms := make([]string, 0, len(disabledSets[i]))
+				for p := range disabledSets[i] {
+					perms = append(perms, p)
+				}
+				sort.Strings(perms)
+				summary.Buckets[i].DisabledPermissions = perms
+				degraded++
+			} else {
+				summary.Buckets[i].Status = "alive"
+				alive++
+			}
 			continue
 		}
-		if len(disabledSets[i]) > 0 {
-			summary.Buckets[i].Status = "degraded"
-			perms := make([]string, 0, len(disabledSets[i]))
-			for p := range disabledSets[i] {
-				perms = append(perms, p)
-			}
-			sort.Strings(perms)
-			summary.Buckets[i].DisabledPermissions = perms
-			degraded++
-		} else {
-			summary.Buckets[i].Status = "alive"
-			alive++
+		if inactive[i] {
+			summary.Buckets[i].Status = "inactive"
+			inactiveCount++
+			continue
 		}
+		summary.Buckets[i].Status = "missing"
+		missing++
 	}
 	summary.AliveBuckets = alive
 	summary.DegradedBuckets = degraded
+	summary.InactiveBuckets = inactiveCount
 	summary.MissingBuckets = missing
+}
+
+func desktopInactiveIntervals(sortedDevHBs []model.Heartbeat, endBoundMs int64) []interval {
+	var out []interval
+	for i, hb := range sortedDevHBs {
+		if !hb.IsDesktop() || !model.IsDesktopInactiveSource(hb.Source) {
+			continue
+		}
+		ivStart := hb.TimestampMs
+		ivEnd := endBoundMs
+		if i+1 < len(sortedDevHBs) {
+			nextHB := sortedDevHBs[i+1]
+			if nextHB.TimestampMs < ivEnd {
+				ivEnd = nextHB.TimestampMs
+			}
+		}
+		if ivEnd > ivStart {
+			out = append(out, interval{start: ivStart, end: ivEnd})
+		}
+	}
+	return out
 }
 
 func disabledPermissions(hb model.Heartbeat) []string {
 	var out []string
+	if hb.IsDesktop() {
+		if !hb.UsageAccessGranted {
+			out = append(out, "session_monitor")
+		}
+		if !hb.NotificationAccessGranted {
+			out = append(out, "media_helper")
+		}
+		if !hb.AccessibilityEnabled {
+			out = append(out, "window_tracker")
+		}
+		if !hb.BatteryOptIgnored {
+			out = append(out, "service_watchdog")
+		}
+		return out
+	}
 	if !hb.UsageAccessGranted {
 		out = append(out, "usage")
 	}
@@ -773,6 +861,16 @@ func AttachMissedCheckins(
 			devHBs = hbsByDev[""]
 		}
 
+		inactiveSpans := desktopInactiveIntervals(devHBs, horizonMs)
+		inInactiveSpan := func(tsMs int64) bool {
+			for _, iv := range inactiveSpans {
+				if tsMs >= iv.start && tsMs < iv.end {
+					return true
+				}
+			}
+			return false
+		}
+
 		markMissedRange := func(startCheckinMs, endBoundMs int64) {
 			if endBoundMs <= startCheckinMs || endBoundMs <= summary.WindowStartMs {
 				return
@@ -791,6 +889,9 @@ func AttachMissedCheckins(
 				}
 			}
 			for expectedMs := firstExpected; expectedMs < horizonMs && expectedMs+checkinLeewayMs < endBoundMs; expectedMs += expectedIntervalMs {
+				if inInactiveSpan(expectedMs) {
+					continue
+				}
 				idx := int((expectedMs - summary.WindowStartMs) / bucketMs)
 				if idx >= 0 && idx < len(summary.Buckets) {
 					summary.Buckets[idx].MissedCheckin = true

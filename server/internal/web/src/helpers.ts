@@ -13,6 +13,9 @@ interface ProfileDeviceFreshnessInput {
 	paired: boolean;
 	latest_heartbeat?: {
 		report_interval_minutes?: number;
+		device_class?: string;
+		platform?: string;
+		source?: string;
 	};
 }
 
@@ -217,6 +220,24 @@ interface Window {
 		return 0;
 	}
 
+	function isDesktopInactiveHeartbeat(hb?: {
+		device_class?: string;
+		platform?: string;
+		source?: string;
+	}): boolean {
+		if (!hb) return false;
+		const isDesktop =
+			hb.device_class === "desktop" ||
+			hb.platform === "linux" ||
+			hb.platform === "windows";
+		if (!isDesktop) return false;
+		return (
+			hb.source === "shutdown" ||
+			hb.source === "sleep" ||
+			hb.source === "user_logout"
+		);
+	}
+
 	function aggregateProfileFreshness(
 		devices: readonly ProfileDeviceFreshnessInput[],
 		nowMs: number = Date.now(),
@@ -238,11 +259,13 @@ interface Window {
 		let unpairedCount = 0;
 
 		for (const d of devices) {
-			const f = classifyReportFreshness(
-				d.last_seen_ms,
-				d.latest_heartbeat?.report_interval_minutes || 15,
-				nowMs,
-			);
+			const f = isDesktopInactiveHeartbeat(d.latest_heartbeat)
+				? "ok"
+				: classifyReportFreshness(
+						d.last_seen_ms,
+						d.latest_heartbeat?.report_interval_minutes || 15,
+						nowMs,
+					);
 			if (freshnessRank(f) > freshnessRank(worst)) {
 				worst = f;
 			}
@@ -277,10 +300,12 @@ interface Window {
 			return false;
 		}
 		const st =
-			bucket.status === "alive" || bucket.status === "degraded"
+			bucket.status === "alive" ||
+			bucket.status === "degraded" ||
+			bucket.status === "inactive"
 				? bucket.status
 				: "missing";
-		if (st !== "missing") return false;
+		if (st !== "missing" && st !== "inactive") return false;
 		if ((bucket.tamper_events ?? []).length > 0) return false;
 		if (bucket.missed_checkin) return false;
 		if ((bucket.heartbeat_count ?? 0) > 0) return false;

@@ -321,6 +321,9 @@ func initSchema(db *sql.DB) error {
 			device_model TEXT NOT NULL,
 			report_interval_minutes INTEGER NOT NULL DEFAULT 15,
 			source TEXT NOT NULL DEFAULT '',
+			device_class TEXT NOT NULL DEFAULT '',
+			platform TEXT NOT NULL DEFAULT '',
+			os_version TEXT NOT NULL DEFAULT '',
 			PRIMARY KEY (device_id, timestamp_ms)
 		);`,
 		`CREATE TABLE IF NOT EXISTS server_checkins (
@@ -402,6 +405,9 @@ func ensureHeartbeatColumns(db *sql.DB) (retErr error) {
 
 	hasInterval := false
 	hasSource := false
+	hasDeviceClass := false
+	hasPlatform := false
+	hasOSVersion := false
 	for rows.Next() {
 		var cid int
 		var name, colType string
@@ -410,11 +416,17 @@ func ensureHeartbeatColumns(db *sql.DB) (retErr error) {
 		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
 			return fmt.Errorf("scan heartbeats table_info: %w", err)
 		}
-		if name == "report_interval_minutes" {
+		switch name {
+		case "report_interval_minutes":
 			hasInterval = true
-		}
-		if name == "source" {
+		case "source":
 			hasSource = true
+		case "device_class":
+			hasDeviceClass = true
+		case "platform":
+			hasPlatform = true
+		case "os_version":
+			hasOSVersion = true
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -428,6 +440,21 @@ func ensureHeartbeatColumns(db *sql.DB) (retErr error) {
 	if !hasSource {
 		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN source TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add heartbeats.source column: %w", err)
+		}
+	}
+	if !hasDeviceClass {
+		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN device_class TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add heartbeats.device_class column: %w", err)
+		}
+	}
+	if !hasPlatform {
+		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN platform TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add heartbeats.platform column: %w", err)
+		}
+	}
+	if !hasOSVersion {
+		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN os_version TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add heartbeats.os_version column: %w", err)
 		}
 	}
 	return nil
@@ -840,8 +867,8 @@ func insertHeartbeats(ctx context.Context, tx *sql.Tx, deviceID string, heartbea
 		`INSERT OR IGNORE INTO heartbeats(
 			device_id, timestamp_ms, usage_access_granted, notification_access_granted,
 			accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
-			device_model, report_interval_minutes, source
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+			device_model, report_interval_minutes, source, device_class, platform, os_version
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	)
 	if err != nil {
 		return fmt.Errorf("prepare heartbeat insert: %w", err)
@@ -870,6 +897,9 @@ func insertHeartbeats(ctx context.Context, tx *sql.Tx, deviceID string, heartbea
 			hb.DeviceModel,
 			interval,
 			hb.Source,
+			hb.DeviceClass,
+			hb.Platform,
+			hb.OSVersion,
 		); err != nil {
 			return fmt.Errorf("insert heartbeat: %w", err)
 		}
@@ -991,6 +1021,9 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 				device_model,
 				report_interval_minutes,
 				source,
+				device_class,
+				platform,
+				os_version,
 				ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY timestamp_ms DESC) AS rn
 			FROM heartbeats
 		)
@@ -1013,7 +1046,10 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			h.android_sdk,
 			h.device_model,
 			h.report_interval_minutes,
-			h.source
+			h.source,
+			h.device_class,
+			h.platform,
+			h.os_version
 		FROM devices d
 		LEFT JOIN device_keys k
 			ON k.device_id = d.device_id
@@ -1036,11 +1072,12 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 		var pairedAt, hwBacked, lastSeq sql.NullInt64
 		var keyFP sql.NullString
 		var hbTS, usage, notif, access, batt, sdk, intervalMin sql.NullInt64
-		var appVer, devModel, hbSource sql.NullString
+		var appVer, devModel, hbSource, devClass, platform, osVer sql.NullString
 		if err := rows.Scan(
 			&d.DeviceID, &d.DeviceLabel, &d.ProfileID, &d.ClientCertCN, &d.LastSeenMs,
 			&pairedAt, &hwBacked, &keyFP, &lastSeq,
 			&hbTS, &usage, &notif, &access, &batt, &appVer, &sdk, &devModel, &intervalMin, &hbSource,
+			&devClass, &platform, &osVer,
 		); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
@@ -1054,6 +1091,8 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			}
 		}
 		if hbTS.Valid {
+			d.DeviceClass = devClass.String
+			d.Platform = platform.String
 			d.LatestHeartbeat = &model.Heartbeat{
 				TimestampMs:               hbTS.Int64,
 				UsageAccessGranted:        usage.Int64 != 0,
@@ -1065,6 +1104,9 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 				DeviceModel:               devModel.String,
 				ReportIntervalMinutes:     int(intervalMin.Int64),
 				Source:                    hbSource.String,
+				DeviceClass:               devClass.String,
+				Platform:                  platform.String,
+				OSVersion:                 osVer.String,
 			}
 		}
 		devices = append(devices, d)
@@ -1898,11 +1940,40 @@ func (s *SQLiteStore) queryHeartbeatsLocked(
 	deviceID string,
 	startMs, endMs int64,
 ) (hbs []model.Heartbeat, retErr error) {
+	// Include one prior heartbeat before startMs so multi-day clean desktop
+	// shutdown or sleep periods remain classified as inactive.
+	var prior model.Heartbeat
+	var pUsage, pNotif, pAccess, pBatt int
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+		        accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+		        device_model, report_interval_minutes, source, device_class, platform, os_version
+		 FROM heartbeats
+		 WHERE device_id = ? AND timestamp_ms < ?
+		 ORDER BY timestamp_ms DESC
+		 LIMIT 1`,
+		deviceID, startMs,
+	).Scan(
+		&prior.DeviceID, &prior.TimestampMs, &pUsage, &pNotif, &pAccess, &pBatt,
+		&prior.AppVersion, &prior.AndroidSDK, &prior.DeviceModel,
+		&prior.ReportIntervalMinutes, &prior.Source, &prior.DeviceClass, &prior.Platform, &prior.OSVersion,
+	)
+	if err == nil {
+		prior.UsageAccessGranted = pUsage != 0
+		prior.NotificationAccessGranted = pNotif != 0
+		prior.AccessibilityEnabled = pAccess != 0
+		prior.BatteryOptIgnored = pBatt != 0
+		hbs = append(hbs, prior)
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, fmt.Errorf("query prior heartbeat: %w", err)
+	}
+
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
 		        accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
-		        device_model, report_interval_minutes, source
+		        device_model, report_interval_minutes, source, device_class, platform, os_version
 		 FROM heartbeats
 		 WHERE device_id = ? AND timestamp_ms >= ? AND timestamp_ms <= ?
 		 ORDER BY timestamp_ms ASC`,
@@ -1916,7 +1987,11 @@ func (s *SQLiteStore) queryHeartbeatsLocked(
 			retErr = fmt.Errorf("close heartbeat rows: %w", closeErr)
 		}
 	}()
-	return scanHeartbeats(rows)
+	inWindow, err := scanHeartbeats(rows)
+	if err != nil {
+		return nil, err
+	}
+	return append(hbs, inWindow...), nil
 }
 
 func (s *SQLiteStore) queryProfileHeartbeatsLocked(
@@ -1924,11 +1999,45 @@ func (s *SQLiteStore) queryProfileHeartbeatsLocked(
 	profileID string,
 	startMs, endMs int64,
 ) (hbs []model.Heartbeat, retErr error) {
+	// Include one prior heartbeat per profile device before startMs for multi-day
+	// clean desktop inactive periods.
+	priorRows, err := s.db.QueryContext(
+		ctx,
+		`WITH ranked AS (
+			SELECT h.device_id, h.timestamp_ms, h.usage_access_granted, h.notification_access_granted,
+			       h.accessibility_enabled, h.battery_opt_ignored, h.app_version, h.android_sdk,
+			       h.device_model, h.report_interval_minutes, h.source, h.device_class, h.platform, h.os_version,
+			       ROW_NUMBER() OVER (PARTITION BY h.device_id ORDER BY h.timestamp_ms DESC) AS rn
+			FROM heartbeats h
+			INNER JOIN devices d ON d.device_id = h.device_id
+			WHERE d.profile_id = ? AND h.timestamp_ms < ?
+		)
+		SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+		       accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+		       device_model, report_interval_minutes, source, device_class, platform, os_version
+		FROM ranked
+		WHERE rn = 1
+		ORDER BY timestamp_ms ASC`,
+		profileID, startMs,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query prior profile heartbeats: %w", err)
+	}
+	priors, scanErr := scanHeartbeats(priorRows)
+	closeErr := priorRows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close prior profile heartbeat rows: %w", closeErr)
+	}
+	hbs = append(hbs, priors...)
+
 	rows, err := s.db.QueryContext(
 		ctx,
 		`SELECT h.device_id, h.timestamp_ms, h.usage_access_granted, h.notification_access_granted,
 		        h.accessibility_enabled, h.battery_opt_ignored, h.app_version, h.android_sdk,
-		        h.device_model, h.report_interval_minutes, h.source
+		        h.device_model, h.report_interval_minutes, h.source, h.device_class, h.platform, h.os_version
 		 FROM heartbeats h
 		 INNER JOIN devices d ON d.device_id = h.device_id
 		 WHERE d.profile_id = ? AND h.timestamp_ms >= ? AND h.timestamp_ms <= ?
@@ -1943,7 +2052,11 @@ func (s *SQLiteStore) queryProfileHeartbeatsLocked(
 			retErr = fmt.Errorf("close profile heartbeat rows: %w", closeErr)
 		}
 	}()
-	return scanHeartbeats(rows)
+	inWindow, err := scanHeartbeats(rows)
+	if err != nil {
+		return nil, err
+	}
+	return append(hbs, inWindow...), nil
 }
 
 func scanHeartbeats(rows *sql.Rows) ([]model.Heartbeat, error) {
@@ -1954,7 +2067,7 @@ func scanHeartbeats(rows *sql.Rows) ([]model.Heartbeat, error) {
 		if err := rows.Scan(
 			&hb.DeviceID, &hb.TimestampMs, &usage, &notif, &access, &batt,
 			&hb.AppVersion, &hb.AndroidSDK, &hb.DeviceModel,
-			&hb.ReportIntervalMinutes, &hb.Source,
+			&hb.ReportIntervalMinutes, &hb.Source, &hb.DeviceClass, &hb.Platform, &hb.OSVersion,
 		); err != nil {
 			return nil, fmt.Errorf("scan heartbeat: %w", err)
 		}

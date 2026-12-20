@@ -102,6 +102,18 @@
             return 1;
         return 0;
     }
+    function isDesktopInactiveHeartbeat(hb) {
+        if (!hb)
+            return false;
+        const isDesktop = hb.device_class === "desktop" ||
+            hb.platform === "linux" ||
+            hb.platform === "windows";
+        if (!isDesktop)
+            return false;
+        return (hb.source === "shutdown" ||
+            hb.source === "sleep" ||
+            hb.source === "user_logout");
+    }
     function aggregateProfileFreshness(devices, nowMs = Date.now()) {
         if (devices.length === 0) {
             return {
@@ -119,7 +131,9 @@
         let staleCount = 0;
         let unpairedCount = 0;
         for (const d of devices) {
-            const f = classifyReportFreshness(d.last_seen_ms, d.latest_heartbeat?.report_interval_minutes || 15, nowMs);
+            const f = isDesktopInactiveHeartbeat(d.latest_heartbeat)
+                ? "ok"
+                : classifyReportFreshness(d.last_seen_ms, d.latest_heartbeat?.report_interval_minutes || 15, nowMs);
             if (freshnessRank(f) > freshnessRank(worst)) {
                 worst = f;
             }
@@ -149,10 +163,12 @@
         if (!(bucket.start_ms > nowMs)) {
             return false;
         }
-        const st = bucket.status === "alive" || bucket.status === "degraded"
+        const st = bucket.status === "alive" ||
+            bucket.status === "degraded" ||
+            bucket.status === "inactive"
             ? bucket.status
             : "missing";
-        if (st !== "missing")
+        if (st !== "missing" && st !== "inactive")
             return false;
         if ((bucket.tamper_events ?? []).length > 0)
             return false;

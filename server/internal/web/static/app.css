@@ -458,6 +458,7 @@ main {
 
 .status-alive { background: var(--color-accent); }
 .status-degraded { background: var(--color-destructive); }
+.status-inactive { background: #64748b; opacity: 0.55; }
 .status-missing { background: #475569; }
 .status-future { background: rgba(71, 85, 105, 0.28); }
 

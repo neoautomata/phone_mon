@@ -1544,3 +1544,61 @@ func TestQueryHealthIncludesPriorCheckinAndHeartbeatDeviceID(t *testing.T) {
 		t.Fatalf("expected 3 profile checkins (2 prior + 1 in-window), got %+v", pcheckins)
 	}
 }
+
+func TestDesktopHeartbeatFieldsAndMultiDayPriorLookup(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() { _ = store.Close() }()
+
+	const dayMs int64 = 24 * 60 * 60 * 1000
+	const shutdownTs int64 = 1700000000000
+
+	inserted, err := store.SaveBatch(ctx, model.ReportBatch{
+		BatchID:     "desk-1",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+		SentAtMs:    shutdownTs,
+		Heartbeat: &model.Heartbeat{
+			TimestampMs:               shutdownTs,
+			UsageAccessGranted:        true,
+			NotificationAccessGranted: true,
+			AccessibilityEnabled:      true,
+			BatteryOptIgnored:         true,
+			AppVersion:                "0.1.0",
+			DeviceModel:               "ThinkPad",
+			ReportIntervalMinutes:     15,
+			Source:                    "shutdown",
+			DeviceClass:               "desktop",
+			Platform:                  "linux",
+			OSVersion:                 "Debian testing",
+		},
+	}, "cn-desk", shutdownTs)
+	if err != nil || !inserted {
+		t.Fatalf("SaveBatch: inserted=%v err=%v", inserted, err)
+	}
+
+	// Query 3 days later (beyond 24h healthLookaroundMs); prior shutdown heartbeat must still be returned.
+	winStart := shutdownTs + 3*dayMs
+	winEnd := winStart + dayMs
+	hbs, _, err := store.QueryHealth(ctx, "pc-linux-alex", winStart, winEnd)
+	if err != nil {
+		t.Fatalf("QueryHealth: %v", err)
+	}
+	if len(hbs) != 1 {
+		t.Fatalf("expected 1 prior shutdown heartbeat, got %d", len(hbs))
+	}
+	if hbs[0].Source != "shutdown" || hbs[0].DeviceClass != "desktop" || hbs[0].Platform != "linux" || hbs[0].OSVersion != "Debian testing" {
+		t.Fatalf("unexpected desktop heartbeat metadata: %+v", hbs[0])
+	}
+
+	devs, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devs) != 1 || devs[0].DeviceClass != "desktop" || devs[0].Platform != "linux" {
+		t.Fatalf("unexpected DeviceSummary desktop fields: %+v", devs)
+	}
+}

@@ -319,6 +319,38 @@ func TestReportBatchValidateExtended(t *testing.T) {
 			wantErr: true,
 		},
 		{
+			name: "desktop heartbeat lifecycle sources pass",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeats = []Heartbeat{
+					{TimestampMs: 1700000000000, Source: "shutdown", DeviceClass: "desktop", Platform: "linux", OSVersion: "Debian testing"},
+					{TimestampMs: 1700000060000, Source: "sleep", DeviceClass: "desktop", Platform: "windows", OSVersion: "Windows 11 24H2"},
+					{TimestampMs: 1700000120000, Source: "wake", DeviceClass: "desktop", Platform: "linux"},
+					{TimestampMs: 1700000180000, Source: "user_logout", DeviceClass: "desktop", Platform: "windows"},
+				}
+			},
+		},
+		{
+			name: "heartbeat invalid device_class",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, DeviceClass: "tablet"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat invalid platform",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, Platform: "macos"}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat os_version too long",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, OSVersion: longStr}
+			},
+			wantErr: true,
+		},
+		{
 			name: "app_session package_name too long",
 			mutate: func(b *ReportBatch) {
 				b.AppSessions = []AppSession{{
