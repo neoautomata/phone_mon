@@ -1,22 +1,26 @@
 # PhoneMon
 
-PhoneMon records Android screen time, picture-in-picture (PiP) usage, and locked media playback.
-It supplements Google Family Link with 5-minute timelines, PiP overlap detection, and locked audio tracking.
+PhoneMon records screen time, picture-in-picture (PiP) usage, hotspot activity, and locked media playback across Android, Linux, and Windows.
+It supplements Google Family Link and Microsoft Family Safety with 5-minute timelines, PiP overlap detection, locked audio tracking, and tamper auditing.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
   Phone["Android App (mTLS PKCS#12)"] -->|"HTTPS + Client Cert"| Proxy["Reverse Proxy (Nginx or Caddy)"]
+  Linux["Linux Root Daemon (mTLS PEM)"] -->|"HTTPS + Client Cert"| Proxy
+  Win["Windows SYSTEM Service (mTLS PEM)"] -->|"HTTPS + Client Cert"| Proxy
   Proxy -->|"GET/POST /ingest/v1/* + X-Client-Cert-CN"| Server["phonemon-server (:8080)"]
   Browser["Parent Browser"] -->|"HTTPS (OAuth2 or Private LAN)"| Proxy
   Proxy -->|"GET/POST/DELETE / and /api/v1/*"| Server
   Server -->|"SQLite WAL (0600)"| DB["SQLite Database"]
 ```
 
-PhoneMon runs two components:
+PhoneMon runs four components:
 
-1. **Android app (`android/`, `com.neoautomata.phonemon.app`)**: Collects usage events, PiP window overlays, hotspot intervals, and locked media playback into local SQLite storage. It sends JSON batches over HTTPS with a PKCS#12 client certificate.
+1. **Android app (`android/`, `com.neoautomata.phonemon.app`)**: Collects usage events, PiP window overlays, hotspot intervals, and locked media playback into local SQLite storage. It sends signed JSON batches over HTTPS with a PKCS#12 client certificate.
+1. **Linux root agent (`desktop/`, `install-linux.sh`)**: Runs as a `root` systemd daemon (`phonemon-agentd`) and monitors only allowlisted Linux UIDs. It embeds GNOME 46–49+ Wayland, KDE Plasma 6, X11, and PipeWire monitoring with TPM 2.0 or root-owned ECDSA P-256 signing.
+1. **Windows SYSTEM service (`desktop/`, `windows/`)**: Runs as `NT AUTHORITY\SYSTEM` (`PhoneMonService`) on Windows 10 and 11 (x64 and ARM64, Home and Pro) and monitors only allowlisted user SIDs. It pairs with the Rust `windows-rs` session helper (`windows/session-helper/`).
 1. **Go server (`server/`)**: Stores batches in SQLite and serves an embedded web dashboard. It separates public report ingestion (`/ingest/v1/`) from the private dashboard (`/` and `/api/v1/`).
 
 ### Detection methods and local UI
@@ -262,12 +266,12 @@ Xiaomi devices stop background services and revoke Accessibility services unless
 
 ## Desktop agents (Linux and Windows)
 
-PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (Home and Pro) through the shared Go module in `desktop/` and the Windows session helper in `windows/session-helper/`.
+PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (x64 and ARM64, Home and Pro) through the shared Go module in `desktop/` and the Windows session helper in `windows/session-helper/`.
 
 ### Selective user monitoring and privacy
 
 - Install the agent as `root` (Linux) or `NT AUTHORITY\SYSTEM` (Windows).
-- Configure an explicit allowlist of monitored child accounts (numeric UIDs on Linux, SIDs on Windows).
+- Configure an explicit allowlist of monitored non-admin child accounts (numeric UIDs on Linux, SIDs on Windows).
 - Unlisted parent and administrator accounts remain unmonitored and produce zero telemetry.
 - Assign one `device_id` per monitored user per OS (for example, `familypc-linux-alex` and `familypc-win-alex`) and group them under the child's dashboard profile.
 
@@ -275,39 +279,106 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 
 - Desktop agents send clean `"shutdown"`, `"sleep"`, `"wake"`, and `"user_logout"` heartbeats so powered-off or sleeping computers display as `"inactive"` rather than triggering missed-check-in alarms or downgrading mobile profile health.
 - Agents chunk open desktop sessions every 15 minutes to prevent false `report_backdated_start` tamper events during long sessions.
-- Both Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits, backward BIOS clock changes across reboots, and NTP steps correcting BIOS clock drift. The server also records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events.
+- Both Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits, backward BIOS clock changes across reboots, and NTP steps correcting BIOS clock drift.
+- The server records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events whenever local time falls outside the allowed 5-minute range.
 
-### Install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
+### Build and install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
 
-```bash
-sudo ./install-linux.sh
-sudo phonemonctl pair \
-  -user <child> \
-  -device-id <host-child> \
-  -cert-pem /etc/phonemon/client.crt \
-  -key-pem /etc/phonemon/client.key \
-  -pair-uri 'phonemon://pair?...'
-sudo systemctl enable --now phonemon-agentd.service
-```
+Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
 
-Monitored Linux users can view their own 7-day read-only activity summary (without media titles or tamper events) by running `phonemonctl status`.
+1. Convert your client `.p12` certificate to PEM files owned by `root` (`0600`):
 
-### Install on Windows (10 / 11 Home & Pro)
+   ```bash
+   sudo install -d -m 0700 -o root -g root /etc/phonemon
+   sudo openssl pkcs12 -in kid-laptop.p12 -clcerts -nokeys -out /etc/phonemon/client.crt
+   sudo openssl pkcs12 -in kid-laptop.p12 -nocerts -nodes -out /etc/phonemon/client.key
+   sudo chmod 0600 /etc/phonemon/client.crt /etc/phonemon/client.key
+   ```
 
-Run in an elevated Administrator PowerShell prompt:
+1. Run the idempotent root installer (runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs GNOME 46–49+ extension, dconf locks, KDE Plasma 6 KWin script, and systemd unit):
 
-```powershell
-.\windows\install-windows.ps1
-& "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
-  -user <child> `
-  -device-id <pc-child> `
-  -cert-pem "C:\ProgramData\PhoneMon\client.crt" `
-  -key-pem "C:\ProgramData\PhoneMon\client.key" `
-  -pair-uri "phonemon://pair?..."
-Start-Service PhoneMonService
-```
+   ```bash
+   sudo ./install-linux.sh
+   ```
 
-A WiX Toolset v4/v5 MSI definition is also provided in `windows/phonemon.wxs`.
+1. Generate a pairing URI on the PhoneMon dashboard (**Device Pairing (QR Code)**) and pair each monitored non-admin Linux account (never add parent or `sudo` accounts):
+
+   ```bash
+   sudo phonemonctl pair \
+     -user <child> \
+     -device-id <host-child> \
+     -cert-pem /etc/phonemon/client.crt \
+     -key-pem /etc/phonemon/client.key \
+     -pair-uri 'phonemon://pair?...'
+   ```
+
+1. Enable and start the daemon:
+
+   ```bash
+   sudo systemctl enable --now phonemon-agentd.service
+   sudo systemctl status phonemon-agentd.service
+   ```
+
+1. Verify local 7-day read-only activity as the monitored user (excludes media titles and tamper events):
+
+   ```bash
+   phonemonctl status
+   ```
+
+1. To uninstall on Linux:
+
+   ```bash
+   sudo systemctl disable --now phonemon-agentd.service
+   sudo rm -f /etc/systemd/system/phonemon-agentd.service /usr/local/bin/phonemon-agentd /usr/local/bin/phonemonctl
+   sudo rm -rf /usr/share/gnome-shell/extensions/phonemon@neoautomata.local /usr/share/kwin/scripts/phonemon /etc/dconf/db/local.d/00-phonemon /etc/dconf/db/local.d/locks/00-phonemon
+   sudo dconf update
+   sudo systemctl daemon-reload
+   ```
+
+### Build and install on Windows (10 / 11 x64 and ARM64, Home & Pro)
+
+Prerequisites: Go 1.26 or newer (supports both `amd64` and `arm64` native and cross builds). Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` on x64 or `aarch64-pc-windows-msvc` on Windows on ARM) to build `phonemon-session-helper.exe`.
+
+1. Place your mTLS client PEM files (`client.crt` and `client.key`, converted from `.p12` with `openssl pkcs12` if needed) into `C:\ProgramData\PhoneMon\`.
+
+1. Open an elevated Administrator PowerShell prompt and run the idempotent installer. It auto-detects `amd64` vs `arm64` (or pass `-Arch arm64` / `-Arch amd64` explicitly), locks `C:\ProgramData\PhoneMon` to `SYSTEM` and `Administrators` only, installs `PhoneMonService`, and configures automatic 5-second restart recovery:
+
+   ```powershell
+   .\windows\install-windows.ps1
+   ```
+
+1. Generate a pairing URI on the PhoneMon dashboard and pair each monitored Standard User account (never add parent or Administrator accounts):
+
+   ```powershell
+   & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
+     -user <child> `
+     -device-id <pc-child> `
+     -cert-pem "C:\ProgramData\PhoneMon\client.crt" `
+     -key-pem "C:\ProgramData\PhoneMon\client.key" `
+     -pair-uri "phonemon://pair?..."
+   ```
+
+1. Start and check the service:
+
+   ```powershell
+   Start-Service PhoneMonService
+   Get-Service PhoneMonService
+   ```
+
+1. Optional MSI build (WiX Toolset v4/v5) for x64 or ARM64 deployment:
+
+   ```powershell
+   wix build -arch x64   -ext WixToolset.Util.wixext windows\phonemon.wxs -o phonemon-x64.msi
+   wix build -arch arm64 -ext WixToolset.Util.wixext windows\phonemon.wxs -o phonemon-arm64.msi
+   ```
+
+1. To uninstall on Windows (Administrator PowerShell):
+
+   ```powershell
+   Stop-Service PhoneMonService -ErrorAction SilentlyContinue
+   sc.exe delete PhoneMonService
+   Remove-Item -Recurse -Force "C:\Program Files\PhoneMon"
+   ```
 
 ## Running tests
 

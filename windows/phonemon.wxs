@@ -1,4 +1,7 @@
 <?xml version="1.0" encoding="UTF-8"?>
+<!-- Build with WiX v4/v5:
+     x64:   wix build -arch x64   -ext WixToolset.Util.wixext phonemon.wxs -o phonemon-x64.msi
+     arm64: wix build -arch arm64 -ext WixToolset.Util.wixext phonemon.wxs -o phonemon-arm64.msi -->
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="PhoneMon Windows Agent"

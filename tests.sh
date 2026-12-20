@@ -19,7 +19,10 @@ if [[ -d "$ROOT_DIR/desktop" ]]; then
     go test -race -count=1 ./...
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-agentd
     CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemonctl
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-agentd
+    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemonctl
     CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-winservice
+    CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-winservice
   )
 fi
 
