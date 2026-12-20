@@ -226,6 +226,7 @@ const generateTokenBtn = requireElement<HTMLButtonElement>("generateTokenBtn");
 const generateUnlockBtn =
 	requireElement<HTMLButtonElement>("generateUnlockBtn");
 const pairingTokenBox = requireElement<HTMLElement>("pairingTokenBox");
+const serverVersionEl = document.getElementById("serverVersion");
 
 function requireHelpers(): PhoneMonHelpersModule {
 	if (!window.PhoneMonHelpers) {
@@ -2248,8 +2249,24 @@ setActiveView(
 	false,
 );
 
+async function loadServerVersion(): Promise<void> {
+	if (!serverVersionEl) return;
+	try {
+		const res = await fetch("/api/v1/version");
+		if (!res.ok) return;
+		const data = (await res.json()) as { version?: string };
+		const ver = (data.version ?? "").trim();
+		if (ver) {
+			serverVersionEl.textContent = `v${ver}`;
+		}
+	} catch {
+		// Ignore version fetch errors so the dashboard stays usable.
+	}
+}
+
 refreshBtn.addEventListener("click", () => {
 	void refreshDashboard();
 });
 
+void loadServerVersion();
 void refreshDashboard();

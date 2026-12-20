@@ -20,6 +20,7 @@ import (
 
 	"phone_mon/server/internal/httpapi"
 	"phone_mon/server/internal/storage"
+	"phone_mon/server/internal/version"
 	"phone_mon/server/internal/web"
 )
 
@@ -36,6 +37,7 @@ func (e usageError) Unwrap() error {
 }
 
 type serverConfig struct {
+	showVersion       bool
 	listenAddr        string
 	dbPath            string
 	ingestPrefix      string
@@ -81,6 +83,7 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 
 	var cfg serverConfig
 	var rawTrustedProxies string
+	fs.BoolVar(&cfg.showVersion, "version", false, "Print the server build version and exit")
 	fs.StringVar(&cfg.listenAddr, "listen", envOrDefault(getenv, "PHONEMON_LISTEN", "127.0.0.1:8080"), "Listen address for HTTP requests")
 	fs.StringVar(&cfg.dbPath, "db", envOrDefault(getenv, "PHONEMON_DB", "./phonemon.db"), "Path to the SQLite database file")
 	fs.StringVar(&cfg.ingestPrefix, "ingest-prefix", envOrDefault(getenv, "PHONEMON_INGEST_PREFIX", "/ingest/v1"), "URL prefix for report ingest routes")
@@ -97,6 +100,9 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	}
 	if fs.NArg() > 0 {
 		return serverConfig{}, usageError{err: fmt.Errorf("unexpected positional arguments: %s", strings.Join(fs.Args(), " "))}
+	}
+	if cfg.showVersion {
+		return cfg, nil
 	}
 	cfg.listenAddr = strings.TrimSpace(cfg.listenAddr)
 	if cfg.listenAddr == "" {
@@ -169,6 +175,10 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 	if err != nil {
 		return err
 	}
+	if cfg.showVersion {
+		fmt.Println(version.String())
+		return nil
+	}
 
 	store, err := storage.OpenSQLite(cfg.dbPath)
 	if err != nil {
@@ -193,6 +203,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 		RequireCertHeader: cfg.requireCertHeader,
 		RequireDeviceSig:  cfg.requireDeviceSig,
 		TrustedProxies:    cfg.trustedProxies,
+		Version:           version.String(),
 	})
 
 	srv := &http.Server{
@@ -207,7 +218,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 
 	errCh := make(chan error, 1)
 	go func() {
-		log.Printf("PhoneMon server listening on %s (ingest prefix: %s)", ln.Addr().String(), cfg.ingestPrefix)
+		log.Printf("PhoneMon server %s listening on %s (ingest prefix: %s)", version.String(), ln.Addr().String(), cfg.ingestPrefix)
 		if serveErr := srv.Serve(ln); serveErr != nil && !errors.Is(serveErr, http.ErrServerClosed) {
 			errCh <- serveErr
 		}

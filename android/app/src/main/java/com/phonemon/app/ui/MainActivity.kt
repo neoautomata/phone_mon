@@ -27,6 +27,7 @@ import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
 import com.journeyapps.barcodescanner.ScanContract
 import com.journeyapps.barcodescanner.ScanOptions
+import com.phonemon.app.BuildConfig
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.R
 import com.phonemon.app.core.LocalActivityAggregator
@@ -245,6 +246,7 @@ class MainActivity : AppCompatActivity() {
         txtCertStatus = findViewById(R.id.txtCertStatus)
         txtPairingStatus = findViewById(R.id.txtPairingStatus)
         txtResult = findViewById(R.id.txtResult)
+        findViewById<TextView>(R.id.txtAppVersion).text = "Version ${BuildConfig.VERSION_NAME}"
         cardSettingsLock = findViewById(R.id.cardSettingsLock)
         txtLockStatus = findViewById(R.id.txtLockStatus)
         btnUnlockQr = findViewById(R.id.btnUnlockQr)

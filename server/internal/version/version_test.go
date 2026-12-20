@@ -1,0 +1,132 @@
+package version
+
+import (
+	"errors"
+	"runtime/debug"
+	"testing"
+	"time"
+)
+
+func TestResolve(t *testing.T) {
+	fixedNow := func() time.Time {
+		return time.Date(2026, 12, 20, 19, 45, 0, 0, time.UTC)
+	}
+	fixedMod := func() (time.Time, error) {
+		return time.Date(2026, 12, 19, 8, 5, 0, 0, time.UTC), nil
+	}
+	failMod := func() (time.Time, error) {
+		return time.Time{}, errors.New("stat failed")
+	}
+
+	tests := []struct {
+		name     string
+		injected string
+		info     *debug.BuildInfo
+		modTime  func() (time.Time, error)
+		now      func() time.Time
+		want     string
+	}{
+		{
+			name:     "injected with commit hash wins",
+			injected: "2026.12.20_1932-abc1234",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2025-01-01T00:00:00Z"},
+					{Key: "vcs.revision", Value: "deadbeef1234567890"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.12.20_1932-abc1234",
+		},
+		{
+			name:     "injected trims whitespace",
+			injected: "  2026.12.20_1932  ",
+			modTime:  fixedMod,
+			now:      fixedNow,
+			want:     "2026.12.20_1932",
+		},
+		{
+			name: "vcs time and revision format UTC and 7-char lowercase hash",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-05-04T09:07:30+02:00"},
+					{Key: "vcs.revision", Value: "A1B2C3D4E5F60718293A"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.05.04_0707-a1b2c3d",
+		},
+		{
+			name: "vcs time without revision omits hash",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-05-04T07:07:30Z"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.05.04_0707",
+		},
+		{
+			name: "invalid vcs revision is ignored",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-05-04T07:07:30Z"},
+					{Key: "vcs.revision", Value: "not-a-hex-hash!"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.05.04_0707",
+		},
+		{
+			name:    "missing vcs info uses executable modtime",
+			info:    &debug.BuildInfo{},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.12.19_0805",
+		},
+		{
+			name:    "missing vcs info and failed stat uses now clock",
+			info:    nil,
+			modTime: failMod,
+			now:     fixedNow,
+			want:    "2026.12.20_1945",
+		},
+		{
+			name: "invalid vcs time falls back to modtime with valid revision",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "invalid-time"},
+					{Key: "vcs.revision", Value: "0123456789abcdef"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.12.19_0805-0123456",
+		},
+		{
+			name: "short revision shorter than 7 chars is kept",
+			info: &debug.BuildInfo{
+				Settings: []debug.BuildSetting{
+					{Key: "vcs.time", Value: "2026-05-04T07:07:30Z"},
+					{Key: "vcs.revision", Value: "abc12"},
+				},
+			},
+			modTime: fixedMod,
+			now:     fixedNow,
+			want:    "2026.05.04_0707-abc12",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := Resolve(tc.injected, tc.info, tc.modTime, tc.now)
+			if got != tc.want {
+				t.Fatalf("Resolve() = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}

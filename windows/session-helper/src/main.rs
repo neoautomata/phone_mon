@@ -15,6 +15,8 @@ use std::io::{self, Write};
 #[cfg(windows)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const BUILD_VERSION: &str = env!("PHONEMON_VERSION");
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum HelperMode {
     Ui,
@@ -46,6 +48,10 @@ struct HelperEvent {
     media_title: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     media_artist: Option<String>,
+}
+
+fn wants_version(args: &[String]) -> bool {
+    args.iter().skip(1).any(|a| a == "--version" || a == "-V")
 }
 
 fn parse_mode(args: &[String]) -> Result<HelperMode, String> {
@@ -117,6 +123,10 @@ fn run_windows_loop(_mode: HelperMode) -> io::Result<()> {
 
 fn main() {
     let args: Vec<String> = env::args().collect();
+    if wants_version(&args) {
+        println!("{BUILD_VERSION}");
+        return;
+    }
     let mode = match parse_mode(&args) {
         Ok(m) => m,
         Err(msg) => {
@@ -146,6 +156,17 @@ mod tests {
         );
         assert!(parse_mode(&["bin".into()]).is_err());
         assert!(parse_mode(&["bin".into(), "--mode".into(), "bad".into()]).is_err());
+    }
+
+    #[test]
+    fn detects_version_flag_and_embeds_build_version() {
+        assert!(wants_version(&["bin".into(), "--version".into()]));
+        assert!(wants_version(&["bin".into(), "-V".into()]));
+        assert!(!wants_version(&["bin".into(), "--mode".into(), "ui".into()]));
+        assert!(BUILD_VERSION.len() >= 15);
+        assert_eq!(&BUILD_VERSION[4..5], ".");
+        assert_eq!(&BUILD_VERSION[7..8], ".");
+        assert_eq!(&BUILD_VERSION[10..11], "_");
     }
 
     #[test]

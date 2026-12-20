@@ -16,6 +16,7 @@ import (
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/version"
 	"phone_mon/desktop/internal/win/service"
 	"phone_mon/desktop/internal/win/tpm"
 )
@@ -39,23 +40,38 @@ func writeStderr(format string, args ...any) {
 }
 
 func main() {
-	if len(os.Args) > 1 && os.Args[1] == "pair" {
-		if err := runPair(os.Args[2:]); err != nil {
-			writeStderr("Error: %v\n", err)
-			var ue usageError
-			if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
+	if len(os.Args) > 1 {
+		switch os.Args[1] {
+		case "pair":
+			if err := runPair(os.Args[2:]); err != nil {
+				writeStderr("Error: %v\n", err)
+				var ue usageError
+				if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
+					os.Exit(2)
+				}
+				os.Exit(1)
+			}
+			return
+		case "version":
+			if len(os.Args) > 2 {
+				writeStderr("Error: version accepts no arguments.\n")
 				os.Exit(2)
 			}
-			os.Exit(1)
+			fmt.Println(version.String())
+			return
 		}
-		return
 	}
 
 	cfgPath := flag.String("config", defaultCfgPath, "Path to PhoneMon Windows config JSON")
+	showVersion := flag.Bool("version", false, "Print the service build version and exit")
 	flag.Parse()
 	if flag.NArg() > 0 {
 		writeStderr("Error: phonemon-winservice accepts no positional arguments.\n")
 		os.Exit(2)
+	}
+	if *showVersion {
+		fmt.Println(version.String())
+		return
 	}
 	if err := service.Run(*cfgPath); err != nil {
 		writeStderr("PhoneMonService error: %v\n", err)

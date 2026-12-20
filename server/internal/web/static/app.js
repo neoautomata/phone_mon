@@ -32,6 +32,7 @@ const pairWifiOnlyInput = document.getElementById("pairWifiOnlyInput");
 const generateTokenBtn = requireElement("generateTokenBtn");
 const generateUnlockBtn = requireElement("generateUnlockBtn");
 const pairingTokenBox = requireElement("pairingTokenBox");
+const serverVersionEl = document.getElementById("serverVersion");
 function requireHelpers() {
     if (!window.PhoneMonHelpers) {
         throw new Error("Missing required PhoneMonHelpers module");
@@ -1754,7 +1755,25 @@ window.addEventListener("keydown", (e) => {
     }
 });
 setActiveView(window.location.hash === "#settings" ? "settings" : "dashboard", false);
+async function loadServerVersion() {
+    if (!serverVersionEl)
+        return;
+    try {
+        const res = await fetch("/api/v1/version");
+        if (!res.ok)
+            return;
+        const data = (await res.json());
+        const ver = (data.version ?? "").trim();
+        if (ver) {
+            serverVersionEl.textContent = `v${ver}`;
+        }
+    }
+    catch {
+        // Ignore version fetch errors so the dashboard stays usable.
+    }
+}
 refreshBtn.addEventListener("click", () => {
     void refreshDashboard();
 });
+void loadServerVersion();
 void refreshDashboard();

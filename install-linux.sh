@@ -42,11 +42,26 @@ echo "Running desktop Go tests (-race)..."
   go test -race -count=1 ./...
 )
 
-echo "Building phonemon-agentd and phonemonctl..."
+compute_build_version() {
+  local ts commit
+  ts="$(date -u +%Y.%m.%d_%H%M)"
+  if command -v git >/dev/null 2>&1; then
+    commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+    if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
+      echo "${ts}-${commit,,}"
+      return
+    fi
+  fi
+  echo "${ts}"
+}
+
+BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
+
+echo "Building phonemon-agentd and phonemonctl (${BUILD_VERSION})..."
 (
   cd -- "$ROOT_DIR/desktop"
-  CGO_ENABLED=0 go build -trimpath -o "$STAGE_DIR/phonemon-agentd" ./cmd/phonemon-agentd
-  CGO_ENABLED=0 go build -trimpath -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemon-agentd" ./cmd/phonemon-agentd
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
 )
 chmod 0755 -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
 

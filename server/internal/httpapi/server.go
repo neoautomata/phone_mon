@@ -46,6 +46,7 @@ type Config struct {
 	RequireCertHeader bool
 	RequireDeviceSig  bool
 	TrustedProxies    []netip.Prefix
+	Version           string
 	Now               func() time.Time
 }
 
@@ -67,6 +68,7 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc(prefix+"/ping", requireStore(cfg.Store, handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
 
 	// Private dashboard API routes intended for LAN-only access.
+	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version))
 	mux.HandleFunc("/api/v1/devices", requireStore(cfg.Store, handleDevices(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/rename", requireStore(cfg.Store, handleRenameDevice(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/profile", requireStore(cfg.Store, handleAssignDeviceProfile(cfg.Store)))
@@ -82,6 +84,18 @@ func NewHandler(cfg Config) http.Handler {
 	}
 
 	return securityHeaders(trustedProxyProtect(cfg.TrustedProxies, csrfProtect(cfg.TrustedProxies, mux)))
+}
+
+func handleVersion(buildVersion string) http.HandlerFunc {
+	trimmed := strings.TrimSpace(buildVersion)
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"version": trimmed})
+	}
 }
 
 func handleHealthz(store storage.Store) http.HandlerFunc {

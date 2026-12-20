@@ -22,6 +22,7 @@ import (
 	"phone_mon/desktop/internal/linux/tpm"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/version"
 )
 
 type usageError struct {
@@ -53,6 +54,12 @@ func main() {
 		err = runInstallBridges(args)
 	case "status":
 		err = runStatus(args)
+	case "version", "-version", "--version":
+		if len(args) > 0 {
+			err = usageError{msg: "version accepts no arguments"}
+		} else {
+			fmt.Println(version.String())
+		}
 	default:
 		printUsage()
 		os.Exit(2)
@@ -68,7 +75,7 @@ func main() {
 }
 
 func printUsage() {
-	writeStderr("Usage: phonemonctl <pair|install-bridges|status> [flags]\n")
+	writeStderr("Usage: phonemonctl <pair|install-bridges|status|version> [flags]\n")
 }
 
 func runPair(args []string) error {

@@ -23,13 +23,13 @@ import (
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/version"
 	"phone_mon/desktop/internal/win/sysclock"
 	"phone_mon/desktop/internal/win/tpm"
 )
 
 const (
 	ServiceName = "PhoneMonService"
-	AppVersion  = "0.2.0-windows"
 
 	wtsConsoleConnect    = 1
 	wtsConsoleDisconnect = 2
@@ -102,7 +102,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		host = name
 	}
 	coord := runner.New(cfg, runner.PlatformInfo{
-		AppVersion:  AppVersion,
+		AppVersion:  version.String(),
 		DeviceModel: host,
 		Platform:    "windows",
 		OSVersion:   "Windows",

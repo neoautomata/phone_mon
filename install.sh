@@ -93,10 +93,25 @@ trap 'exit 129' HUP
 
 TMP_BIN="$(mktemp "${INSTALL_DIR%/}/.phonemon-server.XXXXXX")"
 
-echo "Building PhoneMon server binary..."
+compute_build_version() {
+  local ts commit
+  ts="$(date -u +%Y.%m.%d_%H%M)"
+  if command -v git >/dev/null 2>&1; then
+    commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+    if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
+      echo "${ts}-${commit,,}"
+      return
+    fi
+  fi
+  echo "${ts}"
+}
+
+BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
+
+echo "Building PhoneMon server binary (${BUILD_VERSION})..."
 (
   cd -- "$ROOT_DIR/server"
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o "$TMP_BIN" ./cmd/phonemon-server
+  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/server/internal/version.Version=${BUILD_VERSION}" -o "$TMP_BIN" ./cmd/phonemon-server
 )
 
 chmod 755 "$TMP_BIN"

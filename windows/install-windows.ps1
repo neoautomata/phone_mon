@@ -69,22 +69,43 @@ if ($wasRunning) {
     $existing.WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
 }
 
-Write-Host "Building phonemon-winservice.exe (GOOS=windows GOARCH=$Arch)..."
+function Get-BuildVersion {
+    if (-not [string]::IsNullOrWhiteSpace($env:PHONEMON_VERSION)) {
+        return $env:PHONEMON_VERSION.Trim()
+    }
+    $ts = [DateTime]::UtcNow.ToString("yyyy.MM.dd_HHmm")
+    if (Get-Command git -ErrorAction SilentlyContinue) {
+        try {
+            $commit = (& git -C $RepoRoot rev-parse --short=7 HEAD 2>$null | Out-String).Trim()
+            if ($LASTEXITCODE -eq 0 -and $commit -match '^[0-9a-fA-F]+$') {
+                return "$ts-$($commit.ToLowerInvariant())"
+            }
+        } catch {
+            # Omit commit hash when git metadata is unavailable.
+        }
+    }
+    return $ts
+}
+
+$BuildVersion = Get-BuildVersion
+
+Write-Host "Building phonemon-winservice.exe ($BuildVersion, GOOS=windows GOARCH=$Arch)..."
 Push-Location (Join-Path $RepoRoot "desktop")
 try {
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = $Arch
-    & go build -trimpath -o (Join-Path $InstallDir "phonemon-winservice.exe") ./cmd/phonemon-winservice
+    & go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=$BuildVersion" -o (Join-Path $InstallDir "phonemon-winservice.exe") ./cmd/phonemon-winservice
     if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
 } finally {
     Pop-Location
 }
 
 if (Get-Command cargo -ErrorAction SilentlyContinue) {
-    Write-Host "Building phonemon-session-helper.exe ($rustTarget)..."
+    Write-Host "Building phonemon-session-helper.exe ($BuildVersion, $rustTarget)..."
     Push-Location (Join-Path $RepoRoot "windows\session-helper")
     try {
+        $env:PHONEMON_VERSION = $BuildVersion
         & cargo build --release --target $rustTarget
         if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
         Copy-Item -Force "target\$rustTarget\release\phonemon-session-helper.exe" (Join-Path $InstallDir "phonemon-session-helper.exe")

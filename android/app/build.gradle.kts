@@ -1,6 +1,36 @@
+import java.time.Instant
+import java.time.ZoneOffset
+import java.time.format.DateTimeFormatter
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.android")
+}
+
+fun computeBuildVersion(): String {
+    val override = providers.environmentVariable("PHONEMON_VERSION").orNull?.trim()
+        ?: (project.findProperty("phonemonVersion") as? String)?.trim()
+    if (!override.isNullOrEmpty()) {
+        return override
+    }
+    val timestamp = DateTimeFormatter.ofPattern("yyyy.MM.dd_HHmm")
+        .withZone(ZoneOffset.UTC)
+        .format(Instant.now())
+    val commitHash = try {
+        val process = ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+            .directory(rootProject.projectDir.parentFile)
+            .redirectErrorStream(true)
+            .start()
+        val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
+        if (process.waitFor() == 0 && output.matches(Regex("^[0-9a-fA-F]+$"))) {
+            output.lowercase()
+        } else {
+            ""
+        }
+    } catch (_: Exception) {
+        ""
+    }
+    return if (commitHash.isNotEmpty()) "$timestamp-$commitHash" else timestamp
 }
 
 android {
@@ -12,9 +42,13 @@ android {
         minSdk = 26
         targetSdk = 35
         versionCode = 1
-        versionName = "1.0.0"
+        versionName = computeBuildVersion()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+    }
+
+    buildFeatures {
+        buildConfig = true
     }
 
     buildTypes {

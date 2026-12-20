@@ -374,3 +374,15 @@ func TestParseConfigTrustedProxies(t *testing.T) {
 		}
 	}
 }
+
+func TestParseConfigVersionFlag(t *testing.T) {
+	cfg, err := parseConfig([]string{"-version"}, mapGetenv(map[string]string{
+		"PHONEMON_LISTEN": "not-valid",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig -version returned error: %v", err)
+	}
+	if !cfg.showVersion {
+		t.Fatalf("expected showVersion to be true")
+	}
+}

@@ -35,10 +35,10 @@ import (
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/version"
 )
 
 const (
-	AppVersion       = "0.2.0-linux"
 	ActivitySockPath = "/run/phonemon/activity.sock"
 )
 
@@ -105,7 +105,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	eng := tracker.NewEngine(allowed)
 	clk := sysclock.Clock{}
 	platform := runner.PlatformInfo{
-		AppVersion:  AppVersion,
+		AppVersion:  version.String(),
 		DeviceModel: hostModel(),
 		Platform:    "linux",
 		OSVersion:   readOSPrettyName(),

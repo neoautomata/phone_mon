@@ -846,6 +846,23 @@ tr:last-child td {
   font-size: 0.78rem;
 }
 
+.app-footer {
+  max-width: 1280px;
+  margin: 0 auto;
+  padding: 12px 24px 24px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  color: var(--color-muted-fg);
+  font-size: 0.76rem;
+  border-top: 1px solid var(--color-border-subtle);
+}
+
+.app-footer .mono {
+  font-size: 0.74rem;
+}
+
 @media (max-width: 640px) {
   .topbar {
     padding: 12px 14px;

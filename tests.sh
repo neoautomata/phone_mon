@@ -73,6 +73,12 @@ trap 'exit 129' HUP
   CGO_ENABLED=0 go build -o "$TMP_DIR/phonemon-server" ./cmd/phonemon-server
 )
 
+VERSION_OUT="$("$TMP_DIR/phonemon-server" -version)"
+if [[ ! "$VERSION_OUT" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4}(-[0-9a-f]+)?$ ]]; then
+  echo "Error: Unexpected -version output: $VERSION_OUT" >&2
+  exit 1
+fi
+
 "$TMP_DIR/phonemon-server" \
   -listen 127.0.0.1:18991 \
   -db "$TMP_DIR/test.db" \
@@ -96,6 +102,10 @@ if [[ "$READY" -ne 1 ]]; then
   cat "$TMP_DIR/server.log" >&2 || true
   exit 1
 fi
+
+# Verify /api/v1/version returns the server build version.
+VERSION_RESP="$(curl -fsS http://127.0.0.1:18991/api/v1/version)"
+grep -q "\"version\":\"${VERSION_OUT}\"" <<<"$VERSION_RESP"
 
 # Reject unauthenticated ingest ping (401).
 CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18991/ingest/v1/ping)"

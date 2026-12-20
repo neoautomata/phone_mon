@@ -1551,3 +1551,30 @@ func TestProfileTimelineMarksMissingWhenAssignedDeviceHasNoHeartbeats(t *testing
 			summary.AliveBuckets, summary.MissingBuckets)
 	}
 }
+
+func TestVersionEndpoint(t *testing.T) {
+	h := httpapi.NewHandler(httpapi.Config{
+		Version: "2026.12.20_1932-abc1234",
+	})
+
+	req := httptest.NewRequest(http.MethodGet, "/api/v1/version", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode version response: %v", err)
+	}
+	if payload["version"] != "2026.12.20_1932-abc1234" {
+		t.Fatalf("expected version 2026.12.20_1932-abc1234, got %q", payload["version"])
+	}
+
+	postReq := httptest.NewRequest(http.MethodPost, "/api/v1/version", nil)
+	postRec := httptest.NewRecorder()
+	h.ServeHTTP(postRec, postReq)
+	if postRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /api/v1/version, got %d", postRec.Code)
+	}
+}

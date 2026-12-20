@@ -107,11 +107,12 @@ PhoneMon follows seven key architectural decisions:
 
 ## HTTP routes
 
-With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves fourteen routes (unsupported HTTP methods return `405`):
+With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves fifteen routes (unsupported HTTP methods return `405`):
 
 | Route                                  | Exposure               | Behavior                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | `GET /healthz`                         | Local or trusted proxy | Runs a live SQLite `SELECT 1` check (2-second timeout) for container healthchecks. Returns `200 OK` (`{"status":"ok"}`) or `503 Service Unavailable` (`{"status":"error"}`).                                                                                                                                                                                                 |
+| `GET /api/v1/version`                  | Private LAN            | Returns the server build version as JSON (`{"version":"YYYY.MM.DD_HHMM-<commit>"}` or `{"version":"YYYY.MM.DD_HHMM"}`).                                                                                                                                                                                                                                                      |
 | `GET /ingest/v1/ping`                  | Public (mTLS proxy)    | Checks cert header (`400`, `401`), ownership (`403`), and replay (`409`). Paired devices must sign pings (`401` and `ping_unsigned` if unsigned). Unpaired devices can run pre-pairing checks. Records check-in at server time, flags `phone_time_ms` > 5-minute drift, returns `200`.                                                                                       |
 | `POST /ingest/v1/pair`                 | Public (mTLS proxy)    | Requires `Content-Type: application/json` (`415`). Consumes 10-minute one-time token, binds an ECDSA P-256 key, and returns `unlock_public_key_spki_b64` and `last_reported_point_ms` (`200`, `400`, `401`, `403`, `409`, `413`).                                                                                                                                            |
 | `POST /ingest/v1/report`               | Public (mTLS proxy)    | Checks signature, 5-minute drift, future data, and `EndMs < last_reported_point_ms` (`409` and `report_backdated_data`). Stores JSON batch up to 4 MiB, logs `report_backdated_start` for > 2-hour backdated starts, and persists `integrity_alerts` atomically and on authenticated `409` rejections while advancing `last_seq` (`200`, `400`, `401`, `403`, `409`, `413`). |
@@ -171,7 +172,18 @@ CLI flags override environment variables.
 | `-require-cert-header` | `PHONEMON_REQUIRE_CERT_HEADER` | `true`             | Reject ingest requests missing the cert header (fail closed).                                                                                     |
 | `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject report uploads without a valid paired hardware signature.                                                                                  |
 | `-trusted-proxies`     | `PHONEMON_TRUSTED_PROXIES`     | Empty (opt-in)     | Comma-separated proxy IPs or CIDRs. Rejects unlisted peer IPs (`403`) and enforces `https` `Origin` or `Referer` with `X-Forwarded-Proto: https`. |
+| `-version`             | —                              | `false`            | Print the server build version and exit.                                                                                                          |
 | `install.sh`           | `PHONEMON_INSTALL_DIR`         | `$HOME/.local/bin` | Target directory for the `phonemon-server` binary.                                                                                                |
+
+## Build versions
+
+Every build embeds a UTC version string in the format `YYYY.MM.DD_HHMM-<commit_hash>`.
+When Git metadata is unavailable, the build uses `YYYY.MM.DD_HHMM`.
+
+- **Go binaries** (`phonemon-server`, `phonemon-agentd`, `phonemonctl`, `phonemon-winservice`): Install scripts inject the version at link time. Direct `go build` runs read Go VCS metadata or the binary modification timestamp. Run `-version` (or `phonemonctl version`) to print the version.
+- **Windows session helper** (`phonemon-session-helper`): `build.rs` computes the version automatically during `cargo build`. Run `--version` to print the version.
+- **Android app**: `android/app/build.gradle.kts` sets `versionName` automatically at build time. The app displays the version at the bottom of the Settings screen.
+- **Web dashboard**: The server exposes the version at `GET /api/v1/version` and displays it in the footer.
 
 ## Build and sideload the Android app
 
