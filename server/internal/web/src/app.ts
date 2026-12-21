@@ -176,6 +176,7 @@ interface DashboardSelection {
 interface CombinedSessionRow {
 	start: number;
 	end: number;
+	durationMs: number;
 	kind: string;
 	desc: string;
 }
@@ -253,6 +254,7 @@ const {
 	shiftLocalISO,
 	validateAutoRefreshMinutes,
 	shouldPersistPairIngestUrl,
+	mergeMediaSessionsForDisplay,
 } = H;
 
 let devicesCache: DeviceSummary[] = [];
@@ -1897,24 +1899,32 @@ function renderSummary(data: TimelineSummary): void {
 		],
 	);
 
+	const displayMedia = mergeMediaSessionsForDisplay(
+		data.media_sessions ?? data.locked_media_sessions ?? [],
+	);
+	const mergedLockedMedia = displayMedia.filter(
+		(s) => s.screen_state === "locked",
+	);
+
 	const combined: CombinedSessionRow[] = [
 		...(data.pip_sessions ?? []).map((s) => ({
 			start: s.start_ms,
 			end: s.end_ms,
+			durationMs: s.end_ms - s.start_ms,
 			kind: "PiP",
 			desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || "Home"} (${s.source})`,
 		})),
-		...(data.locked_media_sessions ?? []).map((s) => {
-			const trackParts = [s.media_title, s.media_artist].filter(
-				(p): p is string => Boolean(p),
-			);
+		...mergedLockedMedia.map((s) => {
 			const trackLabel =
-				trackParts.length > 0 ? `: ${trackParts.join(" — ")}` : "";
+				s.tracks.length > 0 ? `: ${s.tracks.join(" · ")}` : "";
+			const outputText = s.audio_outputs.join(", ");
+			const outputSuffix = outputText ? ` (${outputText})` : "";
 			return {
 				start: s.start_ms,
 				end: s.end_ms,
+				durationMs: s.duration_ms,
 				kind: "Locked",
-				desc: `${s.app_label || s.package_name}${trackLabel} (${s.audio_output})`,
+				desc: `${s.app_label || s.package_name}${trackLabel}${outputSuffix}`,
 			};
 		}),
 	]
@@ -1929,37 +1939,32 @@ function renderSummary(data: TimelineSummary): void {
 			`${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
 			escapeHtml(r.kind),
 			escapeHtml(r.desc),
-			fmtDuration(r.end - r.start),
+			fmtDuration(r.durationMs),
 		],
 	);
 
-	const allMedia = (data.media_sessions ?? data.locked_media_sessions ?? [])
-		.slice()
-		.sort((a, b) => b.start_ms - a.start_ms)
-		.slice(0, 60);
+	const allMedia = displayMedia.slice(0, 60);
 	renderTable(
 		"mediaSessionsWrap",
 		allMedia,
 		["Time", "App", "Title / Artist", "State / Output", "Duration"],
 		(s) => {
-			const trackParts = [s.media_title, s.media_artist].filter(
-				(p): p is string => Boolean(p),
-			);
 			const trackText =
-				trackParts.length > 0
-					? escapeHtml(trackParts.join(" — "))
+				s.tracks.length > 0
+					? s.tracks.map((t) => escapeHtml(t)).join("<br>")
 					: '<span class="section-hint">—</span>';
 			const isLocked = s.screen_state === "locked";
 			const statePill = `<span class="pill ${isLocked ? "stale" : "ok"}">${isLocked ? "Locked" : "Unlocked"}</span>`;
-			const outputLabel = s.audio_output
-				? ` <span class="mono">${escapeHtml(s.audio_output)}</span>`
+			const outputText = s.audio_outputs.join(", ");
+			const outputLabel = outputText
+				? ` <span class="mono">${escapeHtml(outputText)}</span>`
 				: "";
 			return [
 				`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
 				`<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`,
 				trackText,
 				`${statePill}${outputLabel}`,
-				`<span class="col-dur">${fmtDuration(s.end_ms - s.start_ms)}</span>`,
+				`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
 			];
 		},
 	);

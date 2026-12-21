@@ -60,6 +60,30 @@ interface HoldRepeatTiming {
 	repeatIntervalMs: number;
 }
 
+interface MediaSessionInput {
+	id: string;
+	package_name: string;
+	app_label: string;
+	start_ms: number;
+	end_ms: number;
+	screen_state: string;
+	audio_output: string;
+	media_title?: string;
+	media_artist?: string;
+}
+
+interface DisplayMediaSession {
+	package_name: string;
+	app_label: string;
+	start_ms: number;
+	end_ms: number;
+	duration_ms: number;
+	screen_state: string;
+	audio_outputs: string[];
+	tracks: string[];
+	merged_count: number;
+}
+
 interface PhoneMonHelpersModule {
 	classifyReportFreshness(
 		lastSeenMs: number,
@@ -109,6 +133,10 @@ interface PhoneMonHelpersModule {
 		maxMin?: number,
 	): number;
 	shouldPersistPairIngestUrl(rawUrl: string, defaultUrl: string): string | null;
+	mergeMediaSessionsForDisplay(
+		sessions: readonly MediaSessionInput[],
+		maxGapMs?: number,
+	): DisplayMediaSession[];
 }
 
 interface Window {
@@ -126,6 +154,7 @@ interface Window {
 
 	const LEEWAY_MS = 5 * 60 * 1000;
 	const MAX_AUTO_REFRESH_MIN = 480;
+	const DEFAULT_LOCKED_MERGE_GAP_MS = 60 * 1000;
 
 	function pad(n: number): string {
 		return String(n).padStart(2, "0");
@@ -505,6 +534,205 @@ interface Window {
 		return cleaned;
 	}
 
+	function formatMediaTrack(s: MediaSessionInput): string {
+		const parts: string[] = [];
+		if (s.media_title) parts.push(s.media_title);
+		if (s.media_artist) parts.push(s.media_artist);
+		return parts.join(" — ");
+	}
+
+	function pushUnique(list: string[], value: string): void {
+		if (value && !list.includes(value)) {
+			list.push(value);
+		}
+	}
+
+	function computeUnionDurationMs(
+		sessions: readonly MediaSessionInput[],
+	): number {
+		const intervals: Array<{ start: number; end: number }> = [];
+		for (const s of sessions) {
+			if (
+				Number.isFinite(s.start_ms) &&
+				Number.isFinite(s.end_ms) &&
+				s.end_ms > s.start_ms
+			) {
+				intervals.push({ start: s.start_ms, end: s.end_ms });
+			}
+		}
+		if (intervals.length === 0) return 0;
+		intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+		let total = 0;
+		let curStart = intervals[0]!.start;
+		let curEnd = intervals[0]!.end;
+		for (let i = 1; i < intervals.length; i++) {
+			const iv = intervals[i]!;
+			if (iv.start <= curEnd) {
+				if (iv.end > curEnd) curEnd = iv.end;
+			} else {
+				total += curEnd - curStart;
+				curStart = iv.start;
+				curEnd = iv.end;
+			}
+		}
+		total += curEnd - curStart;
+		return total;
+	}
+
+	function resolveDisplayAppLabel(
+		pkg: string,
+		sessions: readonly MediaSessionInput[],
+	): string {
+		let fallback = pkg;
+		for (const s of sessions) {
+			if (s.app_label) {
+				if (s.app_label !== pkg) {
+					return s.app_label;
+				}
+				fallback = s.app_label;
+			}
+		}
+		return fallback;
+	}
+
+	// Merge consecutive locked sessions for the same app when the gap is strictly less than maxGapMs.
+	// Absorb brief unlocked sessions for the same app that fall inside a merged locked span.
+	function mergeMediaSessionsForDisplay(
+		sessions: readonly MediaSessionInput[],
+		maxGapMs: number = DEFAULT_LOCKED_MERGE_GAP_MS,
+	): DisplayMediaSession[] {
+		if (!sessions || sessions.length === 0) {
+			return [];
+		}
+		const gapLimit =
+			Number.isFinite(maxGapMs) && maxGapMs >= 0
+				? maxGapMs
+				: DEFAULT_LOCKED_MERGE_GAP_MS;
+
+		const lockedByPkg: Record<string, MediaSessionInput[]> = Object.create(null);
+		const unlocked: MediaSessionInput[] = [];
+
+		for (const s of sessions) {
+			if (s.screen_state === "locked") {
+				const pkg = s.package_name || "";
+				if (!lockedByPkg[pkg]) {
+					lockedByPkg[pkg] = [];
+				}
+				lockedByPkg[pkg]!.push(s);
+			} else {
+				unlocked.push(s);
+			}
+		}
+
+		interface LockedGroup {
+			package_name: string;
+			start_ms: number;
+			end_ms: number;
+			locked: MediaSessionInput[];
+			absorbedUnlocked: MediaSessionInput[];
+		}
+
+		const groupsByPkg: Record<string, LockedGroup[]> = Object.create(null);
+		const allGroups: LockedGroup[] = [];
+
+		for (const pkg of Object.keys(lockedByPkg)) {
+			const list = lockedByPkg[pkg]!.slice().sort(
+				(a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms,
+			);
+			const pkgGroups: LockedGroup[] = [];
+			for (const s of list) {
+				const prev = pkgGroups[pkgGroups.length - 1];
+				if (prev && s.start_ms - prev.end_ms < gapLimit) {
+					if (s.end_ms > prev.end_ms) {
+						prev.end_ms = s.end_ms;
+					}
+					prev.locked.push(s);
+				} else {
+					const g: LockedGroup = {
+						package_name: pkg,
+						start_ms: s.start_ms,
+						end_ms: s.end_ms,
+						locked: [s],
+						absorbedUnlocked: [],
+					};
+					pkgGroups.push(g);
+					allGroups.push(g);
+				}
+			}
+			groupsByPkg[pkg] = pkgGroups;
+		}
+
+		const result: DisplayMediaSession[] = [];
+
+		for (const u of unlocked) {
+			const pkg = u.package_name || "";
+			const pkgGroups = groupsByPkg[pkg];
+			const durMs = Math.max(0, u.end_ms - u.start_ms);
+			let absorbed = false;
+			if (pkgGroups && durMs < gapLimit) {
+				for (const g of pkgGroups) {
+					if (
+						g.locked.length > 1 &&
+						u.start_ms >= g.start_ms &&
+						u.end_ms <= g.end_ms
+					) {
+						g.absorbedUnlocked.push(u);
+						absorbed = true;
+						break;
+					}
+				}
+			}
+			if (!absorbed) {
+				const outputs: string[] = [];
+				pushUnique(outputs, u.audio_output);
+				const tracks: string[] = [];
+				pushUnique(tracks, formatMediaTrack(u));
+				result.push({
+					package_name: u.package_name,
+					app_label: u.app_label || u.package_name,
+					start_ms: u.start_ms,
+					end_ms: u.end_ms,
+					duration_ms: durMs,
+					screen_state: u.screen_state,
+					audio_outputs: outputs,
+					tracks,
+					merged_count: 1,
+				});
+			}
+		}
+
+		for (const g of allGroups) {
+			const members = g.locked
+				.concat(g.absorbedUnlocked)
+				.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+			const outputs: string[] = [];
+			const tracks: string[] = [];
+			for (const m of members) {
+				pushUnique(outputs, m.audio_output);
+				pushUnique(tracks, formatMediaTrack(m));
+			}
+			result.push({
+				package_name: g.package_name,
+				app_label: resolveDisplayAppLabel(g.package_name, members),
+				start_ms: g.start_ms,
+				end_ms: g.end_ms,
+				duration_ms: computeUnionDurationMs(members),
+				screen_state: "locked",
+				audio_outputs: outputs,
+				tracks,
+				merged_count: members.length,
+			});
+		}
+
+		result.sort(
+			(a, b) =>
+				b.start_ms - a.start_ms ||
+				b.end_ms - a.end_ms ||
+				a.package_name.localeCompare(b.package_name),
+		);
+		return result;
+	}
+
 	global.PhoneMonHelpers = {
 		classifyReportFreshness,
 		formatLastSeenText,
@@ -523,5 +751,6 @@ interface Window {
 		shiftLocalISO,
 		validateAutoRefreshMinutes,
 		shouldPersistPairIngestUrl,
+		mergeMediaSessionsForDisplay,
 	};
 })(globalThis as typeof globalThis & Window);
