@@ -205,6 +205,53 @@ func (c *Client) UploadReport(ctx context.Context, batch wire.ReportBatch, seq u
 	return err
 }
 
+// GetSigned sends a GET request to relPath under ingestURL, signing it when signer is non-nil.
+func (c *Client) GetSigned(ctx context.Context, relPath, deviceID string, seq uint64, signer crypto.Signer) ([]byte, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.ingestURL+relPath, nil)
+	if err != nil {
+		return nil, err
+	}
+	if signer != nil && deviceID != "" {
+		tsMs := c.now().UnixMilli()
+		if err := signRequest(req, deviceID, tsMs, seq, nil, signer); err != nil {
+			return nil, err
+		}
+	}
+	return c.doJSON(req)
+}
+
+// DownloadSigned streams a GET response body from relPath under ingestURL, signing it when signer is non-nil.
+func (c *Client) DownloadSigned(ctx context.Context, relPath, deviceID string, seq uint64, signer crypto.Signer) (io.ReadCloser, http.Header, error) {
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, c.ingestURL+relPath, nil)
+	if err != nil {
+		return nil, nil, err
+	}
+	if signer != nil && deviceID != "" {
+		tsMs := c.now().UnixMilli()
+		if err := signRequest(req, deviceID, tsMs, seq, nil, signer); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	dlClient := *c.httpClient
+	if dlClient.Timeout > 0 && dlClient.Timeout < 3*time.Minute {
+		dlClient.Timeout = 3 * time.Minute
+	}
+	resp, err := dlClient.Do(req)
+	if err != nil {
+		return nil, nil, err
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		_ = resp.Body.Close()
+		return nil, nil, &HTTPError{
+			StatusCode: resp.StatusCode,
+			Body:       strings.TrimSpace(string(body)),
+		}
+	}
+	return resp.Body, resp.Header, nil
+}
+
 func signRequest(req *http.Request, deviceID string, tsMs int64, seq uint64, rawBody []byte, signer crypto.Signer) error {
 	canonical := crypto.CanonicalRequestPayload(
 		req.Method,

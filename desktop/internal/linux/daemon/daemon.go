@@ -35,6 +35,7 @@ import (
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
 )
 
@@ -186,6 +187,10 @@ func Run(ctx context.Context, cfgPath string) error {
 		log.Printf("systemd ready notify failed: %v", err)
 	}
 	startWatchdog(runCtx)
+
+	if !cfg.AutoUpdateDisabled {
+		go runAutoUpdateLoop(runCtx, stop, cfg, st, client, signers)
+	}
 
 	pollTicker := time.NewTicker(5 * time.Second)
 	defer pollTicker.Stop()
@@ -625,4 +630,90 @@ func readOSPrettyName() string {
 		}
 	}
 	return "Linux"
+}
+
+func runAutoUpdateLoop(
+	ctx context.Context,
+	cancelDaemon context.CancelFunc,
+	cfg config.Config,
+	st *store.Store,
+	client *syncclient.Client,
+	signers map[string]crypto.Signer,
+) {
+	check := func() bool {
+		exePath, err := os.Executable()
+		if err != nil {
+			log.Printf("auto-update: resolve executable: %v", err)
+			return false
+		}
+		installDir := filepath.Dir(exePath)
+
+		var auth updater.Auth
+		if len(cfg.MonitoredUsers) > 0 {
+			devID := cfg.MonitoredUsers[0].DeviceID
+			if signer := signers[devID]; signer != nil {
+				auth = updater.Auth{
+					DeviceID: devID,
+					Signer:   signer,
+					NextSeq:  st.NextSeq,
+				}
+			}
+		}
+
+		checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+
+		manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+		if err != nil {
+			log.Printf("auto-update check failed: %v", err)
+			return false
+		}
+		if !available {
+			return false
+		}
+
+		log.Printf("auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+		if err := updater.Apply(checkCtx, client, manifest, installDir, auth, false); err != nil {
+			log.Printf("auto-update apply failed: %v", err)
+			return false
+		}
+
+		ctlPath := filepath.Join(installDir, "phonemonctl")
+		if _, statErr := os.Stat(ctlPath); statErr == nil {
+			bridgeCtx, bridgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			if out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput(); bridgeErr != nil {
+				log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
+			}
+			bridgeCancel()
+		}
+
+		log.Printf("auto-update: installed %s; stopping daemon for systemd restart", manifest.Version)
+		cancelDaemon()
+		return true
+	}
+
+	// Wait briefly after startup before the first check, then poll every 6 hours.
+	initialTimer := time.NewTimer(2 * time.Minute)
+	defer initialTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-initialTimer.C:
+		if check() {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if check() {
+				return
+			}
+		}
+	}
 }

@@ -17,12 +17,14 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
 
 	"phone_mon/server/internal/aggregate"
 	"phone_mon/server/internal/apkrelease"
+	"phone_mon/server/internal/clientrelease"
 	"phone_mon/server/internal/deviceauth"
 	"phone_mon/server/internal/model"
 	"phone_mon/server/internal/storage"
@@ -49,6 +51,7 @@ type Config struct {
 	RequireDeviceSig  bool
 	TrustedProxies    []netip.Prefix
 	APKDir            string
+	UpdatesDir        string
 	Version           string
 	Now               func() time.Time
 }
@@ -65,12 +68,20 @@ func NewHandler(cfg Config) http.Handler {
 
 	mux.HandleFunc("/healthz", handleHealthz(cfg.Store))
 
+	apkDir := strings.TrimSpace(cfg.APKDir)
+	updatesDir := strings.TrimSpace(cfg.UpdatesDir)
+	if apkDir == "" && updatesDir != "" {
+		apkDir = filepath.Join(updatesDir, "android")
+	}
+
 	// Public ingest routes intended for reverse proxy exposure behind mTLS.
 	mux.HandleFunc(prefix+"/pair", requireStore(cfg.Store, handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now)))
 	mux.HandleFunc(prefix+"/report", requireStore(cfg.Store, handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
 	mux.HandleFunc(prefix+"/ping", requireStore(cfg.Store, handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
-	mux.HandleFunc(prefix+"/app/latest", requireStore(cfg.Store, handleIngestAppLatest(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.APKDir, cfg.Now)))
-	mux.HandleFunc(prefix+"/app/download", requireStore(cfg.Store, handleIngestAppDownload(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.APKDir, cfg.Now)))
+	mux.HandleFunc(prefix+"/app/latest", requireStore(cfg.Store, handleIngestAppLatest(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, apkDir, cfg.Now)))
+	mux.HandleFunc(prefix+"/app/download", requireStore(cfg.Store, handleIngestAppDownload(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, apkDir, cfg.Now)))
+	mux.HandleFunc(prefix+"/client/{target}/latest", requireStore(cfg.Store, handleIngestClientLatest(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, updatesDir, cfg.Now)))
+	mux.HandleFunc(prefix+"/client/{target}/download/{artifact}", requireStore(cfg.Store, handleIngestClientDownload(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, updatesDir, cfg.Now)))
 
 	// Private dashboard API routes intended for LAN-only access.
 	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version))
@@ -397,6 +408,102 @@ func handleIngestAppDownload(
 		w.WriteHeader(http.StatusOK)
 		if _, err := io.Copy(w, io.LimitReader(f, rel.SizeBytes)); err != nil {
 			log.Printf("stream android update failed: %v", err)
+		}
+	}
+}
+
+func handleIngestClientLatest(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	updatesDir string,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if !authenticateIngestAppRequest(w, r, store, certHeader, requireCert, requireDeviceSig, "client_latest", now) {
+			return
+		}
+		target := strings.TrimSpace(r.PathValue("target"))
+		rel, err := clientrelease.ResolveLatest(updatesDir, target)
+		if err != nil {
+			if errors.Is(err, clientrelease.ErrInvalidTarget) {
+				writeJSONError(w, http.StatusBadRequest, "unsupported client target")
+				return
+			}
+			if errors.Is(err, clientrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no client update is available")
+				return
+			}
+			log.Printf("resolve client update (%s) failed: %v", target, err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve client update")
+			return
+		}
+		writeJSON(w, http.StatusOK, rel)
+	}
+}
+
+func handleIngestClientDownload(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	updatesDir string,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if !authenticateIngestAppRequest(w, r, store, certHeader, requireCert, requireDeviceSig, "client_download", now) {
+			return
+		}
+		target := strings.TrimSpace(r.PathValue("target"))
+		artifactName := strings.TrimSpace(r.PathValue("artifact"))
+		rel, art, err := clientrelease.ResolveArtifact(updatesDir, target, artifactName)
+		if err != nil {
+			if errors.Is(err, clientrelease.ErrInvalidTarget) || errors.Is(err, clientrelease.ErrInvalidArtifact) {
+				writeJSONError(w, http.StatusBadRequest, "unsupported client target or artifact")
+				return
+			}
+			if errors.Is(err, clientrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no client update is available")
+				return
+			}
+			log.Printf("resolve client artifact (%s/%s) failed: %v", target, artifactName, err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve client artifact")
+			return
+		}
+
+		f, err := os.Open(art.Path)
+		if err != nil {
+			log.Printf("open client artifact failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to open client artifact")
+			return
+		}
+		defer func() {
+			_ = f.Close()
+		}()
+
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+
+		w.Header().Set("Content-Type", "application/octet-stream")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+art.Filename+`"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(art.SizeBytes, 10))
+		w.Header().Set("X-PhoneMon-Client-Version", rel.Version)
+		w.Header().Set("X-PhoneMon-Artifact-SHA256", art.SHA256)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.Copy(w, io.LimitReader(f, art.SizeBytes)); err != nil {
+			log.Printf("stream client artifact failed: %v", err)
 		}
 	}
 }

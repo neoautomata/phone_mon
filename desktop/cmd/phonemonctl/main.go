@@ -14,14 +14,17 @@ import (
 	"os"
 	"os/exec"
 	"os/user"
+	"path/filepath"
 	"time"
 
 	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/crypto"
 	"phone_mon/desktop/internal/linux/bridges"
 	"phone_mon/desktop/internal/linux/daemon"
 	"phone_mon/desktop/internal/linux/tpm"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
 )
 
@@ -54,6 +57,8 @@ func main() {
 		err = runInstallBridges(args)
 	case "status":
 		err = runStatus(args)
+	case "update":
+		err = runUpdate(args)
 	case "version", "-version", "--version":
 		if len(args) > 0 {
 			err = usageError{msg: "version accepts no arguments"}
@@ -75,7 +80,7 @@ func main() {
 }
 
 func printUsage() {
-	writeStderr("Usage: phonemonctl <pair|install-bridges|status|version> [flags]\n")
+	writeStderr("Usage: phonemonctl <pair|install-bridges|status|update|version> [flags]\n")
 }
 
 func runPair(args []string) error {
@@ -261,5 +266,83 @@ func runStatus(args []string) error {
 	for _, app := range sum.AppTotals {
 		fmt.Printf("  %-28s %d min\n", app.AppLabel, app.DurationMs/60000)
 	}
+	return nil
+}
+
+func runUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	cfgPath := fs.String("config", "/etc/phonemon/config.json", "Path to PhoneMon config JSON")
+	if err := fs.Parse(args); err != nil {
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "update accepts no positional arguments"}
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config %s: %w", *cfgPath, err)
+	}
+	client, err := syncclient.New(syncclient.Options{
+		IngestURL:     cfg.IngestURL,
+		ClientCertPEM: cfg.ClientCertPEM,
+		ClientKeyPEM:  cfg.ClientKeyPEM,
+		CustomCAPEM:   cfg.CustomCAPEM,
+	})
+	if err != nil {
+		return err
+	}
+
+	var auth updater.Auth
+	var st *store.Store
+	if len(cfg.MonitoredUsers) > 0 {
+		devID := cfg.MonitoredUsers[0].DeviceID
+		var signer crypto.Signer
+		signer, err = tpm.LoadOrCreateSigner(cfg.StateDir, devID)
+		if err != nil {
+			return fmt.Errorf("load signer: %w", err)
+		}
+		st, err = store.Open(filepath.Join(cfg.StateDir, "agent.db"))
+		if err != nil {
+			return fmt.Errorf("open store: %w", err)
+		}
+		defer func() {
+			_ = st.Close()
+		}()
+		auth = updater.Auth{
+			DeviceID: devID,
+			Signer:   signer,
+			NextSeq:  st.NextSeq,
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	manifest, available, err := updater.CheckLatest(ctx, client, updater.CurrentTarget(), version.String(), auth)
+	if err != nil {
+		return err
+	}
+	if !available {
+		fmt.Printf("PhoneMon is up to date (%s).\n", version.String())
+		return nil
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	installDir := filepath.Dir(exePath)
+	if err := updater.Apply(ctx, client, manifest, installDir, auth, false); err != nil {
+		return err
+	}
+	if err := bridges.InstallAll("/"); err != nil {
+		return fmt.Errorf("install updated bridges: %w", err)
+	}
+	if _, err := exec.LookPath("systemctl"); err == nil {
+		_ = exec.Command("systemctl", "daemon-reload").Run()
+		_ = exec.Command("systemctl", "restart", "phonemon-agentd.service").Run()
+	}
+	fmt.Printf("Updated PhoneMon Linux client to %s.\n", manifest.Version)
 	return nil
 }

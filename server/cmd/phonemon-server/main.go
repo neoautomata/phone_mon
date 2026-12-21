@@ -46,6 +46,7 @@ type serverConfig struct {
 	requireDeviceSig  bool
 	trustedProxies    []netip.Prefix
 	apkDir            string
+	updatesDir        string
 }
 
 func main() {
@@ -93,6 +94,7 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	fs.BoolVar(&cfg.requireDeviceSig, "require-device-sig", requireSigDefault, "Reject report uploads that lack a valid paired device signature")
 	fs.StringVar(&rawTrustedProxies, "trusted-proxies", envOrDefault(getenv, "PHONEMON_TRUSTED_PROXIES", ""), "Comma-separated trusted proxy IP addresses or CIDRs")
 	fs.StringVar(&cfg.apkDir, "apk-dir", envOrDefault(getenv, "PHONEMON_APK_DIR", ""), "Optional directory containing Android APK updates")
+	fs.StringVar(&cfg.updatesDir, "updates-dir", envOrDefault(getenv, "PHONEMON_UPDATES_DIR", ""), "Optional root directory containing per-platform client updates")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -127,6 +129,7 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	}
 	cfg.trustedProxies = trustedProxies
 	cfg.apkDir = strings.TrimSpace(cfg.apkDir)
+	cfg.updatesDir = strings.TrimSpace(cfg.updatesDir)
 	return cfg, nil
 }
 
@@ -207,6 +210,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 		RequireDeviceSig:  cfg.requireDeviceSig,
 		TrustedProxies:    cfg.trustedProxies,
 		APKDir:            cfg.apkDir,
+		UpdatesDir:        cfg.updatesDir,
 		Version:           version.String(),
 	})
 

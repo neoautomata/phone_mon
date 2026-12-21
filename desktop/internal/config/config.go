@@ -34,6 +34,7 @@ type Config struct {
 	CustomCAPEM           string          `json:"custom_ca_pem,omitempty"`
 	ReportIntervalMinutes int             `json:"report_interval_minutes"`
 	StateDir              string          `json:"state_dir"`
+	AutoUpdateDisabled    bool            `json:"auto_update_disabled,omitempty"`
 	MonitoredUsers        []MonitoredUser `json:"monitored_users"`
 }
 

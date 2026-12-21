@@ -1672,3 +1672,87 @@ func TestIngestAppUpdateEndpoints(t *testing.T) {
 		t.Fatalf("expected 405 for POST /app/download, got %d", postUpdateRec.Code)
 	}
 }
+
+func TestIngestClientUpdateEndpoints(t *testing.T) {
+	store := openTestStore(t)
+	updatesDir := t.TempDir()
+
+	// Populate linux-amd64 and android subdirectories under updatesDir.
+	linuxDir := filepath.Join(updatesDir, "linux-amd64")
+	androidDir := filepath.Join(updatesDir, "android")
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir linux: %v", err)
+	}
+	if err := os.MkdirAll(androidDir, 0o700); err != nil {
+		t.Fatalf("mkdir android: %v", err)
+	}
+
+	agentBytes := []byte("elf-agentd-binary")
+	if err := os.WriteFile(filepath.Join(linuxDir, "phonemon-agentd"), agentBytes, 0o600); err != nil {
+		t.Fatalf("write agentd: %v", err)
+	}
+	manifest := `{"version":"2026.12.21_1000-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd"}]}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+	apkBytes := append([]byte{'P', 'K', 0x03, 0x04}, []byte("android-apk")...)
+	if err := os.WriteFile(filepath.Join(androidDir, "phonemon-2026.12.21_1000-abc1234.apk"), apkBytes, 0o600); err != nil {
+		t.Fatalf("write apk: %v", err)
+	}
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		UpdatesDir:        updatesDir,
+		Now:               func() time.Time { return time.UnixMilli(1700000600000) },
+	})
+
+	// 1. Android /app/latest resolves from <UpdatesDir>/android automatically.
+	appReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/app/latest", nil)
+	appReq.Header.Set("X-Client-Cert-CN", "kid-phone")
+	appRec := httptest.NewRecorder()
+	h.ServeHTTP(appRec, appReq)
+	if appRec.Code != http.StatusOK || !strings.Contains(appRec.Body.String(), "2026.12.21_1000-abc1234") {
+		t.Fatalf("expected 200 from UpdatesDir/android, got %d: %s", appRec.Code, appRec.Body.String())
+	}
+
+	// 2. Client /latest requires cert header (401).
+	unauthReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/client/linux-amd64/latest", nil)
+	unauthRec := httptest.NewRecorder()
+	h.ServeHTTP(unauthRec, unauthReq)
+	if unauthRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without cert header, got %d", unauthRec.Code)
+	}
+
+	// 3. Client /latest returns manifest for valid target.
+	latReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/client/linux-amd64/latest", nil)
+	latReq.Header.Set("X-Client-Cert-CN", "kid-laptop")
+	latRec := httptest.NewRecorder()
+	h.ServeHTTP(latRec, latReq)
+	if latRec.Code != http.StatusOK || !strings.Contains(latRec.Body.String(), "phonemon-agentd") {
+		t.Fatalf("expected 200 for linux-amd64 latest, got %d: %s", latRec.Code, latRec.Body.String())
+	}
+
+	// 4. Client /download streams exact bytes and headers.
+	dlReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/client/linux-amd64/download/phonemon-agentd", nil)
+	dlReq.Header.Set("X-Client-Cert-CN", "kid-laptop")
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK || !bytes.Equal(dlRec.Body.Bytes(), agentBytes) {
+		t.Fatalf("expected 200 and exact bytes for artifact download, got %d", dlRec.Code)
+	}
+	if dlRec.Header().Get("X-PhoneMon-Client-Version") != "2026.12.21_1000-abc1234" {
+		t.Fatalf("unexpected version header: %q", dlRec.Header().Get("X-PhoneMon-Client-Version"))
+	}
+
+	// 5. Invalid target or artifact returns 400.
+	badTarget := httptest.NewRequest(http.MethodGet, "/ingest/v1/client/bsd-x86/latest", nil)
+	badTarget.Header.Set("X-Client-Cert-CN", "kid-laptop")
+	badTargetRec := httptest.NewRecorder()
+	h.ServeHTTP(badTargetRec, badTarget)
+	if badTargetRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid target, got %d", badTargetRec.Code)
+	}
+}

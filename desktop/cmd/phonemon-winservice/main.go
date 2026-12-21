@@ -11,11 +11,15 @@ import (
 	"fmt"
 	"os"
 	"os/user"
+	"path/filepath"
 	"strings"
 	"time"
 
 	"phone_mon/desktop/internal/config"
+	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
+	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
 	"phone_mon/desktop/internal/win/service"
 	"phone_mon/desktop/internal/win/tpm"
@@ -58,6 +62,16 @@ func main() {
 				os.Exit(2)
 			}
 			fmt.Println(version.String())
+			return
+		case "update":
+			if err := runUpdate(os.Args[2:]); err != nil {
+				writeStderr("Error: %v\n", err)
+				var ue usageError
+				if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
+					os.Exit(2)
+				}
+				os.Exit(1)
+			}
 			return
 		}
 	}
@@ -198,5 +212,75 @@ func runPair(args []string) error {
 	}
 	fmt.Printf("Paired Windows user %s (SID %s) as device %s (key %s, hardware_backed=%v).\n",
 		usr.Username, usr.Uid, *deviceID, resp.KeyFingerprint, resp.HardwareBacked)
+	return nil
+}
+
+func runUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ContinueOnError)
+	cfgPath := fs.String("config", defaultCfgPath, "Path to PhoneMon config JSON")
+	if err := fs.Parse(args); err != nil {
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "update accepts no positional arguments"}
+	}
+
+	cfg, err := config.Load(*cfgPath)
+	if err != nil {
+		return fmt.Errorf("load config %s: %w", *cfgPath, err)
+	}
+	client, err := syncclient.New(syncclient.Options{
+		IngestURL:     cfg.IngestURL,
+		ClientCertPEM: cfg.ClientCertPEM,
+		ClientKeyPEM:  cfg.ClientKeyPEM,
+		CustomCAPEM:   cfg.CustomCAPEM,
+	})
+	if err != nil {
+		return err
+	}
+
+	var auth updater.Auth
+	if len(cfg.MonitoredUsers) > 0 {
+		devID := cfg.MonitoredUsers[0].DeviceID
+		var signer crypto.Signer
+		signer, err = tpm.LoadOrCreateSigner(cfg.StateDir, devID)
+		if err != nil {
+			return fmt.Errorf("load signer: %w", err)
+		}
+		st, err := store.Open(filepath.Join(cfg.StateDir, "agent.db"))
+		if err != nil {
+			return fmt.Errorf("open store: %w", err)
+		}
+		defer func() {
+			_ = st.Close()
+		}()
+		auth = updater.Auth{
+			DeviceID: devID,
+			Signer:   signer,
+			NextSeq:  st.NextSeq,
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
+	manifest, available, err := updater.CheckLatest(ctx, client, updater.CurrentTarget(), version.String(), auth)
+	if err != nil {
+		return err
+	}
+	if !available {
+		fmt.Printf("PhoneMon Windows service is up to date (%s).\n", version.String())
+		return nil
+	}
+
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable path: %w", err)
+	}
+	installDir := filepath.Dir(exePath)
+	if err := updater.Apply(ctx, client, manifest, installDir, auth, true); err != nil {
+		return err
+	}
+	fmt.Printf("Updated PhoneMon Windows binaries to %s. Restart PhoneMonService to load the new binary.\n", manifest.Version)
 	return nil
 }

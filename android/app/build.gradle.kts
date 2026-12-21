@@ -41,7 +41,7 @@ android {
         applicationId = "com.neoautomata.phonemon.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 1
+        versionCode = 2
         versionName = computeBuildVersion()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
@@ -51,9 +51,26 @@ android {
         buildConfig = true
     }
 
+    val keystorePath = providers.environmentVariable("PHONEMON_KEYSTORE_FILE").orNull?.trim()
+    val keystorePassword = providers.environmentVariable("PHONEMON_KEYSTORE_PASSWORD").orNull
+    val keyAlias = providers.environmentVariable("PHONEMON_KEY_ALIAS").orNull?.trim()
+    val keyPassword = providers.environmentVariable("PHONEMON_KEY_PASSWORD").orNull
+
+    signingConfigs {
+        if (!keystorePath.isNullOrEmpty() && !keystorePassword.isNullOrEmpty() && !keyAlias.isNullOrEmpty() && !keyPassword.isNullOrEmpty()) {
+            create("release") {
+                storeFile = file(keystorePath)
+                storePassword = keystorePassword
+                this.keyAlias = keyAlias
+                this.keyPassword = keyPassword
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = false
+            signingConfigs.findByName("release")?.let { signingConfig = it }
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"

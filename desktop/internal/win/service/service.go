@@ -23,6 +23,7 @@ import (
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
 	"phone_mon/desktop/internal/win/sysclock"
 	"phone_mon/desktop/internal/win/tpm"
@@ -111,6 +112,15 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
+	if exePath, exeErr := os.Executable(); exeErr == nil {
+		updater.CleanupOldBinaries(filepath.Dir(exePath))
+	}
+
+	updateRestartCh := make(chan string, 1)
+	if !cfg.AutoUpdateDisabled {
+		go runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
+	}
+
 	// Report WindowTrackerOK and MediaHelperOK as false until live helper telemetry arrives.
 	baseHealth := runner.HealthStatus{
 		SessionMonitorOK:  true,
@@ -137,6 +147,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 
 	for {
 		select {
+		case newVer := <-updateRestartCh:
+			log.Printf("PhoneMonService updated to %s; exiting for SCM restart", newVer)
+			changes <- svc.Status{State: svc.StopPending}
+			return false, 1
+
 		case <-reportTicker.C:
 			for _, u := range cfg.MonitoredUsers {
 				if !activeSessions[u.AccountID] {
@@ -279,4 +294,81 @@ func Run(cfgPath string) error {
 		return fmt.Errorf("%s must run as a Windows Service under LocalSystem", ServiceName)
 	}
 	return svc.Run(ServiceName, &Handler{CfgPath: cfgPath})
+}
+
+func runWinAutoUpdateLoop(
+	ctx context.Context,
+	cfg config.Config,
+	st *store.Store,
+	client *syncclient.Client,
+	signers map[string]crypto.Signer,
+	restartCh chan<- string,
+) {
+	check := func() bool {
+		exePath, err := os.Executable()
+		if err != nil {
+			log.Printf("PhoneMonService auto-update: resolve executable: %v", err)
+			return false
+		}
+		installDir := filepath.Dir(exePath)
+
+		var auth updater.Auth
+		if len(cfg.MonitoredUsers) > 0 {
+			devID := cfg.MonitoredUsers[0].DeviceID
+			if signer := signers[devID]; signer != nil {
+				auth = updater.Auth{
+					DeviceID: devID,
+					Signer:   signer,
+					NextSeq:  st.NextSeq,
+				}
+			}
+		}
+
+		checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+		defer cancel()
+
+		manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+		if err != nil {
+			log.Printf("PhoneMonService auto-update check failed: %v", err)
+			return false
+		}
+		if !available {
+			return false
+		}
+
+		log.Printf("PhoneMonService auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+		if err := updater.Apply(checkCtx, client, manifest, installDir, auth, true); err != nil {
+			log.Printf("PhoneMonService auto-update apply failed: %v", err)
+			return false
+		}
+		select {
+		case restartCh <- manifest.Version:
+		default:
+		}
+		return true
+	}
+
+	initialTimer := time.NewTimer(2 * time.Minute)
+	defer initialTimer.Stop()
+	select {
+	case <-ctx.Done():
+		return
+	case <-initialTimer.C:
+		if check() {
+			return
+		}
+	}
+
+	ticker := time.NewTicker(6 * time.Hour)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			if check() {
+				return
+			}
+		}
+	}
 }
