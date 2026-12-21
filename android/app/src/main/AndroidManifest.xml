@@ -40,6 +40,10 @@
             </intent-filter>
         </activity>
 
+        <activity
+            android:name=".ui.QrScannerActivity"
+            android:exported="false" />
+
         <service
             android:name=".service.PipAccessibilityService"
             android:exported="false"

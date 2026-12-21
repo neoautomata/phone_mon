@@ -4,4 +4,8 @@
     <string name="accessibility_service_label">PhoneMon PiP Detector</string>
     <string name="accessibility_service_description">PhoneMon reads only window bounds and package names to detect picture-in-picture windows. PhoneMon does not read screen text.</string>
     <string name="notification_listener_label">PhoneMon Media Monitor</string>
+    <string name="qr_default_prompt">Point the camera at the PhoneMon QR code</string>
+    <string name="qr_cancel">Cancel</string>
+    <string name="qr_camera_permission_denied">Camera permission is required to scan QR codes.</string>
+    <string name="qr_camera_unavailable">Camera is not available on this device.</string>
 </resources>

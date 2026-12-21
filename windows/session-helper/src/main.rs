@@ -9,8 +9,8 @@
 //!   Future hook target covers WinRT GSMTC media metadata, WASAPI audio peaks,
 //!   audio endpoint form factors, and NetworkOperatorTetheringManager.
 
-use serde::Serialize;
 use std::env;
+use std::fmt::Write as _;
 use std::io::{self, Write};
 #[cfg(windows)]
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -23,31 +23,87 @@ enum HelperMode {
     Media,
 }
 
-#[derive(Debug, Serialize)]
+#[derive(Debug)]
 struct HelperEvent {
-    #[serde(rename = "type")]
     event_type: &'static str,
     ts_ms: u128,
-    #[serde(skip_serializing_if = "Option::is_none")]
     mode: Option<&'static str>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     process_name: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pid: Option<u32>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     keep_above: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     fullscreen_d3d: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     secondary_desktop: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     playing: Option<bool>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     audio_output: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     media_title: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     media_artist: Option<String>,
+}
+
+fn push_json_string(out: &mut String, value: &str) {
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_str(out: &mut String, key: &str, value: Option<&str>) {
+    if let Some(v) = value {
+        out.push(',');
+        push_json_string(out, key);
+        out.push(':');
+        push_json_string(out, v);
+    }
+}
+
+fn push_opt_bool(out: &mut String, key: &str, value: Option<bool>) {
+    if let Some(v) = value {
+        out.push(',');
+        push_json_string(out, key);
+        out.push(':');
+        out.push_str(if v { "true" } else { "false" });
+    }
+}
+
+fn push_opt_u32(out: &mut String, key: &str, value: Option<u32>) {
+    if let Some(v) = value {
+        out.push(',');
+        push_json_string(out, key);
+        out.push(':');
+        let _ = write!(out, "{v}");
+    }
+}
+
+fn format_event_json(ev: &HelperEvent) -> String {
+    let mut out = String::with_capacity(128);
+    out.push_str("{\"type\":");
+    push_json_string(&mut out, ev.event_type);
+    out.push_str(",\"ts_ms\":");
+    let _ = write!(out, "{}", ev.ts_ms);
+    push_opt_str(&mut out, "mode", ev.mode);
+    push_opt_str(&mut out, "process_name", ev.process_name.as_deref());
+    push_opt_u32(&mut out, "pid", ev.pid);
+    push_opt_bool(&mut out, "keep_above", ev.keep_above);
+    push_opt_bool(&mut out, "fullscreen_d3d", ev.fullscreen_d3d);
+    push_opt_bool(&mut out, "secondary_desktop", ev.secondary_desktop);
+    push_opt_bool(&mut out, "playing", ev.playing);
+    push_opt_str(&mut out, "audio_output", ev.audio_output.as_deref());
+    push_opt_str(&mut out, "media_title", ev.media_title.as_deref());
+    push_opt_str(&mut out, "media_artist", ev.media_artist.as_deref());
+    out.push('}');
+    out
 }
 
 fn wants_version(args: &[String]) -> bool {
@@ -78,8 +134,7 @@ fn now_ms() -> u128 {
 }
 
 fn emit_event<W: Write>(writer: &mut W, ev: &HelperEvent) -> io::Result<()> {
-    let line = serde_json::to_string(ev)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let line = format_event_json(ev);
     writeln!(writer, "{line}")?;
     writer.flush()
 }
@@ -188,7 +243,40 @@ mod tests {
         };
         emit_event(&mut buf, &ev).expect("emit_event");
         let text = String::from_utf8(buf).expect("utf8");
-        assert!(text.contains("\"type\":\"keepalive\""));
-        assert!(text.ends_with('\n'));
+        assert_eq!(
+            text,
+            "{\"type\":\"keepalive\",\"ts_ms\":1700000000000,\"mode\":\"ui\"}\n"
+        );
+    }
+
+    #[test]
+    fn serializes_all_fields_and_escapes_json_strings() {
+        let ev = HelperEvent {
+            event_type: "media",
+            ts_ms: 42,
+            mode: Some("media"),
+            process_name: Some("C:\\Program Files\\App\\app.exe".to_string()),
+            pid: Some(1234),
+            keep_above: Some(true),
+            fullscreen_d3d: Some(false),
+            secondary_desktop: Some(false),
+            playing: Some(true),
+            audio_output: Some("earphones_bt".to_string()),
+            media_title: Some("Track \"A\"\nLine\t2\u{08}\u{0c}\r\u{00}\u{1f}".to_string()),
+            media_artist: Some("Artist – Café".to_string()),
+        };
+        let got = format_event_json(&ev);
+        assert_eq!(
+            got,
+            concat!(
+                "{\"type\":\"media\",\"ts_ms\":42,\"mode\":\"media\",",
+                "\"process_name\":\"C:\\\\Program Files\\\\App\\\\app.exe\",",
+                "\"pid\":1234,\"keep_above\":true,\"fullscreen_d3d\":false,",
+                "\"secondary_desktop\":false,\"playing\":true,",
+                "\"audio_output\":\"earphones_bt\",",
+                "\"media_title\":\"Track \\\"A\\\"\\nLine\\t2\\b\\f\\r\\u0000\\u001f\",",
+                "\"media_artist\":\"Artist – Café\"}"
+            )
+        );
     }
 }

@@ -27,8 +27,6 @@ import com.google.android.material.bottomnavigation.BottomNavigationView
 import com.google.android.material.button.MaterialButton
 import com.google.android.material.card.MaterialCardView
 import com.google.android.material.dialog.MaterialAlertDialogBuilder
-import com.journeyapps.barcodescanner.ScanContract
-import com.journeyapps.barcodescanner.ScanOptions
 import com.phonemon.app.BuildConfig
 import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.R
@@ -118,8 +116,8 @@ class MainActivity : AppCompatActivity() {
         if (uri != null) importCa(uri)
     }
 
-    private val scanQrLauncher = registerForActivityResult(ScanContract()) { result ->
-        val raw = result.contents ?: return@registerForActivityResult
+    private val scanQrLauncher = registerForActivityResult(QrScannerActivity.Contract()) { raw ->
+        if (raw == null) return@registerForActivityResult
         if (isSettingsLocked()) {
             txtResult.text = SETTINGS_LOCKED_MESSAGE
             return@registerForActivityResult
@@ -161,8 +159,8 @@ class MainActivity : AppCompatActivity() {
         startPairing(parsed.token)
     }
 
-    private val scanUnlockQrLauncher = registerForActivityResult(ScanContract()) { result ->
-        val raw = result.contents ?: return@registerForActivityResult
+    private val scanUnlockQrLauncher = registerForActivityResult(QrScannerActivity.Contract()) { raw ->
+        if (raw == null) return@registerForActivityResult
         val nowMs = System.currentTimeMillis()
         val verifyResult = UnlockQrVerifier.verify(
             rawQr = raw,
@@ -286,13 +284,7 @@ class MainActivity : AppCompatActivity() {
         btnResetAllState = findViewById(R.id.btnResetAllState)
 
         btnUnlockQr.setOnClickListener {
-            val options = ScanOptions().apply {
-                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt("Scan the 3-minute PhoneMon unlock QR code on the dashboard")
-                setBeepEnabled(false)
-                setOrientationLocked(false)
-            }
-            scanUnlockQrLauncher.launch(options)
+            scanUnlockQrLauncher.launch("Scan the 3-minute PhoneMon unlock QR code on the dashboard")
         }
         btnLockSettings.setOnClickListener {
             unlockedUntilElapsedMs = 0L
@@ -386,13 +378,7 @@ class MainActivity : AppCompatActivity() {
                 txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
-            val options = ScanOptions().apply {
-                setDesiredBarcodeFormats(ScanOptions.QR_CODE)
-                setPrompt("Scan the PhoneMon pairing QR code on the dashboard")
-                setBeepEnabled(false)
-                setOrientationLocked(false)
-            }
-            scanQrLauncher.launch(options)
+            scanQrLauncher.launch("Scan the PhoneMon pairing QR code on the dashboard")
         }
 
         btnPairDevice.setOnClickListener {
