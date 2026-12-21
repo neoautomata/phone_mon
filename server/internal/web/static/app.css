@@ -863,6 +863,25 @@ tr:last-child td {
   font-size: 0.74rem;
 }
 
+.download-link {
+  color: var(--color-accent, #60a5fa);
+  text-decoration: none;
+  font-weight: 600;
+}
+
+.download-link:hover,
+.download-link:focus-visible {
+  text-decoration: underline;
+}
+
+.sha-short {
+  display: block;
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.72rem;
+  color: var(--color-muted-fg);
+  margin-top: 2px;
+}
+
 @media (max-width: 640px) {
   .topbar {
     padding: 12px 14px;

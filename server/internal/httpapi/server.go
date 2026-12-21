@@ -85,6 +85,9 @@ func NewHandler(cfg Config) http.Handler {
 
 	// Private dashboard API routes intended for LAN-only access.
 	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version))
+	mux.HandleFunc("/api/v1/downloads", handleDashboardDownloads(apkDir, updatesDir))
+	mux.HandleFunc("/api/v1/downloads/android", handleDashboardDownloadAndroid(apkDir))
+	mux.HandleFunc("/api/v1/downloads/{target}/{artifact}", handleDashboardDownloadClient(updatesDir))
 	mux.HandleFunc("/api/v1/devices", requireStore(cfg.Store, handleDevices(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/rename", requireStore(cfg.Store, handleRenameDevice(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/profile", requireStore(cfg.Store, handleAssignDeviceProfile(cfg.Store)))
@@ -111,6 +114,164 @@ func handleVersion(buildVersion string) http.HandlerFunc {
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"version": trimmed})
+	}
+}
+
+type dashboardAndroidDownload struct {
+	Version     string `json:"version"`
+	Filename    string `json:"filename"`
+	SizeBytes   int64  `json:"size_bytes"`
+	SHA256      string `json:"sha256"`
+	DownloadURL string `json:"download_url"`
+}
+
+type dashboardClientArtifact struct {
+	Name        string `json:"name"`
+	Filename    string `json:"filename"`
+	SizeBytes   int64  `json:"size_bytes"`
+	SHA256      string `json:"sha256"`
+	DownloadURL string `json:"download_url"`
+}
+
+type dashboardClientRelease struct {
+	Version   string                    `json:"version"`
+	Target    string                    `json:"target"`
+	Artifacts []dashboardClientArtifact `json:"artifacts"`
+}
+
+type dashboardDownloadsResponse struct {
+	Android *dashboardAndroidDownload `json:"android,omitempty"`
+	Clients []dashboardClientRelease  `json:"clients"`
+}
+
+func handleDashboardDownloads(apkDir, updatesDir string) http.HandlerFunc {
+	targets := []string{"linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"}
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		resp := dashboardDownloadsResponse{
+			Clients: make([]dashboardClientRelease, 0, len(targets)),
+		}
+		if rel, err := apkrelease.ResolveLatest(apkDir); err == nil {
+			resp.Android = &dashboardAndroidDownload{
+				Version:     rel.Version,
+				Filename:    rel.Filename,
+				SizeBytes:   rel.SizeBytes,
+				SHA256:      rel.SHA256,
+				DownloadURL: "/api/v1/downloads/android",
+			}
+		} else if !errors.Is(err, apkrelease.ErrNotAvailable) {
+			log.Printf("dashboard list android download failed: %v", err)
+		}
+		for _, target := range targets {
+			rel, err := clientrelease.ResolveLatest(updatesDir, target)
+			if err != nil {
+				if !errors.Is(err, clientrelease.ErrNotAvailable) {
+					log.Printf("dashboard list client download (%s) failed: %v", target, err)
+				}
+				continue
+			}
+			arts := make([]dashboardClientArtifact, 0, len(rel.Artifacts))
+			for _, a := range rel.Artifacts {
+				arts = append(arts, dashboardClientArtifact{
+					Name:        a.Name,
+					Filename:    a.Filename,
+					SizeBytes:   a.SizeBytes,
+					SHA256:      a.SHA256,
+					DownloadURL: "/api/v1/downloads/" + target + "/" + a.Name,
+				})
+			}
+			resp.Clients = append(resp.Clients, dashboardClientRelease{
+				Version:   rel.Version,
+				Target:    rel.Target,
+				Artifacts: arts,
+			})
+		}
+		writeJSON(w, http.StatusOK, resp)
+	}
+}
+
+func handleDashboardDownloadAndroid(apkDir string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		rel, err := apkrelease.ResolveLatest(apkDir)
+		if err != nil {
+			if errors.Is(err, apkrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no android update is available")
+				return
+			}
+			log.Printf("dashboard resolve android download failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve android update")
+			return
+		}
+		streamFileDownload(w, rel.Path, "application/vnd.android.package-archive", rel.Filename, rel.SizeBytes, map[string]string{
+			"X-PhoneMon-APK-Version": rel.Version,
+			"X-PhoneMon-APK-SHA256":  rel.SHA256,
+		})
+	}
+}
+
+func handleDashboardDownloadClient(updatesDir string) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		target := strings.TrimSpace(r.PathValue("target"))
+		artifactName := strings.TrimSpace(r.PathValue("artifact"))
+		rel, art, err := clientrelease.ResolveArtifact(updatesDir, target, artifactName)
+		if err != nil {
+			if errors.Is(err, clientrelease.ErrInvalidTarget) || errors.Is(err, clientrelease.ErrInvalidArtifact) {
+				writeJSONError(w, http.StatusBadRequest, "unsupported client target or artifact")
+				return
+			}
+			if errors.Is(err, clientrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no client update is available")
+				return
+			}
+			log.Printf("dashboard resolve client download (%s/%s) failed: %v", target, artifactName, err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve client artifact")
+			return
+		}
+		streamFileDownload(w, art.Path, "application/octet-stream", art.Filename, art.SizeBytes, map[string]string{
+			"X-PhoneMon-Client-Version":  rel.Version,
+			"X-PhoneMon-Artifact-SHA256": art.SHA256,
+		})
+	}
+}
+
+func streamFileDownload(w http.ResponseWriter, filePath, contentType, filename string, sizeBytes int64, extraHeaders map[string]string) {
+	f, err := os.Open(filePath)
+	if err != nil {
+		log.Printf("open download file failed: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	rc := http.NewResponseController(w)
+	_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+
+	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Content-Length", strconv.FormatInt(sizeBytes, 10))
+	w.Header().Set("Cache-Control", "no-store")
+	for k, v := range extraHeaders {
+		w.Header().Set(k, v)
+	}
+	w.WriteHeader(http.StatusOK)
+	if _, err := io.Copy(w, io.LimitReader(f, sizeBytes)); err != nil {
+		log.Printf("stream download file failed: %v", err)
 	}
 }
 

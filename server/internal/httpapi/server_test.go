@@ -1755,4 +1755,31 @@ func TestIngestClientUpdateEndpoints(t *testing.T) {
 	if badTargetRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for invalid target, got %d", badTargetRec.Code)
 	}
+
+	// 6. Dashboard /api/v1/downloads lists both Android and desktop clients and serves them.
+	dashListReq := httptest.NewRequest(http.MethodGet, "/api/v1/downloads", nil)
+	dashListRec := httptest.NewRecorder()
+	h.ServeHTTP(dashListRec, dashListReq)
+	if dashListRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /api/v1/downloads, got %d: %s", dashListRec.Code, dashListRec.Body.String())
+	}
+	bodyStr := dashListRec.Body.String()
+	if !strings.Contains(bodyStr, `"/api/v1/downloads/android"`) ||
+		!strings.Contains(bodyStr, `"/api/v1/downloads/linux-amd64/phonemon-agentd"`) {
+		t.Fatalf("unexpected /api/v1/downloads response: %s", bodyStr)
+	}
+
+	dashApkReq := httptest.NewRequest(http.MethodGet, "/api/v1/downloads/android", nil)
+	dashApkRec := httptest.NewRecorder()
+	h.ServeHTTP(dashApkRec, dashApkReq)
+	if dashApkRec.Code != http.StatusOK || !bytes.Equal(dashApkRec.Body.Bytes(), apkBytes) {
+		t.Fatalf("expected 200 and exact APK bytes for /api/v1/downloads/android, got %d", dashApkRec.Code)
+	}
+
+	dashClientReq := httptest.NewRequest(http.MethodGet, "/api/v1/downloads/linux-amd64/phonemon-agentd", nil)
+	dashClientRec := httptest.NewRecorder()
+	h.ServeHTTP(dashClientRec, dashClientReq)
+	if dashClientRec.Code != http.StatusOK || !bytes.Equal(dashClientRec.Body.Bytes(), agentBytes) {
+		t.Fatalf("expected 200 and exact bytes for /api/v1/downloads/linux-amd64/phonemon-agentd, got %d", dashClientRec.Code)
+	}
 }

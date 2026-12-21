@@ -228,6 +228,7 @@ const generateUnlockBtn =
 	requireElement<HTMLButtonElement>("generateUnlockBtn");
 const pairingTokenBox = requireElement<HTMLElement>("pairingTokenBox");
 const serverVersionEl = document.getElementById("serverVersion");
+const clientDownloadsWrap = document.getElementById("clientDownloadsWrap");
 
 function requireHelpers(): PhoneMonHelpersModule {
 	if (!window.PhoneMonHelpers) {
@@ -2254,6 +2255,107 @@ setActiveView(
 	false,
 );
 
+interface DashboardAndroidDownload {
+	version: string;
+	filename: string;
+	size_bytes: number;
+	sha256: string;
+	download_url: string;
+}
+
+interface DashboardClientArtifact {
+	name: string;
+	filename: string;
+	size_bytes: number;
+	sha256: string;
+	download_url: string;
+}
+
+interface DashboardClientRelease {
+	version: string;
+	target: string;
+	artifacts: DashboardClientArtifact[];
+}
+
+interface DashboardDownloadsResponse {
+	android?: DashboardAndroidDownload;
+	clients?: DashboardClientRelease[];
+}
+
+function formatBytes(bytes: number): string {
+	if (bytes < 1024) return `${bytes} B`;
+	const kb = bytes / 1024;
+	if (kb < 1024) return `${kb.toFixed(1)} KB`;
+	return `${(kb / 1024).toFixed(1)} MB`;
+}
+
+function formatTargetLabel(target: string): string {
+	switch (target) {
+		case "linux-amd64":
+			return "Linux (amd64)";
+		case "linux-arm64":
+			return "Linux (arm64)";
+		case "windows-amd64":
+			return "Windows (amd64)";
+		case "windows-arm64":
+			return "Windows (arm64)";
+		default:
+			return target;
+	}
+}
+
+async function loadClientDownloads(): Promise<void> {
+	if (!clientDownloadsWrap) return;
+	try {
+		const res = await fetch("/api/v1/downloads");
+		if (!res.ok) {
+			clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads (HTTP ${res.status}).</div>`;
+			return;
+		}
+		const data = (await res.json()) as DashboardDownloadsResponse;
+		const rows: string[] = [];
+
+		if (data.android) {
+			const a = data.android;
+			rows.push(
+				`<tr>` +
+					`<td>Android (APK)</td>` +
+					`<td><a class="download-link" href="${escapeHtml(a.download_url)}" download="${escapeHtml(a.filename)}">${escapeHtml(a.filename)}</a>` +
+					`<span class="sha-short" title="SHA-256: ${escapeHtml(a.sha256)}">sha256: ${escapeHtml(a.sha256.slice(0, 16))}…</span></td>` +
+					`<td class="mono">${escapeHtml(a.version)}</td>` +
+					`<td class="col-dur">${escapeHtml(formatBytes(a.size_bytes))}</td>` +
+					`</tr>`,
+			);
+		}
+
+		for (const rel of data.clients ?? []) {
+			const label = formatTargetLabel(rel.target);
+			for (const art of rel.artifacts ?? []) {
+				rows.push(
+					`<tr>` +
+						`<td>${escapeHtml(label)}</td>` +
+						`<td><a class="download-link" href="${escapeHtml(art.download_url)}" download="${escapeHtml(art.filename)}">${escapeHtml(art.filename)}</a>` +
+						`<span class="sha-short" title="SHA-256: ${escapeHtml(art.sha256)}">sha256: ${escapeHtml(art.sha256.slice(0, 16))}…</span></td>` +
+						`<td class="mono">${escapeHtml(rel.version)}</td>` +
+						`<td class="col-dur">${escapeHtml(formatBytes(art.size_bytes))}</td>` +
+						`</tr>`,
+				);
+			}
+		}
+
+		if (rows.length === 0) {
+			clientDownloadsWrap.innerHTML = `<div class="empty">No client downloads are configured on this server.</div>`;
+			return;
+		}
+
+		clientDownloadsWrap.innerHTML =
+			`<table><thead><tr><th>Platform</th><th>File</th><th>Version</th><th class="col-dur">Size</th></tr></thead>` +
+			`<tbody>${rows.join("")}</tbody></table>`;
+	} catch {
+		clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads.</div>`;
+	}
+}
+
 async function loadServerVersion(): Promise<void> {
 	if (!serverVersionEl) return;
 	try {
@@ -2274,4 +2376,5 @@ refreshBtn.addEventListener("click", () => {
 });
 
 void loadServerVersion();
+void loadClientDownloads();
 void refreshDashboard();
