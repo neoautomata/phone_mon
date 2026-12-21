@@ -1,0 +1,271 @@
+// Package apkrelease discovers, validates, and hashes Android APK releases from a directory.
+package apkrelease
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+)
+
+const (
+	manifestFilename = "latest.json"
+	maxManifestBytes = 16 * 1024
+	maxAPKBytes      = 100 * 1024 * 1024
+	timeLayout       = "2006.01.02_1504"
+)
+
+// ErrNotAvailable indicates that no valid APK release exists in the configured directory.
+var ErrNotAvailable = errors.New("no android update is available")
+
+var (
+	versionPattern = regexp.MustCompile(`\d{4}\.\d{2}\.\d{2}_\d{4}(?:-[0-9a-fA-F]+)?`)
+	sha256Pattern  = regexp.MustCompile(`^[0-9a-fA-F]{64}$`)
+)
+
+// Release describes one validated APK file ready for download.
+type Release struct {
+	Version   string `json:"version"`
+	Filename  string `json:"filename"`
+	SizeBytes int64  `json:"size_bytes"`
+	SHA256    string `json:"sha256"`
+	Path      string `json:"-"`
+}
+
+type manifest struct {
+	Version  string `json:"version"`
+	Filename string `json:"filename"`
+	SHA256   string `json:"sha256,omitempty"`
+}
+
+// ResolveLatest finds the newest valid APK in apkDir.
+// When latest.json exists, ResolveLatest reads its metadata and validates the target APK.
+// Otherwise, ResolveLatest scans regular .apk files and picks the newest version.
+func ResolveLatest(apkDir string) (Release, error) {
+	dir := strings.TrimSpace(apkDir)
+	if dir == "" {
+		return Release{}, ErrNotAvailable
+	}
+
+	dirInfo, err := os.Lstat(dir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return Release{}, ErrNotAvailable
+		}
+		return Release{}, fmt.Errorf("stat apk directory: %w", err)
+	}
+	if dirInfo.Mode()&os.ModeSymlink != 0 {
+		return Release{}, errors.New("apk directory must not be a symlink")
+	}
+	if !dirInfo.IsDir() {
+		return Release{}, errors.New("apk directory path is not a directory")
+	}
+
+	manifestPath := filepath.Join(dir, manifestFilename)
+	if _, err := os.Lstat(manifestPath); err == nil {
+		return resolveFromManifest(dir, manifestPath)
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return Release{}, fmt.Errorf("stat manifest: %w", err)
+	}
+
+	return resolveFromDirectory(dir)
+}
+
+func resolveFromManifest(dir, manifestPath string) (Release, error) {
+	info, err := os.Lstat(manifestPath)
+	if err != nil {
+		return Release{}, fmt.Errorf("stat manifest: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return Release{}, errors.New("latest.json must be a regular file")
+	}
+	if info.Size() <= 0 || info.Size() > maxManifestBytes {
+		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
+	}
+
+	raw, err := os.ReadFile(manifestPath)
+	if err != nil {
+		return Release{}, fmt.Errorf("read latest.json: %w", err)
+	}
+	var m manifest
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return Release{}, fmt.Errorf("parse latest.json: %w", err)
+	}
+
+	ver := strings.TrimSpace(m.Version)
+	if ver == "" {
+		return Release{}, errors.New("latest.json version must not be empty")
+	}
+	filename, err := validateAPKFilename(m.Filename)
+	if err != nil {
+		return Release{}, fmt.Errorf("latest.json filename: %w", err)
+	}
+	expectedHash := strings.ToLower(strings.TrimSpace(m.SHA256))
+	if expectedHash != "" && !sha256Pattern.MatchString(expectedHash) {
+		return Release{}, errors.New("latest.json sha256 must be a 64-character hex digest")
+	}
+
+	apkPath := filepath.Join(dir, filename)
+	size, digest, err := inspectAPKFile(apkPath)
+	if err != nil {
+		return Release{}, err
+	}
+	if expectedHash != "" && expectedHash != digest {
+		return Release{}, errors.New("latest.json sha256 does not match the APK file")
+	}
+
+	return Release{
+		Version:   ver,
+		Filename:  filename,
+		SizeBytes: size,
+		SHA256:    digest,
+		Path:      apkPath,
+	}, nil
+}
+
+func resolveFromDirectory(dir string) (Release, error) {
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return Release{}, fmt.Errorf("read apk directory: %w", err)
+	}
+
+	type candidate struct {
+		name      string
+		path      string
+		version   string
+		timestamp string
+		modUnix   int64
+	}
+
+	var best *candidate
+	for _, entry := range entries {
+		name := entry.Name()
+		if _, err := validateAPKFilename(name); err != nil {
+			continue
+		}
+		fullPath := filepath.Join(dir, name)
+		info, err := os.Lstat(fullPath)
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			continue
+		}
+		ver := ExtractVersionFromFilename(name)
+		if ver == "" {
+			ver = info.ModTime().UTC().Format(timeLayout)
+		}
+		ts := ver
+		if len(ts) >= 15 {
+			ts = ts[:15]
+		}
+		cand := candidate{
+			name:      name,
+			path:      fullPath,
+			version:   ver,
+			timestamp: ts,
+			modUnix:   info.ModTime().UTC().UnixNano(),
+		}
+		if best == nil ||
+			cand.timestamp > best.timestamp ||
+			(cand.timestamp == best.timestamp && cand.modUnix > best.modUnix) ||
+			(cand.timestamp == best.timestamp && cand.modUnix == best.modUnix && cand.name > best.name) {
+			c := cand
+			best = &c
+		}
+	}
+
+	if best == nil {
+		return Release{}, ErrNotAvailable
+	}
+
+	size, digest, err := inspectAPKFile(best.path)
+	if err != nil {
+		return Release{}, err
+	}
+	return Release{
+		Version:   best.version,
+		Filename:  best.name,
+		SizeBytes: size,
+		SHA256:    digest,
+		Path:      best.path,
+	}, nil
+}
+
+// ExtractVersionFromFilename extracts a YYYY.MM.DD_HHMM(-<hash>) version from a filename.
+func ExtractVersionFromFilename(name string) string {
+	match := versionPattern.FindString(name)
+	if match == "" {
+		return ""
+	}
+	return strings.ToLower(match)
+}
+
+func validateAPKFilename(raw string) (string, error) {
+	name := strings.TrimSpace(raw)
+	if name == "" {
+		return "", errors.New("filename must not be empty")
+	}
+	if name != filepath.Base(name) || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		return "", errors.New("filename must be a plain basename")
+	}
+	if !strings.HasSuffix(strings.ToLower(name), ".apk") {
+		return "", errors.New("filename must end with .apk")
+	}
+	for i := 0; i < len(name); i++ {
+		c := name[i]
+		valid := (c >= 'a' && c <= 'z') ||
+			(c >= 'A' && c <= 'Z') ||
+			(c >= '0' && c <= '9') ||
+			c == '.' || c == '_' || c == '-'
+		if !valid {
+			return "", errors.New("filename contains disallowed characters")
+		}
+	}
+	return name, nil
+}
+
+func inspectAPKFile(apkPath string) (int64, string, error) {
+	info, err := os.Lstat(apkPath)
+	if err != nil {
+		return 0, "", fmt.Errorf("stat apk file: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return 0, "", errors.New("apk file must be a regular file")
+	}
+	if info.Size() < 4 || info.Size() > maxAPKBytes {
+		return 0, "", fmt.Errorf("apk file size must be between 4 and %d bytes", maxAPKBytes)
+	}
+
+	f, err := os.Open(apkPath)
+	if err != nil {
+		return 0, "", fmt.Errorf("open apk file: %w", err)
+	}
+	defer func() {
+		_ = f.Close()
+	}()
+
+	var magic [4]byte
+	if _, err := io.ReadFull(f, magic[:]); err != nil {
+		return 0, "", fmt.Errorf("read apk header: %w", err)
+	}
+	// Android APKs are ZIP archives starting with PK\x03\x04.
+	if magic != [4]byte{'P', 'K', 0x03, 0x04} {
+		return 0, "", errors.New("apk file does not have a valid ZIP header")
+	}
+
+	h := sha256.New()
+	_, _ = h.Write(magic[:])
+	n, err := io.Copy(h, io.LimitReader(f, maxAPKBytes))
+	if err != nil {
+		return 0, "", fmt.Errorf("hash apk file: %w", err)
+	}
+	totalSize := int64(len(magic)) + n
+	if totalSize > maxAPKBytes {
+		return 0, "", fmt.Errorf("apk file exceeds %d bytes", maxAPKBytes)
+	}
+	return totalSize, hex.EncodeToString(h.Sum(nil)), nil
+}

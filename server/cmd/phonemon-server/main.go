@@ -45,6 +45,7 @@ type serverConfig struct {
 	requireCertHeader bool
 	requireDeviceSig  bool
 	trustedProxies    []netip.Prefix
+	apkDir            string
 }
 
 func main() {
@@ -91,6 +92,7 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	fs.BoolVar(&cfg.requireCertHeader, "require-cert-header", requireDefault, "Reject ingest requests that omit the client certificate header")
 	fs.BoolVar(&cfg.requireDeviceSig, "require-device-sig", requireSigDefault, "Reject report uploads that lack a valid paired device signature")
 	fs.StringVar(&rawTrustedProxies, "trusted-proxies", envOrDefault(getenv, "PHONEMON_TRUSTED_PROXIES", ""), "Comma-separated trusted proxy IP addresses or CIDRs")
+	fs.StringVar(&cfg.apkDir, "apk-dir", envOrDefault(getenv, "PHONEMON_APK_DIR", ""), "Optional directory containing Android APK updates")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -124,6 +126,7 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 		return serverConfig{}, usageError{err: err}
 	}
 	cfg.trustedProxies = trustedProxies
+	cfg.apkDir = strings.TrimSpace(cfg.apkDir)
 	return cfg, nil
 }
 
@@ -203,6 +206,7 @@ func runWithReady(args []string, getenv func(string) (string, bool), sigCh <-cha
 		RequireCertHeader: cfg.requireCertHeader,
 		RequireDeviceSig:  cfg.requireDeviceSig,
 		TrustedProxies:    cfg.trustedProxies,
+		APKDir:            cfg.apkDir,
 		Version:           version.String(),
 	})
 

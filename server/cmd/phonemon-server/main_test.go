@@ -386,3 +386,25 @@ func TestParseConfigVersionFlag(t *testing.T) {
 		t.Fatalf("expected showVersion to be true")
 	}
 }
+
+func TestParseConfigAPKDir(t *testing.T) {
+	cfg, err := parseConfig(nil, mapGetenv(map[string]string{
+		"PHONEMON_APK_DIR": " /var/lib/phonemon/apks ",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with PHONEMON_APK_DIR failed: %v", err)
+	}
+	if cfg.apkDir != "/var/lib/phonemon/apks" {
+		t.Fatalf("expected apkDir /var/lib/phonemon/apks, got %q", cfg.apkDir)
+	}
+
+	cfg, err = parseConfig([]string{"-apk-dir", "/srv/apks"}, mapGetenv(map[string]string{
+		"PHONEMON_APK_DIR": "/var/lib/phonemon/apks",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with -apk-dir failed: %v", err)
+	}
+	if cfg.apkDir != "/srv/apks" {
+		t.Fatalf("expected flag to override env, got %q", cfg.apkDir)
+	}
+}

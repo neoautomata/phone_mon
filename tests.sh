@@ -79,10 +79,14 @@ if [[ ! "$VERSION_OUT" =~ ^[0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4}(-[0-9a-f]+)?$ ]
   exit 1
 fi
 
+mkdir -p "$TMP_DIR/apks"
+printf 'PK\x03\x04smoke-apk-bytes' > "$TMP_DIR/apks/phonemon-2026.12.21_0800-abc1234.apk"
+
 "$TMP_DIR/phonemon-server" \
   -listen 127.0.0.1:18991 \
   -db "$TMP_DIR/test.db" \
   -ingest-prefix /ingest/v1 \
+  -apk-dir "$TMP_DIR/apks" \
   -require-cert-header \
   -require-device-sig=false \
   >"$TMP_DIR/server.log" 2>&1 &
@@ -113,6 +117,17 @@ if [[ "$CODE" != "401" ]]; then
   echo "Error: Expected 401 without cert header, got $CODE." >&2
   exit 1
 fi
+
+# Verify app update metadata and APK download require cert header and return expected data.
+APP_UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18991/ingest/v1/app/latest)"
+if [[ "$APP_UNAUTH_CODE" != "401" ]]; then
+  echo "Error: Expected 401 for unauthenticated /app/latest, got $APP_UNAUTH_CODE." >&2
+  exit 1
+fi
+APP_LATEST_RESP="$(curl -fsS -H 'X-Client-Cert-CN: smoke-phone' http://127.0.0.1:18991/ingest/v1/app/latest)"
+grep -q '"version":"2026.12.21_0800-abc1234"' <<<"$APP_LATEST_RESP"
+curl -fsS -H 'X-Client-Cert-CN: smoke-phone' -o "$TMP_DIR/downloaded.apk" http://127.0.0.1:18991/ingest/v1/app/download
+cmp -s "$TMP_DIR/apks/phonemon-2026.12.21_0800-abc1234.apk" "$TMP_DIR/downloaded.apk"
 
 NOW_MS=$(( $(date +%s) * 1000 ))
 BASE_MS=$(( NOW_MS - 300000 ))

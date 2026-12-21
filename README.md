@@ -107,7 +107,7 @@ PhoneMon follows seven key architectural decisions:
 
 ## HTTP routes
 
-With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves fifteen routes (unsupported HTTP methods return `405`):
+With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves seventeen routes (unsupported HTTP methods return `405`):
 
 | Route                                  | Exposure               | Behavior                                                                                                                                                                                                                                                                                                                                                                     |
 | -------------------------------------- | ---------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
@@ -116,6 +116,8 @@ With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves fifteen r
 | `GET /ingest/v1/ping`                  | Public (mTLS proxy)    | Checks cert header (`400`, `401`), ownership (`403`), and replay (`409`). Paired devices must sign pings (`401` and `ping_unsigned` if unsigned). Unpaired devices can run pre-pairing checks. Records check-in at server time, flags `phone_time_ms` > 5-minute drift, returns `200`.                                                                                       |
 | `POST /ingest/v1/pair`                 | Public (mTLS proxy)    | Requires `Content-Type: application/json` (`415`). Consumes 10-minute one-time token, binds an ECDSA P-256 key, and returns `unlock_public_key_spki_b64` and `last_reported_point_ms` (`200`, `400`, `401`, `403`, `409`, `413`).                                                                                                                                            |
 | `POST /ingest/v1/report`               | Public (mTLS proxy)    | Checks signature, 5-minute drift, future data, and `EndMs < last_reported_point_ms` (`409` and `report_backdated_data`). Stores JSON batch up to 4 MiB, logs `report_backdated_start` for > 2-hour backdated starts, and persists `integrity_alerts` atomically and on authenticated `409` rejections while advancing `last_seq` (`200`, `400`, `401`, `403`, `409`, `413`). |
+| `GET /ingest/v1/app/latest`            | Public (mTLS proxy)    | Checks cert header (`400`, `401`), ownership (`403`), replay (`409`), and paired device signature (`401` if unsigned). Returns JSON metadata (`version`, `filename`, `size_bytes`, `sha256`) for the newest APK in `-apk-dir`, or `404` when none is configured.                                                                                                             |
+| `GET /ingest/v1/app/download`          | Public (mTLS proxy)    | Enforces the same mTLS and paired-device signature checks as `/app/latest`. Streams the validated APK file with `X-PhoneMon-APK-Version` and `X-PhoneMon-APK-SHA256` headers (`200`, `404`).                                                                                                                                                                                 |
 | `GET / DELETE /api/v1/devices`         | Private LAN            | Lists devices sorted by `last_seen_ms` (`200`), or deletes a device and all its stored data (`403` cross-origin, `400`, `404`).                                                                                                                                                                                                                                              |
 | `POST /api/v1/devices/rename`          | Private LAN            | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Updates `device_label` and preserves the custom name across future reports (`200`, `400`, `404`, `413`).                                                                                                                                                                                            |
 | `POST /api/v1/devices/profile`         | Private LAN            | Checks same-origin (`403`) and `Content-Type: application/json` (`415`). Assigns `device_id` to `profile_id`, or unassigns when empty (`200`, `400`, `404`, `413`).                                                                                                                                                                                                          |
@@ -172,6 +174,7 @@ CLI flags override environment variables.
 | `-require-cert-header` | `PHONEMON_REQUIRE_CERT_HEADER` | `true`             | Reject ingest requests missing the cert header (fail closed).                                                                                     |
 | `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject report uploads without a valid paired hardware signature.                                                                                  |
 | `-trusted-proxies`     | `PHONEMON_TRUSTED_PROXIES`     | Empty (opt-in)     | Comma-separated proxy IPs or CIDRs. Rejects unlisted peer IPs (`403`) and enforces `https` `Origin` or `Referer` with `X-Forwarded-Proto: https`. |
+| `-apk-dir`             | `PHONEMON_APK_DIR`             | Empty (disabled)   | Optional directory holding Android `.apk` releases (and optional `latest.json`) for in-app updates.                                               |
 | `-version`             | —                              | `false`            | Print the server build version and exit.                                                                                                          |
 | `install.sh`           | `PHONEMON_INSTALL_DIR`         | `$HOME/.local/bin` | Target directory for the `phonemon-server` binary.                                                                                                |
 
@@ -184,6 +187,15 @@ When Git metadata is unavailable, the build uses `YYYY.MM.DD_HHMM`.
 - **Windows session helper** (`phonemon-session-helper`): `build.rs` computes the version automatically during `cargo build`. Run `--version` to print the version.
 - **Android app**: `android/app/build.gradle.kts` sets `versionName` automatically at build time. The app displays the version at the bottom of the Settings screen.
 - **Web dashboard**: The server exposes the version at `GET /api/v1/version` and displays it in the footer.
+
+## In-app Android updates
+
+`phonemon-server` can serve newer Android APKs over the existing mTLS ingest path:
+
+1. Point `phonemon-server` at a directory with `-apk-dir /var/lib/phonemon/apks` (or `PHONEMON_APK_DIR`).
+1. Copy a signed `.apk` into that directory. Name the file with the build version (for example `phonemon-2026.12.21_0800-abc1234.apk`), or add a `latest.json` file with `{"version":"...","filename":"...","sha256":"..."}`.
+1. On the Android device, allow unknown app installations for PhoneMon (enable unknown sources in Family Link first on supervised devices).
+1. Open PhoneMon **Settings** > **App Update**, tap **Check for Update**, and tap **Download and Install Update**. The app verifies the SHA-256 digest before starting the local Android package installer.
 
 ## Build and sideload the Android app
 

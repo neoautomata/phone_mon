@@ -13,6 +13,7 @@ import (
 	"math"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1360,5 +1361,127 @@ func TestSignedRejectionAdvancesSequenceAndPreventsTamperFlood(t *testing.T) {
 	}
 	if len(integrityEvents) != 1 {
 		t.Fatalf("expected exactly 1 db_integrity_tampered event, got %d: %+v", len(integrityEvents), integrityEvents)
+	}
+}
+
+func TestIngestAppUpdateSignedEnforcement(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "update_sig.db"))
+	if err != nil {
+		t.Fatalf("open sqlite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	apkDir := t.TempDir()
+	apkPayload := append([]byte{'P', 'K', 0x03, 0x04}, []byte("signed-apk-bytes")...)
+	if err := os.WriteFile(filepath.Join(apkDir, "phonemon-2026.12.21_0900-deadbee.apk"), apkPayload, 0o600); err != nil {
+		t.Fatalf("write fake apk: %v", err)
+	}
+
+	nowMs := int64(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		APKDir:            apkDir,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	// Pair a device.
+	rawStart, _ := json.Marshal(map[string]string{"device_id": "kid-upd"})
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader(rawStart))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start pairing: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var startResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+		t.Fatalf("decode start pairing: %v", err)
+	}
+
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal spki: %v", err)
+	}
+	pairCanonical := deviceauth.CanonicalPairPayload("kid-upd", deviceauth.HashToken(startResp.PairingToken), nowMs, deviceauth.SHA256Hex(spki))
+	pairDigest := sha256.Sum256(pairCanonical)
+	pairSig, err := ecdsa.SignASN1(rand.Reader, priv, pairDigest[:])
+	if err != nil {
+		t.Fatalf("sign pair: %v", err)
+	}
+	pairBody, _ := json.Marshal(map[string]any{
+		"device_id":           "kid-upd",
+		"device_label":        "Kid Phone",
+		"pairing_token":       startResp.PairingToken,
+		"public_key_spki_b64": base64.StdEncoding.EncodeToString(spki),
+		"timestamp_ms":        nowMs,
+		"signature_b64":       base64.StdEncoding.EncodeToString(pairSig),
+		"hardware_backed":     true,
+	})
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", "kid-upd-cert")
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+
+	// Unsigned /app/latest from paired device must fail with 401.
+	unsignedReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/app/latest?device_id=kid-upd", nil)
+	unsignedReq.Header.Set("X-Client-Cert-CN", "kid-upd-cert")
+	unsignedRec := httptest.NewRecorder()
+	h.ServeHTTP(unsignedRec, unsignedReq)
+	if unsignedRec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unsigned /app/latest from paired device, got %d", unsignedRec.Code)
+	}
+
+	signGet := func(path string, seq uint64, certCN string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Client-Cert-CN", certCN)
+		canonical := deviceauth.CanonicalRequestPayload(http.MethodGet, req.URL.Path, "kid-upd", nowMs, seq, deviceauth.SHA256Hex(nil))
+		d := sha256.Sum256(canonical)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, d[:])
+		if err != nil {
+			t.Fatalf("sign get: %v", err)
+		}
+		req.Header.Set("X-PhoneMon-Device-Id", "kid-upd")
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(sig))
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	// Signed /app/latest succeeds (seq 1).
+	if rec := signGet("/ingest/v1/app/latest", 1, "kid-upd-cert"); rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for signed /app/latest, got %d: %s", rec.Code, rec.Body.String())
+	}
+	// Replay of seq 1 fails with 409.
+	if rec := signGet("/ingest/v1/app/latest", 1, "kid-upd-cert"); rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for replayed /app/latest, got %d", rec.Code)
+	}
+	// Wrong client cert CN fails with 403.
+	if rec := signGet("/ingest/v1/app/download", 2, "other-cert"); rec.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for cert owner mismatch, got %d", rec.Code)
+	}
+	// Signed /app/download with valid cert succeeds (seq 2).
+	dlRec := signGet("/ingest/v1/app/download", 2, "kid-upd-cert")
+	if dlRec.Code != http.StatusOK || !bytes.Equal(dlRec.Body.Bytes(), apkPayload) {
+		t.Fatalf("expected 200 and exact APK payload for signed /app/download, got %d", dlRec.Code)
 	}
 }

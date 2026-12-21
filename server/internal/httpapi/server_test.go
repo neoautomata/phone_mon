@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
+	"os"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -1576,5 +1577,98 @@ func TestVersionEndpoint(t *testing.T) {
 	h.ServeHTTP(postRec, postReq)
 	if postRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST /api/v1/version, got %d", postRec.Code)
+	}
+}
+
+func TestIngestAppUpdateEndpoints(t *testing.T) {
+	store := openTestStore(t)
+	apkDir := t.TempDir()
+	apkPayload := append([]byte{'P', 'K', 0x03, 0x04}, []byte("phonemon-apk-payload")...)
+	apkName := "phonemon-2026.12.21_0800-abc1234.apk"
+	if err := os.WriteFile(filepath.Join(apkDir, apkName), apkPayload, 0o600); err != nil {
+		t.Fatalf("write fake apk: %v", err)
+	}
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		APKDir:            apkDir,
+		Now:               func() time.Time { return time.UnixMilli(1700000600000) },
+	})
+
+	// 1. Missing client cert header returns 401.
+	req := httptest.NewRequest(http.MethodGet, "/ingest/v1/app/latest", nil)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without cert header, got %d", rec.Code)
+	}
+
+	// 2. Unpaired device with valid client cert gets latest metadata.
+	req = httptest.NewRequest(http.MethodGet, "/ingest/v1/app/latest", nil)
+	req.Header.Set("X-Client-Cert-CN", "kid-phone")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /app/latest, got %d: %s", rec.Code, rec.Body.String())
+	}
+	var meta struct {
+		Version   string `json:"version"`
+		Filename  string `json:"filename"`
+		SizeBytes int64  `json:"size_bytes"`
+		SHA256    string `json:"sha256"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &meta); err != nil {
+		t.Fatalf("decode metadata: %v", err)
+	}
+	if meta.Version != "2026.12.21_0800-abc1234" || meta.Filename != apkName || meta.SizeBytes != int64(len(apkPayload)) || len(meta.SHA256) != 64 {
+		t.Fatalf("unexpected metadata: %+v", meta)
+	}
+
+	// 3. Download streams exact APK bytes and headers.
+	dlReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/app/download", nil)
+	dlReq.Header.Set("X-Client-Cert-CN", "kid-phone")
+	dlRec := httptest.NewRecorder()
+	h.ServeHTTP(dlRec, dlReq)
+	if dlRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for /app/download, got %d: %s", dlRec.Code, dlRec.Body.String())
+	}
+	if !bytes.Equal(dlRec.Body.Bytes(), apkPayload) {
+		t.Fatalf("downloaded APK bytes mismatch")
+	}
+	if dlRec.Header().Get("Content-Type") != "application/vnd.android.package-archive" {
+		t.Fatalf("unexpected Content-Type: %q", dlRec.Header().Get("Content-Type"))
+	}
+	if dlRec.Header().Get("X-PhoneMon-APK-Version") != meta.Version {
+		t.Fatalf("unexpected X-PhoneMon-APK-Version: %q", dlRec.Header().Get("X-PhoneMon-APK-Version"))
+	}
+	if dlRec.Header().Get("X-PhoneMon-APK-SHA256") != meta.SHA256 {
+		t.Fatalf("unexpected X-PhoneMon-APK-SHA256: %q", dlRec.Header().Get("X-PhoneMon-APK-SHA256"))
+	}
+
+	// 4. Empty/unconfigured APK dir returns 404.
+	noAPKHandler := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+	})
+	nfReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/app/latest", nil)
+	nfReq.Header.Set("X-Client-Cert-CN", "kid-phone")
+	nfRec := httptest.NewRecorder()
+	noAPKHandler.ServeHTTP(nfRec, nfReq)
+	if nfRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 when apk-dir is empty, got %d", nfRec.Code)
+	}
+
+	// 5. POST is rejected with 405.
+	postUpdateReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/app/download", nil)
+	postUpdateRec := httptest.NewRecorder()
+	h.ServeHTTP(postUpdateRec, postUpdateReq)
+	if postUpdateRec.Code != http.StatusMethodNotAllowed {
+		t.Fatalf("expected 405 for POST /app/download, got %d", postUpdateRec.Code)
 	}
 }

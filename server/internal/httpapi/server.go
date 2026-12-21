@@ -16,11 +16,13 @@ import (
 	"net/http"
 	"net/netip"
 	"net/url"
+	"os"
 	"strconv"
 	"strings"
 	"time"
 
 	"phone_mon/server/internal/aggregate"
+	"phone_mon/server/internal/apkrelease"
 	"phone_mon/server/internal/deviceauth"
 	"phone_mon/server/internal/model"
 	"phone_mon/server/internal/storage"
@@ -46,6 +48,7 @@ type Config struct {
 	RequireCertHeader bool
 	RequireDeviceSig  bool
 	TrustedProxies    []netip.Prefix
+	APKDir            string
 	Version           string
 	Now               func() time.Time
 }
@@ -66,6 +69,8 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc(prefix+"/pair", requireStore(cfg.Store, handleIngestPair(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.Now)))
 	mux.HandleFunc(prefix+"/report", requireStore(cfg.Store, handleIngestReport(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
 	mux.HandleFunc(prefix+"/ping", requireStore(cfg.Store, handleIngestPing(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.Now)))
+	mux.HandleFunc(prefix+"/app/latest", requireStore(cfg.Store, handleIngestAppLatest(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.APKDir, cfg.Now)))
+	mux.HandleFunc(prefix+"/app/download", requireStore(cfg.Store, handleIngestAppDownload(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, cfg.APKDir, cfg.Now)))
 
 	// Private dashboard API routes intended for LAN-only access.
 	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version))
@@ -308,6 +313,199 @@ func handleIngestPing(
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
+}
+
+func handleIngestAppLatest(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	apkDir string,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if !authenticateIngestAppRequest(w, r, store, certHeader, requireCert, requireDeviceSig, "app_latest", now) {
+			return
+		}
+		rel, err := apkrelease.ResolveLatest(apkDir)
+		if err != nil {
+			if errors.Is(err, apkrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no android update is available")
+				return
+			}
+			log.Printf("resolve android update failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve android update")
+			return
+		}
+		writeJSON(w, http.StatusOK, rel)
+	}
+}
+
+func handleIngestAppDownload(
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	apkDir string,
+	now func() time.Time,
+) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet {
+			w.Header().Set("Allow", http.MethodGet)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+			return
+		}
+		if !authenticateIngestAppRequest(w, r, store, certHeader, requireCert, requireDeviceSig, "app_download", now) {
+			return
+		}
+		rel, err := apkrelease.ResolveLatest(apkDir)
+		if err != nil {
+			if errors.Is(err, apkrelease.ErrNotAvailable) {
+				writeJSONError(w, http.StatusNotFound, "no android update is available")
+				return
+			}
+			log.Printf("resolve android update for download failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve android update")
+			return
+		}
+
+		f, err := os.Open(rel.Path)
+		if err != nil {
+			log.Printf("open android update failed: %v", err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to open android update")
+			return
+		}
+		defer func() {
+			_ = f.Close()
+		}()
+
+		// Extend the write deadline for APK streaming without relaxing other API routes.
+		rc := http.NewResponseController(w)
+		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+
+		w.Header().Set("Content-Type", "application/vnd.android.package-archive")
+		w.Header().Set("Content-Disposition", `attachment; filename="`+rel.Filename+`"`)
+		w.Header().Set("Content-Length", strconv.FormatInt(rel.SizeBytes, 10))
+		w.Header().Set("X-PhoneMon-APK-Version", rel.Version)
+		w.Header().Set("X-PhoneMon-APK-SHA256", rel.SHA256)
+		w.Header().Set("Cache-Control", "no-store")
+		w.WriteHeader(http.StatusOK)
+		if _, err := io.Copy(w, io.LimitReader(f, rel.SizeBytes)); err != nil {
+			log.Printf("stream android update failed: %v", err)
+		}
+	}
+}
+
+func authenticateIngestAppRequest(
+	w http.ResponseWriter,
+	r *http.Request,
+	store storage.Store,
+	certHeader string,
+	requireCert bool,
+	requireDeviceSig bool,
+	endpoint string,
+	now func() time.Time,
+) bool {
+	if store == nil {
+		writeJSONError(w, http.StatusServiceUnavailable, "storage backend is unavailable")
+		return false
+	}
+	cn, errStatus, errMsg := extractClientCertCN(r, certHeader, requireCert)
+	if errStatus != 0 {
+		writeJSONError(w, errStatus, errMsg)
+		return false
+	}
+	deviceID := strings.TrimSpace(r.URL.Query().Get("device_id"))
+	if deviceID != "" && !model.ValidDeviceID(deviceID) {
+		writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+		return false
+	}
+	if status, msg := checkDuplicateAuthHeaders(r); status != 0 {
+		writeJSONError(w, status, msg)
+		return false
+	}
+
+	nowMs := now().UnixMilli()
+	hdrDeviceID := strings.TrimSpace(r.Header.Get(headerDeviceID))
+	hasAnySigHeader := len(r.Header.Values(headerDeviceID)) > 0 ||
+		len(r.Header.Values(headerTimestamp)) > 0 ||
+		len(r.Header.Values(headerSeq)) > 0 ||
+		len(r.Header.Values(headerSignature)) > 0
+
+	resolvedDeviceID := deviceID
+	if resolvedDeviceID == "" && hdrDeviceID != "" && model.ValidDeviceID(hdrDeviceID) {
+		resolvedDeviceID = hdrDeviceID
+	}
+	if resolvedDeviceID == "" && cn != "" {
+		foundID, err := store.ResolveDeviceByCertCN(r.Context(), cn)
+		if err == nil {
+			resolvedDeviceID = foundID
+		} else if !errors.Is(err, storage.ErrNotFound) {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve device")
+			return false
+		}
+	}
+
+	if hasAnySigHeader {
+		if deviceID != "" && hdrDeviceID != "" && deviceID != hdrDeviceID {
+			recordTamperBestEffort(r, store, deviceID, endpoint+"_device_mismatch", "query device_id differs from header device_id", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "signed device_id does not match query")
+			return false
+		}
+		sigDevID := hdrDeviceID
+		if sigDevID == "" {
+			sigDevID = resolvedDeviceID
+		}
+		if !model.ValidDeviceID(sigDevID) {
+			recordTamperBestEffort(r, store, auditDeviceID(resolvedDeviceID, cn), "sig_invalid_device", "signed update request omits a valid device_id", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "signed update request omits a valid device_id")
+			return false
+		}
+		seq, _, errStatus, errMsg := verifySignedRequest(r, store, sigDevID, nil, nowMs)
+		if errStatus != 0 {
+			writeJSONError(w, errStatus, errMsg)
+			return false
+		}
+		if err := store.RecordSignedServerCheckin(r.Context(), sigDevID, endpoint, cn, nowMs, seq); err != nil {
+			if errors.Is(err, storage.ErrSequenceReplay) {
+				recordTamperBestEffort(r, store, sigDevID, endpoint+"_seq_replay", "update request sequence number is not newer than last accepted sequence", nowMs)
+				writeJSONError(w, http.StatusConflict, "request sequence number repeats or decreases")
+				return false
+			}
+			if errors.Is(err, storage.ErrNotFound) {
+				recordTamperBestEffort(r, store, sigDevID, endpoint+"_unpaired", "device is not paired with a hardware key", nowMs)
+				writeJSONError(w, http.StatusUnauthorized, "device is not paired")
+				return false
+			}
+			if errors.Is(err, storage.ErrDeviceOwnerMismatch) {
+				recordTamperBestEffort(r, store, sigDevID, endpoint+"_cert_mismatch", "client cert CN does not own device_id", nowMs)
+				writeJSONError(w, http.StatusForbidden, "client certificate does not own device_id")
+				return false
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to record check-in")
+			return false
+		}
+		return true
+	}
+
+	if requireDeviceSig && resolvedDeviceID != "" {
+		_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
+		if keyErr == nil {
+			recordTamperBestEffort(r, store, resolvedDeviceID, endpoint+"_unsigned", "paired device sent unsigned update request", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "paired device requires a signed request")
+			return false
+		}
+		if !errors.Is(keyErr, storage.ErrNotFound) {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load device key")
+			return false
+		}
+	}
+	return true
 }
 
 func auditDeviceID(deviceID, cn string) string {

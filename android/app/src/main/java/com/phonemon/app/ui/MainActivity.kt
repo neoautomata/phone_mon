@@ -5,6 +5,7 @@ import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.SystemClock
 import android.provider.Settings
@@ -18,6 +19,7 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,10 +40,12 @@ import com.phonemon.app.security.UnlockQrVerifier
 import com.phonemon.app.service.PermissionHelper
 import com.phonemon.app.storage.AppConfig
 import com.phonemon.app.storage.ConfigValidator
+import com.phonemon.app.sync.AppUpdater
 import com.phonemon.app.sync.SyncProtocol
 import com.phonemon.app.sync.SyncRunner
 import com.phonemon.app.sync.SyncScheduler
 import java.io.ByteArrayOutputStream
+import java.io.File
 import java.io.IOException
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -94,11 +98,16 @@ class MainActivity : AppCompatActivity() {
     private lateinit var btnPairDevice: MaterialButton
     private lateinit var btnTestConnection: MaterialButton
     private lateinit var btnSyncNow: MaterialButton
+    private lateinit var txtUpdateStatus: TextView
+    private lateinit var btnCheckUpdate: MaterialButton
+    private lateinit var btnDownloadInstallUpdate: MaterialButton
     private lateinit var btnClearLocalData: MaterialButton
     private lateinit var btnResetAllState: MaterialButton
 
     private var unlockedUntilElapsedMs: Long = 0L
     private var networkBusy: Boolean = false
+    private var availableUpdate: AppUpdater.UpdateMetadata? = null
+    private var downloadedApkFile: File? = null
     private var selectedDayOffset: Int = 0 // 0 = Today, -6 = 6 days ago (7 days total)
 
     private val pickP12 = registerForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
@@ -270,6 +279,9 @@ class MainActivity : AppCompatActivity() {
         btnPairDevice = findViewById(R.id.btnPairDevice)
         btnTestConnection = findViewById(R.id.btnTestConnection)
         btnSyncNow = findViewById(R.id.btnSyncNow)
+        txtUpdateStatus = findViewById(R.id.txtUpdateStatus)
+        btnCheckUpdate = findViewById(R.id.btnCheckUpdate)
+        btnDownloadInstallUpdate = findViewById(R.id.btnDownloadInstallUpdate)
         btnClearLocalData = findViewById(R.id.btnClearLocalData)
         btnResetAllState = findViewById(R.id.btnResetAllState)
 
@@ -414,6 +426,14 @@ class MainActivity : AppCompatActivity() {
                     refreshStatus()
                 }
             }
+        }
+
+        btnCheckUpdate.setOnClickListener {
+            checkForAppUpdate()
+        }
+
+        btnDownloadInstallUpdate.setOnClickListener {
+            downloadAndInstallAppUpdate()
         }
 
         btnClearLocalData.setOnClickListener {
@@ -614,6 +634,8 @@ class MainActivity : AppCompatActivity() {
         btnPairDevice.isEnabled = editable && !networkBusy
         btnTestConnection.isEnabled = !networkBusy
         btnSyncNow.isEnabled = !networkBusy
+        btnCheckUpdate.isEnabled = !networkBusy
+        btnDownloadInstallUpdate.isEnabled = !networkBusy
         btnClearLocalData.isEnabled = editable && !networkBusy
         btnResetAllState.isEnabled = editable && !networkBusy
     }
@@ -750,6 +772,108 @@ class MainActivity : AppCompatActivity() {
                 applyLockUiState()
                 refreshStatus()
             }
+        }
+    }
+
+    private fun checkForAppUpdate() {
+        setNetworkButtonsEnabled(false)
+        txtUpdateStatus.text = "Checking server for updates..."
+        val appContext = applicationContext
+        ioExecutor.execute {
+            val result = AppUpdater.checkForUpdate(appContext)
+            runIfActive {
+                when (result) {
+                    is AppUpdater.CheckResult.UpdateAvailable -> {
+                        availableUpdate = result.metadata
+                        val cached = AppUpdater.getDownloadedApk(appContext)
+                        val alreadyCached = cached != null && AppUpdater.verifyFileSha256(cached, result.metadata.sha256)
+                        downloadedApkFile = if (alreadyCached) cached else null
+                        val sizeText = AppUpdater.formatSize(result.metadata.sizeBytes)
+                        txtUpdateStatus.text = "Update available: ${result.metadata.version} ($sizeText)."
+                        btnDownloadInstallUpdate.text = if (alreadyCached) {
+                            "Install Downloaded Update"
+                        } else {
+                            "Download and Install Update"
+                        }
+                        btnDownloadInstallUpdate.visibility = View.VISIBLE
+                    }
+                    is AppUpdater.CheckResult.UpToDate -> {
+                        availableUpdate = null
+                        downloadedApkFile = null
+                        txtUpdateStatus.text = "PhoneMon is up to date (${result.currentVersion})."
+                        btnDownloadInstallUpdate.visibility = View.GONE
+                    }
+                    is AppUpdater.CheckResult.Unavailable -> {
+                        availableUpdate = null
+                        downloadedApkFile = null
+                        txtUpdateStatus.text = result.message
+                        btnDownloadInstallUpdate.visibility = View.GONE
+                    }
+                    is AppUpdater.CheckResult.Error -> {
+                        txtUpdateStatus.text = result.message
+                    }
+                }
+                setNetworkButtonsEnabled(true)
+            }
+        }
+    }
+
+    private fun downloadAndInstallAppUpdate() {
+        val meta = availableUpdate
+        if (meta == null) {
+            txtUpdateStatus.text = "Check for an update before downloading."
+            return
+        }
+        val existing = downloadedApkFile
+        if (existing != null && AppUpdater.verifyFileSha256(existing, meta.sha256)) {
+            launchApkInstaller(existing)
+            return
+        }
+
+        setNetworkButtonsEnabled(false)
+        txtUpdateStatus.text = "Downloading ${meta.version} (${AppUpdater.formatSize(meta.sizeBytes)})..."
+        val appContext = applicationContext
+        ioExecutor.execute {
+            val res = AppUpdater.downloadUpdate(appContext, meta)
+            runIfActive {
+                setNetworkButtonsEnabled(true)
+                when (res) {
+                    is AppUpdater.DownloadResult.Success -> {
+                        downloadedApkFile = res.apkFile
+                        btnDownloadInstallUpdate.text = "Install Downloaded Update"
+                        txtUpdateStatus.text = "Verified ${res.metadata.version}. Starting local installer..."
+                        launchApkInstaller(res.apkFile)
+                    }
+                    is AppUpdater.DownloadResult.Error -> {
+                        txtUpdateStatus.text = res.message
+                    }
+                }
+            }
+        }
+    }
+
+    private fun launchApkInstaller(apkFile: File) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            txtUpdateStatus.text =
+                "Allow unknown apps for PhoneMon (enable in Family Link if managed), then tap Install Downloaded Update."
+            openSettings(
+                Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
+                "Allow unknown apps for PhoneMon in Android Settings, then tap Install Downloaded Update."
+            )
+            return
+        }
+        try {
+            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+            val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(apkUri, "application/vnd.android.package-archive")
+                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            startActivity(installIntent)
+        } catch (e: Exception) {
+            txtUpdateStatus.text = SyncProtocol.truncateStatus(
+                "Cannot open local installer: ${e.message ?: e.javaClass.simpleName}"
+            )
         }
     }
 
