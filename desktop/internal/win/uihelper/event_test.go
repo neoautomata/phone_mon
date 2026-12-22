@@ -103,3 +103,34 @@ func TestApplyEventAndJSONRoundtrip(t *testing.T) {
 		t.Fatalf("unexpected PipSessions: %+v", snap.PipSessions)
 	}
 }
+
+func TestApplyEventIdlePausesAndResumesScreen(t *testing.T) {
+	const sid = "S-1-5-21-1001"
+	const devID = "pc-win-kid"
+	eng := tracker.NewEngine(map[string]string{sid: devID})
+
+	t0 := int64(1_700_000_000_000)
+	ApplyEvent(sid, Event{
+		Type:    "focus",
+		TSMs:    t0,
+		ExePath: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		IdleMs:  1000,
+	}, eng, t0)
+
+	// Crossing IdleThresholdMs closes screen_on and foreground.
+	ApplyEvent(sid, Event{
+		Type:   "focus",
+		TSMs:   t0 + 60_000,
+		IdleMs: IdleThresholdMs,
+	}, eng, t0+60_000)
+
+	snap := eng.FlushAndChunk(devID, t0+120_000)
+	if len(snap.AppSessions) != 2 {
+		t.Fatalf("expected 2 closed sessions (screen_on + Chrome) on idle, got %+v", snap.AppSessions)
+	}
+	for _, s := range snap.AppSessions {
+		if s.EndMs != t0+60_000 {
+			t.Fatalf("expected session to end at idle transition %d, got %d", t0+60_000, s.EndMs)
+		}
+	}
+}

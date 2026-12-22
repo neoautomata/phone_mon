@@ -30,6 +30,10 @@ var (
 	procGetWindowTextW        = user32.NewProc("GetWindowTextW")
 	procMonitorFromWindow     = user32.NewProc("MonitorFromWindow")
 	procGetMonitorInfoW       = user32.NewProc("GetMonitorInfoW")
+	procGetLastInputInfo      = user32.NewProc("GetLastInputInfo")
+
+	kernel32         = windows.NewLazySystemDLL("kernel32.dll")
+	procGetTickCount = kernel32.NewProc("GetTickCount")
 
 	dwmapi                    = windows.NewLazySystemDLL("dwmapi.dll")
 	procDwmGetWindowAttribute = dwmapi.NewProc("DwmGetWindowAttribute")
@@ -57,6 +61,11 @@ type monitorInfo struct {
 	Flags   uint32
 }
 
+type lastInputInfo struct {
+	Size uint32
+	Time uint32
+}
+
 // Run polls the interactive Windows session for foreground application and PiP window changes
 // and writes newline-delimited JSON Event records to w until ctx is canceled.
 func Run(ctx context.Context, w io.Writer) error {
@@ -64,6 +73,7 @@ func Run(ctx context.Context, w io.Writer) error {
 
 	var lastAppID string
 	var lastPipID string
+	var lastIdle bool
 	lastEmit := time.Time{}
 
 	emit := func(ev Event) error {
@@ -88,10 +98,12 @@ func Run(ctx context.Context, w io.Writer) error {
 			return nil
 		case now := <-ticker.C:
 			ev := sampleSession(now.UnixMilli())
-			changed := ev.AppID != lastAppID || ev.PipAppID != lastPipID
+			isIdle := ev.IdleMs >= IdleThresholdMs
+			changed := ev.AppID != lastAppID || ev.PipAppID != lastPipID || isIdle != lastIdle
 			if changed {
 				lastAppID = ev.AppID
 				lastPipID = ev.PipAppID
+				lastIdle = isIdle
 				if err := emit(ev); err != nil {
 					return err
 				}
@@ -108,8 +120,12 @@ func Run(ctx context.Context, w io.Writer) error {
 
 func sampleSession(nowMs int64) Event {
 	ev := Event{
-		Type: "focus",
-		TSMs: nowMs,
+		Type:   "focus",
+		TSMs:   nowMs,
+		IdleMs: sessionIdleMs(),
+	}
+	if ev.IdleMs >= IdleThresholdMs {
+		return ev
 	}
 
 	hwnd, _, _ := procGetForegroundWindow.Call()
@@ -277,4 +293,16 @@ func windowTitle(hwnd uintptr) string {
 		return ""
 	}
 	return windows.UTF16ToString(buf[:n])
+}
+
+func sessionIdleMs() int64 {
+	var lii lastInputInfo
+	lii.Size = uint32(unsafe.Sizeof(lii))
+	ok, _, _ := procGetLastInputInfo.Call(uintptr(unsafe.Pointer(&lii)))
+	if ok == 0 {
+		return 0
+	}
+	nowTick, _, _ := procGetTickCount.Call()
+	// Unsigned 32-bit subtraction handles the 49.7-day GetTickCount wraparound safely.
+	return int64(uint32(nowTick) - lii.Time)
 }

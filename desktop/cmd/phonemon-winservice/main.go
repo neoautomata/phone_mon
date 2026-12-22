@@ -21,6 +21,8 @@ import (
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
+	"phone_mon/desktop/internal/win/ipc"
+	"phone_mon/desktop/internal/win/mediahelper"
 	"phone_mon/desktop/internal/win/service"
 	"phone_mon/desktop/internal/win/tpm"
 	"phone_mon/desktop/internal/win/uihelper"
@@ -80,6 +82,26 @@ func main() {
 				os.Exit(2)
 			}
 			if err := uihelper.Run(context.Background(), os.Stdout); err != nil {
+				writeStderr("Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "media-helper":
+			if len(os.Args) > 2 {
+				writeStderr("Error: media-helper accepts no arguments.\n")
+				os.Exit(2)
+			}
+			if err := mediahelper.Run(context.Background(), os.Stdout); err != nil {
+				writeStderr("Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "status":
+			if len(os.Args) > 2 {
+				writeStderr("Error: status accepts no arguments.\n")
+				os.Exit(2)
+			}
+			if err := runStatus(); err != nil {
 				writeStderr("Error: %v\n", err)
 				os.Exit(1)
 			}
@@ -293,5 +315,18 @@ func runUpdate(args []string) error {
 		return err
 	}
 	fmt.Printf("Updated PhoneMon Windows binaries to %s. Restart PhoneMonService to load the new binary.\n", manifest.Version)
+	return nil
+}
+
+func runStatus() error {
+	sum, err := ipc.QueryActivity()
+	if err != nil {
+		return err
+	}
+	fmt.Printf("Device: %s\n", sum.DeviceID)
+	fmt.Printf("Last 7 days screen time: %dm\n", sum.TotalScreenOnMs/60_000)
+	for _, app := range sum.AppTotals {
+		fmt.Printf("  %-24s %dm\n", app.AppLabel, app.DurationMs/60_000)
+	}
 	return nil
 }

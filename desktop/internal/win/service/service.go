@@ -25,6 +25,9 @@ import (
 	"phone_mon/desktop/internal/tracker"
 	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
+	"phone_mon/desktop/internal/win/eventlog"
+	"phone_mon/desktop/internal/win/ipc"
+	"phone_mon/desktop/internal/win/netwatch"
 	"phone_mon/desktop/internal/win/sysclock"
 	"phone_mon/desktop/internal/win/tpm"
 )
@@ -121,26 +124,39 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		go runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
 	}
 
-	// Report MediaHelperOK as false until live WinRT GSMTC media telemetry is added.
+	sup := newSessionSupervisor(eng, clk)
+	defer sup.StopAll()
+
 	healthForUser := func(accountID string) runner.HealthStatus {
+		nowMs := clk.WallNowMs()
 		return runner.HealthStatus{
 			SessionMonitorOK:  true,
-			MediaHelperOK:     false,
-			WindowTrackerOK:   false,
+			MediaHelperOK:     sup.IsMediaHelperHealthy(accountID, nowMs),
+			WindowTrackerOK:   sup.IsWindowTrackerHealthy(accountID, nowMs),
 			ServiceWatchdogOK: true,
 		}
 	}
 
-	sup := newSessionSupervisor(eng, clk)
-	defer sup.StopAll()
-
-	healthForUser = func(accountID string) runner.HealthStatus {
-		return runner.HealthStatus{
-			SessionMonitorOK:  true,
-			MediaHelperOK:     false,
-			WindowTrackerOK:   sup.IsWindowTrackerHealthy(accountID, clk.WallNowMs()),
-			ServiceWatchdogOK: true,
+	// Serve read-only 7-day activity summaries over a SID-authenticated Named Pipe.
+	go func() {
+		if pipeErr := ipc.ServeActivityPipe(ctx, func(qCtx context.Context, sidStr string) (store.LocalActivitySummary, bool, error) {
+			u, ok := cfg.FindByAccountID(sidStr)
+			if !ok {
+				return store.LocalActivitySummary{}, false, nil
+			}
+			sum, err := st.QueryLocalActivity7d(qCtx, u.DeviceID, clk.WallNowMs())
+			if err != nil {
+				return store.LocalActivitySummary{}, false, err
+			}
+			return sum, true, nil
+		}); pipeErr != nil && ctx.Err() == nil {
+			log.Printf("PhoneMonService activity pipe failed: %v", pipeErr)
 		}
+	}()
+
+	allowedSIDs := make(map[string]bool, len(cfg.MonitoredUsers))
+	for _, u := range cfg.MonitoredUsers {
+		allowedSIDs[u.AccountID] = true
 	}
 
 	// Track active monitored sessions and discover any already-logged-in monitored users at startup.
@@ -170,10 +186,35 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	reportTicker := time.NewTicker(time.Duration(cfg.ReportIntervalMinutes) * time.Minute)
 	defer reportTicker.Stop()
 
+	auditTicker := time.NewTicker(30 * time.Second)
+	defer auditTicker.Stop()
+	last4616PollMs := clk.WallNowMs()
+
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
 
 	for {
 		select {
+		case <-auditTicker.C:
+			nowMs := clk.WallNowMs()
+			netSnap := netwatch.Poll()
+			for _, u := range cfg.MonitoredUsers {
+				if !activeSessions[u.AccountID] {
+					continue
+				}
+				eng.SetHotspot(u.AccountID, netSnap.HotspotActive, netSnap.HotspotSource, nowMs)
+				for _, alert := range netSnap.VPNAlerts {
+					sup.RecordAlert(u.DeviceID, alert)
+				}
+			}
+			if alerts := eventlog.Poll4616(last4616PollMs, allowedSIDs); len(alerts) > 0 {
+				for _, u := range cfg.MonitoredUsers {
+					for _, alert := range alerts {
+						sup.RecordAlert(u.DeviceID, alert)
+					}
+				}
+			}
+			last4616PollMs = nowMs
+
 		case newVer := <-updateRestartCh:
 			log.Printf("PhoneMonService updated to %s; exiting for SCM restart", newVer)
 			changes <- svc.Status{State: svc.StopPending}
@@ -276,9 +317,11 @@ func handleSessionChange(
 	switch c.EventType {
 	case wtsSessionLogon, wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
 		activeSessions[accountID] = true
+		sup.SetSessionLocked(accountID, false)
 		eng.SetScreenActive(accountID, true, nowMs)
 		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
 	case wtsSessionLock, wtsConsoleDisconnect, wtsRemoteDisconnect:
+		sup.SetSessionLocked(accountID, true)
 		eng.SetScreenActive(accountID, false, nowMs)
 	case wtsSessionLogoff:
 		sup.StopSession(sessionID)

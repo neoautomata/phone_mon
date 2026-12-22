@@ -11,6 +11,9 @@ import (
 	"phone_mon/desktop/internal/win/classify"
 )
 
+// IdleThresholdMs marks a Windows session idle after 5 minutes without keyboard or mouse input.
+const IdleThresholdMs int64 = 5 * 60 * 1000
+
 // Event is one newline-delimited JSON message emitted by `phonemon-winservice.exe ui-helper`.
 type Event struct {
 	Type     string `json:"type"` // "focus" or "keepalive"
@@ -21,6 +24,7 @@ type Event struct {
 	PID      uint32 `json:"pid,omitempty"`
 	PipAppID string `json:"pip_app_id,omitempty"`
 	PipLabel string `json:"pip_label,omitempty"`
+	IdleMs   int64  `json:"idle_ms,omitempty"`
 }
 
 var knownAppLabels = map[string]string{
@@ -133,6 +137,12 @@ func ApplyEvent(accountID string, ev Event, eng *tracker.Engine, nowMs int64) st
 	if ev.Type != "focus" {
 		return ""
 	}
+	if ev.IdleMs >= IdleThresholdMs {
+		eng.SetScreenActive(accountID, false, nowMs)
+		return ""
+	}
+	eng.SetScreenActive(accountID, true, nowMs)
+
 	appID := strings.TrimSpace(ev.AppID)
 	appLabel := strings.TrimSpace(ev.AppLabel)
 	if appID == "" && ev.ExePath != "" {

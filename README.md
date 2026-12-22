@@ -19,8 +19,8 @@ flowchart LR
 PhoneMon runs four components:
 
 1. **Android app (`android/`, `com.neoautomata.phonemon.app`)**: Collects usage events, PiP window overlays, hotspot intervals, and locked media playback into local SQLite storage. It sends signed JSON batches over HTTPS with a PKCS#12 client certificate.
-1. **Linux root agent (`desktop/`, `install-linux.sh`)**: Runs as a `root` systemd daemon (`phonemon-agentd`) and monitors only allowlisted Linux UIDs. It embeds GNOME 46–49+ Wayland, KDE Plasma 6, X11, and PipeWire monitoring. It currently signs batches with a `root`-owned `0600` software ECDSA P-256 key (`hardware_backed=false`).
-1. **Windows SYSTEM service (`desktop/`, `windows/`)**: Runs as `NT AUTHORITY\SYSTEM` (`PhoneMonService`) on Windows 10 and 11 (x64 and ARM64, Home and Pro). It gates telemetry on active allowlisted WTS user SIDs. It pairs with the Rust keepalive helper scaffold (`windows/session-helper/`) and uses a `SYSTEM`-protected `0600` software key.
+1. **Linux root agent (`desktop/`, `install-linux.sh`)**: Runs as a `root` systemd daemon (`phonemon-agentd`) and monitors only allowlisted Linux UIDs. It embeds GNOME 46–49+ Wayland, KDE Plasma 6, X11, and PipeWire monitoring. It uses TPM 2.0 (`/dev/tpmrm0`) ECDSA P-256 keys when available and falls back to a `root`-owned `0600` software key on any TPM error.
+1. **Windows SYSTEM service (`desktop/`, `windows/`)**: Runs as `NT AUTHORITY\SYSTEM` (`PhoneMonService`) on Windows 10 and 11 (x64 and ARM64, Home and Pro). It gates telemetry on active allowlisted WTS user SIDs, runs built-in per-session UI and media helpers, monitors hotspot/VPN/Event 4616, and serves read-only 7-day `status` over a SID-authenticated Named Pipe. It uses Windows TPM 2.0 CNG keys when available and falls back to a `SYSTEM`-protected `0600` software key on any TPM error.
 1. **Go server (`server/`)**: Stores batches in SQLite and serves an embedded web dashboard. It separates public report ingestion (`/ingest/v1/`) from the private dashboard (`/` and `/api/v1/`).
 
 ### Detection methods and local UI
@@ -315,8 +315,7 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 - Configure an explicit allowlist of monitored non-admin child accounts (numeric UIDs on Linux, SIDs on Windows).
 - Unlisted parent and administrator accounts remain unmonitored and produce zero telemetry.
 - Assign one `device_id` per monitored user per OS (for example, `familypc-linux-alex` and `familypc-win-alex`) and group them under the child's dashboard profile.
-- Linux and Windows agents currently use `root`-owned or `SYSTEM`-owned `0600` software ECDSA P-256 keys (`hardware_backed=false`).
-- `desktop/internal/crypto` implements raw `(R,S)` and IEEE P1363 ASN.1 DER encoding ready for TPM 2.0 and Windows CNG hardware keys.
+- Linux and Windows agents use TPM 2.0 ECDSA P-256 keys (`/dev/tpmrm0` on Linux, Windows CNG `Microsoft Platform Crypto Provider` on Windows) for new pairings when available. Both fall back automatically to `root`-owned or `SYSTEM`-owned `0600` software keys on any TPM error and preserve existing software keys.
 - Desktop agents require PEM client certificates (`client_cert_pem` and `client_key_pem`). Convert `.p12` bundles with `openssl pkcs12` because desktop config rejects `client_cert_p12`.
 
 ### Desktop lifecycle and BIOS clock tamper auditing
@@ -404,7 +403,7 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
 Runtime prerequisites: Windows 10 or 11 (`x64` or `ARM64`, Home or Pro) and an elevated Administrator PowerShell prompt.
 Build prerequisites (when building from source): Go 1.26 or newer. Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) to build `phonemon-session-helper.exe`.
 
-`PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. It spawns its built-in `phonemon-winservice.exe ui-helper` inside each active monitored session (as `SYSTEM` in Session N) for live foreground app and PiP tracking (`WindowTrackerOK: true`). Currently, `MediaHelperOK` stays `false` until future builds add live WinRT GSMTC media tracking.
+`PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. It spawns its built-in `phonemon-winservice.exe ui-helper` (as `SYSTEM` in Session N) for foreground app, PiP, and 5-minute idle tracking (`WindowTrackerOK: true`), plus `phonemon-winservice.exe media-helper` (under the user token) for WinRT GSMTC media and audio output tracking (`MediaHelperOK: true`). It also polls Mobile Hotspot/USB tethering, VPN adapters, and Security Event ID `4616`, and serves read-only 7-day activity for `phonemon-winservice.exe status`.
 
 1. Place your unencrypted PEM client certificate (`client.crt`) and private key (`client.key`) in `C:\ProgramData\PhoneMon\`. Do not pack them into a `.p12` file. If your private key has a passphrase, decrypt it first with `openssl pkey -in <key> -out client.key`. If you only have a `.p12` bundle, extract PEM files with `openssl pkcs12`. Delete temporary copies from your Downloads folder afterward.
 
