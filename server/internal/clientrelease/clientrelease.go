@@ -45,12 +45,19 @@ type Release struct {
 	Version   string     `json:"version"`
 	Target    string     `json:"target"`
 	Artifacts []Artifact `json:"artifacts"`
+	Bundle    *Artifact  `json:"-"`
 }
 
 type manifestFile struct {
 	Version   string             `json:"version"`
 	Target    string             `json:"target,omitempty"`
 	Artifacts []manifestArtifact `json:"artifacts"`
+	Bundle    *manifestBundle    `json:"bundle,omitempty"`
+}
+
+type manifestBundle struct {
+	Filename string `json:"filename"`
+	SHA256   string `json:"sha256,omitempty"`
 }
 
 type manifestArtifact struct {
@@ -180,11 +187,69 @@ func ResolveLatest(updatesDir, target string) (Release, error) {
 		})
 	}
 
+	var bundle *Artifact
+	if m.Bundle != nil {
+		filename, err := validatePlainFilename(m.Bundle.Filename)
+		if err != nil {
+			return Release{}, fmt.Errorf("bundle filename: %w", err)
+		}
+		if !validBundleExtension(target, filename) {
+			return Release{}, fmt.Errorf("bundle filename %q has unsupported extension for target %s", filename, target)
+		}
+		expectedHash := strings.ToLower(strings.TrimSpace(m.Bundle.SHA256))
+		if expectedHash != "" && !sha256Pattern.MatchString(expectedHash) {
+			return Release{}, errors.New("bundle sha256 must be a 64-character hex digest")
+		}
+		bundlePath := filepath.Join(targetDir, filename)
+		size, digest, err := inspectArtifactFile(bundlePath)
+		if err != nil {
+			return Release{}, fmt.Errorf("bundle: %w", err)
+		}
+		if expectedHash != "" && expectedHash != digest {
+			return Release{}, errors.New("bundle sha256 does not match file")
+		}
+		bundle = &Artifact{
+			Name:      "bundle",
+			Filename:  filename,
+			SizeBytes: size,
+			SHA256:    digest,
+			Path:      bundlePath,
+		}
+	}
+
 	return Release{
 		Version:   ver,
 		Target:    target,
 		Artifacts: artifacts,
+		Bundle:    bundle,
 	}, nil
+}
+
+// ResolveBundle returns the validated install bundle archive for target, if present.
+func ResolveBundle(updatesDir, target string) (Release, Artifact, error) {
+	if !ValidTarget(target) {
+		return Release{}, Artifact{}, ErrInvalidTarget
+	}
+	rel, err := ResolveLatest(updatesDir, target)
+	if err != nil {
+		return Release{}, Artifact{}, err
+	}
+	if rel.Bundle == nil {
+		return Release{}, Artifact{}, ErrNotAvailable
+	}
+	return rel, *rel.Bundle, nil
+}
+
+func validBundleExtension(target, filename string) bool {
+	lower := strings.ToLower(filename)
+	switch target {
+	case "linux-amd64", "linux-arm64":
+		return strings.HasSuffix(lower, ".tar.gz")
+	case "windows-amd64", "windows-arm64":
+		return strings.HasSuffix(lower, ".zip")
+	default:
+		return false
+	}
 }
 
 // ResolveArtifact finds one validated artifact within the latest release for target.

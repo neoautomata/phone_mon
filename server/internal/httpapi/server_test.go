@@ -1691,7 +1691,11 @@ func TestIngestClientUpdateEndpoints(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(linuxDir, "phonemon-agentd"), agentBytes, 0o600); err != nil {
 		t.Fatalf("write agentd: %v", err)
 	}
-	manifest := `{"version":"2026.12.21_1000-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd"}]}`
+	bundleBytes := []byte("tar-gz-bundle-bytes")
+	if err := os.WriteFile(filepath.Join(linuxDir, "phonemon-linux-amd64-2026.12.21_1000-abc1234.tar.gz"), bundleBytes, 0o600); err != nil {
+		t.Fatalf("write bundle: %v", err)
+	}
+	manifest := `{"version":"2026.12.21_1000-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd"}],"bundle":{"filename":"phonemon-linux-amd64-2026.12.21_1000-abc1234.tar.gz"}}`
 	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
 		t.Fatalf("write manifest: %v", err)
 	}
@@ -1781,6 +1785,16 @@ func TestIngestClientUpdateEndpoints(t *testing.T) {
 	h.ServeHTTP(dashClientRec, dashClientReq)
 	if dashClientRec.Code != http.StatusOK || !bytes.Equal(dashClientRec.Body.Bytes(), agentBytes) {
 		t.Fatalf("expected 200 and exact bytes for /api/v1/downloads/linux-amd64/phonemon-agentd, got %d", dashClientRec.Code)
+	}
+
+	if !strings.Contains(bodyStr, `"/api/v1/downloads/linux-amd64/bundle"`) {
+		t.Fatalf("expected /api/v1/downloads to include bundle URL, got: %s", bodyStr)
+	}
+	dashBundleReq := httptest.NewRequest(http.MethodGet, "/api/v1/downloads/linux-amd64/bundle", nil)
+	dashBundleRec := httptest.NewRecorder()
+	h.ServeHTTP(dashBundleRec, dashBundleReq)
+	if dashBundleRec.Code != http.StatusOK || !bytes.Equal(dashBundleRec.Body.Bytes(), bundleBytes) {
+		t.Fatalf("expected 200 and exact bundle bytes for /api/v1/downloads/linux-amd64/bundle, got %d", dashBundleRec.Code)
 	}
 }
 

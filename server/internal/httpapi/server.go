@@ -175,7 +175,16 @@ func handleDashboardDownloads(apkDir, updatesDir string) http.HandlerFunc {
 				}
 				continue
 			}
-			arts := make([]dashboardClientArtifact, 0, len(rel.Artifacts))
+			arts := make([]dashboardClientArtifact, 0, len(rel.Artifacts)+1)
+			if rel.Bundle != nil {
+				arts = append(arts, dashboardClientArtifact{
+					Name:        rel.Bundle.Name,
+					Filename:    rel.Bundle.Filename,
+					SizeBytes:   rel.Bundle.SizeBytes,
+					SHA256:      rel.Bundle.SHA256,
+					DownloadURL: "/api/v1/downloads/" + target + "/bundle",
+				})
+			}
 			for _, a := range rel.Artifacts {
 				arts = append(arts, dashboardClientArtifact{
 					Name:        a.Name,
@@ -228,7 +237,16 @@ func handleDashboardDownloadClient(updatesDir string) http.HandlerFunc {
 		}
 		target := strings.TrimSpace(r.PathValue("target"))
 		artifactName := strings.TrimSpace(r.PathValue("artifact"))
-		rel, art, err := clientrelease.ResolveArtifact(updatesDir, target, artifactName)
+		var (
+			rel clientrelease.Release
+			art clientrelease.Artifact
+			err error
+		)
+		if artifactName == "bundle" {
+			rel, art, err = clientrelease.ResolveBundle(updatesDir, target)
+		} else {
+			rel, art, err = clientrelease.ResolveArtifact(updatesDir, target, artifactName)
+		}
 		if err != nil {
 			if errors.Is(err, clientrelease.ErrInvalidTarget) || errors.Is(err, clientrelease.ErrInvalidArtifact) {
 				writeJSONError(w, http.StatusBadRequest, "unsupported client target or artifact")

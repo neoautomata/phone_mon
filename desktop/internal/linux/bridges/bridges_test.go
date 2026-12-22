@@ -3,6 +3,7 @@ package bridges
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -25,5 +26,13 @@ func TestInstallAllWritesAllBridges(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(root, rel)); err != nil {
 			t.Fatalf("expected installed file %s: %v", rel, err)
 		}
+	}
+
+	dconfBytes, err := os.ReadFile(filepath.Join(root, "etc/dconf/db/local.d/00-phonemon"))
+	if err != nil {
+		t.Fatalf("read dconf file: %v", err)
+	}
+	if !strings.Contains(string(dconfBytes), "disabled-extensions=@as []") {
+		t.Fatalf("expected GVariant typed empty array in 00-phonemon, got:\n%s", string(dconfBytes))
 	}
 }

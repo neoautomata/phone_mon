@@ -13,12 +13,26 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
-for cmd in go systemctl; do
-  if ! command -v "$cmd" >/dev/null 2>&1; then
-    echo "Error: Required command '$cmd' is not installed." >&2
+if ! command -v systemctl >/dev/null 2>&1; then
+  echo "Error: Required command 'systemctl' is not installed." >&2
+  exit 1
+fi
+
+PREBUILT_AGENT="$ROOT_DIR/phonemon-agentd"
+PREBUILT_CTL="$ROOT_DIR/phonemonctl"
+USE_PREBUILT=0
+if [[ -f "$PREBUILT_AGENT" && -f "$PREBUILT_CTL" ]]; then
+  if [[ -L "$PREBUILT_AGENT" || -L "$PREBUILT_CTL" ]]; then
+    echo "Error: Pre-compiled binaries in '$ROOT_DIR' must not be symlinks." >&2
     exit 1
   fi
-done
+  USE_PREBUILT=1
+else
+  if ! command -v go >/dev/null 2>&1; then
+    echo "Error: Required command 'go' is not installed (and no pre-compiled binaries found in '$ROOT_DIR')." >&2
+    exit 1
+  fi
+fi
 
 install -d -m 0755 -- "$INSTALL_BIN_DIR"
 
@@ -36,33 +50,39 @@ cleanup() {
 }
 trap cleanup EXIT INT TERM HUP
 
-echo "Running desktop Go tests (-race)..."
-(
-  cd -- "$ROOT_DIR/desktop"
-  go test -race -count=1 ./...
-)
+if [[ "$USE_PREBUILT" -eq 1 ]]; then
+  echo "Using pre-compiled phonemon-agentd and phonemonctl from $ROOT_DIR..."
+  cp -- "$PREBUILT_AGENT" "$STAGE_DIR/phonemon-agentd"
+  cp -- "$PREBUILT_CTL" "$STAGE_DIR/phonemonctl"
+else
+  echo "Running desktop Go tests (-race)..."
+  (
+    cd -- "$ROOT_DIR/desktop"
+    go test -race -count=1 ./...
+  )
 
-compute_build_version() {
-  local ts commit
-  ts="$(date -u +%Y.%m.%d_%H%M)"
-  if command -v git >/dev/null 2>&1; then
-    commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
-    if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
-      echo "${ts}-${commit,,}"
-      return
+  compute_build_version() {
+    local ts commit
+    ts="$(date -u +%Y.%m.%d_%H%M)"
+    if command -v git >/dev/null 2>&1; then
+      commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
+      if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
+        echo "${ts}-${commit,,}"
+        return
+      fi
     fi
-  fi
-  echo "${ts}"
-}
+    echo "${ts}"
+  }
 
-BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
+  BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
 
-echo "Building phonemon-agentd and phonemonctl (${BUILD_VERSION})..."
-(
-  cd -- "$ROOT_DIR/desktop"
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemon-agentd" ./cmd/phonemon-agentd
-  CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
-)
+  echo "Building phonemon-agentd and phonemonctl (${BUILD_VERSION})..."
+  (
+    cd -- "$ROOT_DIR/desktop"
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemon-agentd" ./cmd/phonemon-agentd
+    CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
+  )
+fi
 chmod 0755 -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
 
 mv -fT -- "$STAGE_DIR/phonemon-agentd" "$INSTALL_BIN_DIR/phonemon-agentd"
@@ -74,6 +94,11 @@ echo "Installing GNOME Shell extension, dconf locks, KDE Plasma 6 KWin script, a
 "$INSTALL_BIN_DIR/phonemonctl" install-bridges -root /
 
 systemctl daemon-reload
+
+if systemctl is-active --quiet phonemon-agentd.service; then
+  echo "Restarting running phonemon-agentd.service..."
+  systemctl restart phonemon-agentd.service
+fi
 
 echo ""
 echo "PhoneMon Linux binaries and desktop bridges are installed."

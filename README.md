@@ -342,22 +342,20 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
 
 1. Install `phonemon-agentd`, `phonemonctl`, and the desktop bridges using one of two options:
 
-   - **Option A: Pre-compiled binaries** (no Go toolchain or source repository needed):
+   - **Option A: Pre-compiled bundle (recommended, no Go toolchain or source repository needed)**:
 
-     1. Download `phonemon-agentd` and `phonemonctl` for your CPU architecture (`linux-amd64` or `linux-arm64`) from the dashboard (**Settings** > **Client Downloads**).
+     1. Download `phonemon-linux-<arch>-<version>.tar.gz` for your CPU architecture (`linux-amd64` or `linux-arm64`) from the dashboard (**Settings** > **Client Downloads**).
 
-     1. Check each file against its SHA-256 digest in **Client Downloads** (`sha256sum phonemon-agentd phonemonctl`).
+     1. Check the file against its SHA-256 digest in **Client Downloads** (`sha256sum phonemon-linux-*.tar.gz`).
 
-     1. Run the commands below from the download directory (replace the source filenames if they include a version or target suffix):
+     1. Extract the archive and run the included installer. It detects the pre-compiled `phonemon-agentd` and `phonemonctl` binaries in its directory, installs them, creates `/etc/phonemon` and `/var/lib/phonemon`, installs the embedded GNOME/KDE desktop bridges and systemd unit, and reloads `systemd`:
 
         ```bash
-        sudo install -d -m 0755 /usr/local/bin
-        sudo install -m 0755 -o root -g root ./phonemon-agentd /usr/local/bin/phonemon-agentd
-        sudo install -m 0755 -o root -g root ./phonemonctl /usr/local/bin/phonemonctl
-        sudo install -d -m 0700 -o root -g root /etc/phonemon /var/lib/phonemon
-        sudo /usr/local/bin/phonemonctl install-bridges -root /
-        sudo systemctl daemon-reload
+        tar -xzf phonemon-linux-*.tar.gz
+        sudo ./install-linux.sh
         ```
+
+        *(If you downloaded the individual `phonemon-agentd` and `phonemonctl` binaries without the `.tar.gz` archive, place them alongside `install-linux.sh` and run `sudo ./install-linux.sh`, or install them to `/usr/local/bin` and run `sudo /usr/local/bin/phonemonctl install-bridges -root / && sudo systemctl daemon-reload`.)*
 
    - **Option B: Build from source**: Run the idempotent root installer. It runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs the desktop bridges and systemd unit:
 
@@ -412,29 +410,19 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
 
 1. Open an elevated Administrator PowerShell prompt and install `PhoneMonService` using one of two options:
 
-   - **Option A: Pre-compiled binaries** (no Go, Rust, or source repository needed):
+   - **Option A: Pre-compiled bundle (recommended, no Go, Rust, or source repository needed)**:
 
-     1. Download `phonemon-winservice.exe` (and `phonemon-session-helper.exe`, if listed) for your CPU architecture (`windows-amd64` or `windows-arm64`) from the dashboard (**Settings** > **Client Downloads**).
+     1. Download `phonemon-windows-<arch>-<version>.zip` for your CPU architecture (`windows-amd64` or `windows-arm64`) from the dashboard (**Settings** > **Client Downloads**).
 
-     1. Check each file against its SHA-256 digest in **Client Downloads** (`Get-FileHash -Algorithm SHA256 .\phonemon-winservice.exe`).
+     1. Check the file against its SHA-256 digest in **Client Downloads** (`Get-FileHash -Algorithm SHA256 .\phonemon-windows-*.zip`).
 
-     1. Run the commands below from the download directory. They lock `C:\ProgramData\PhoneMon`, copy the binaries, and register `PhoneMonService` with 5-second restart recovery. Replace the source filenames if they include a version or target suffix:
+     1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. It detects `phonemon-winservice.exe` (and `phonemon-session-helper.exe`, if present) in its directory, locks `C:\ProgramData\PhoneMon`, copies the binaries, and registers `PhoneMonService` with 5-second restart recovery:
 
         ```powershell
-        New-Item -ItemType Directory -Force -Path "C:\Program Files\PhoneMon", "C:\ProgramData\PhoneMon" | Out-Null
-        icacls.exe "C:\ProgramData\PhoneMon" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
-        Copy-Item -Force .\phonemon-winservice.exe "C:\Program Files\PhoneMon\phonemon-winservice.exe"
-        if (Test-Path .\phonemon-session-helper.exe) {
-            Copy-Item -Force .\phonemon-session-helper.exe "C:\Program Files\PhoneMon\phonemon-session-helper.exe"
-        }
-        New-Service -Name PhoneMonService `
-          -BinaryPathName '"C:\Program Files\PhoneMon\phonemon-winservice.exe" -config "C:\ProgramData\PhoneMon\config.json"' `
-          -DisplayName "PhoneMon Desktop Monitoring Service" `
-          -StartupType Automatic
-        sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000
+        Expand-Archive -Path .\phonemon-windows-*.zip -DestinationPath .\phonemon-win -Force
+        cd .\phonemon-win
+        .\install-windows.ps1
         ```
-
-        If `PhoneMonService` already exists, stop it first (`Stop-Service PhoneMonService -Force`) and update it with `sc.exe --% config PhoneMonService binPath= "\"C:\Program Files\PhoneMon\phonemon-winservice.exe\" -config \"C:\ProgramData\PhoneMon\config.json\"" start= auto`.
 
    - **Option B: Build from source**: Run the idempotent installer from the repository root. It detects `amd64` or `arm64` (or accepts `-Arch`). The script locks `C:\ProgramData\PhoneMon`, installs `PhoneMonService`, and sets 5-second restart recovery:
 

@@ -15,6 +15,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"phone_mon/desktop/internal/config"
@@ -218,7 +219,11 @@ func runInstallBridges(args []string) error {
 	}
 	if *rootDir == "/" {
 		if _, err := exec.LookPath("dconf"); err == nil {
-			if err := exec.Command("dconf", "update").Run(); err != nil {
+			if out, err := exec.Command("dconf", "update").CombinedOutput(); err != nil {
+				detail := strings.TrimSpace(string(out))
+				if detail != "" {
+					return fmt.Errorf("run dconf update: %w: %s", err, detail)
+				}
 				return fmt.Errorf("run dconf update: %w", err)
 			}
 		}

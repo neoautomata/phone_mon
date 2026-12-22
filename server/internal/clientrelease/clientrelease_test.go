@@ -85,3 +85,45 @@ func TestResolveLatestValidation(t *testing.T) {
 		t.Fatalf("expected error for sha256 mismatch")
 	}
 }
+
+func TestResolveBundle(t *testing.T) {
+	root := t.TempDir()
+	linuxDir := filepath.Join(root, "linux-amd64")
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeBinary(t, filepath.Join(linuxDir, "phonemon-agentd"), []byte("agentd-elf"))
+	bundleHash := writeBinary(t, filepath.Join(linuxDir, "phonemon-linux-amd64-2026.12.22.tar.gz"), []byte("gzip-tar"))
+	manifest := `{
+		"version": "2026.12.22_1200",
+		"target": "linux-amd64",
+		"artifacts": [{"name": "phonemon-agentd", "filename": "phonemon-agentd"}],
+		"bundle": {"filename": "phonemon-linux-amd64-2026.12.22.tar.gz", "sha256": "` + bundleHash + `"}
+	}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	rel, bundle, err := ResolveBundle(root, "linux-amd64")
+	if err != nil {
+		t.Fatalf("ResolveBundle failed: %v", err)
+	}
+	if rel.Version != "2026.12.22_1200" || bundle.Name != "bundle" || bundle.SHA256 != bundleHash {
+		t.Fatalf("unexpected bundle: %+v", bundle)
+	}
+
+	// Wrong extension for Linux (.zip) must be rejected.
+	writeBinary(t, filepath.Join(linuxDir, "phonemon-linux-amd64.zip"), []byte("zip-bytes"))
+	badExtManifest := `{
+		"version": "2026.12.22_1200",
+		"target": "linux-amd64",
+		"artifacts": [{"name": "phonemon-agentd", "filename": "phonemon-agentd"}],
+		"bundle": {"filename": "phonemon-linux-amd64.zip"}
+	}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(badExtManifest), 0o600); err != nil {
+		t.Fatalf("write bad ext manifest: %v", err)
+	}
+	if _, _, err := ResolveBundle(root, "linux-amd64"); err == nil {
+		t.Fatalf("expected error for .zip bundle on linux target")
+	}
+}

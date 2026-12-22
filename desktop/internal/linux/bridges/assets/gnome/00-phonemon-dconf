@@ -1,5 +1,5 @@
 [org/gnome/shell]
 enabled-extensions=['phonemon@neoautomata.local']
-disabled-extensions=[]
+disabled-extensions=@as []
 disable-user-extensions=true
 development-tools=false
