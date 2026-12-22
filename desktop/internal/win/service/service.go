@@ -121,21 +121,48 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		go runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
 	}
 
-	// Report WindowTrackerOK and MediaHelperOK as false until live helper telemetry arrives.
-	baseHealth := runner.HealthStatus{
-		SessionMonitorOK:  true,
-		MediaHelperOK:     false,
-		WindowTrackerOK:   false,
-		ServiceWatchdogOK: true,
+	// Report MediaHelperOK as false until live WinRT GSMTC media telemetry is added.
+	healthForUser := func(accountID string) runner.HealthStatus {
+		return runner.HealthStatus{
+			SessionMonitorOK:  true,
+			MediaHelperOK:     false,
+			WindowTrackerOK:   false,
+			ServiceWatchdogOK: true,
+		}
 	}
 
-	// Track active monitored sessions. Default to false at startup until a WTS logon arrives.
+	sup := newSessionSupervisor(eng, clk)
+	defer sup.StopAll()
+
+	healthForUser = func(accountID string) runner.HealthStatus {
+		return runner.HealthStatus{
+			SessionMonitorOK:  true,
+			MediaHelperOK:     false,
+			WindowTrackerOK:   sup.IsWindowTrackerHealthy(accountID, clk.WallNowMs()),
+			ServiceWatchdogOK: true,
+		}
+	}
+
+	// Track active monitored sessions and discover any already-logged-in monitored users at startup.
 	activeSessions := make(map[string]bool)
 	sessionToAccount := make(map[uint32]string)
+	startMs := clk.WallNowMs()
+	for _, sessID := range enumerateActiveSessions() {
+		sid, sidErr := sessionUserSID(sessID)
+		if sidErr != nil {
+			continue
+		}
+		if u, monitored := cfg.FindByAccountID(sid); monitored {
+			activeSessions[u.AccountID] = true
+			sessionToAccount[sessID] = u.AccountID
+			eng.SetScreenActive(u.AccountID, true, startMs)
+			sup.StartSession(ctx, sessID, u.AccountID, u.DeviceID)
+		}
+	}
 
 	// Run a boot clock check for each allowlisted user to detect backward BIOS clock edits.
 	for _, u := range cfg.MonitoredUsers {
-		if err := coord.FlushAndRecord(ctx, u, "boot", baseHealth, nil); err != nil {
+		if err := coord.FlushAndRecord(ctx, u, "boot", healthForUser(u.AccountID), nil); err != nil {
 			log.Printf("PhoneMonService boot flush %s failed: %v", u.DeviceID, err)
 		}
 	}
@@ -158,7 +185,8 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					// Skip periodic heartbeats while the user stays logged out.
 					continue
 				}
-				if err := coord.FlushAndRecord(ctx, u, "periodic", baseHealth, nil); err != nil {
+				alerts := sup.DrainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(ctx, u, "periodic", healthForUser(u.AccountID), alerts); err != nil {
 					log.Printf("PhoneMonService flush %s failed: %v", u.DeviceID, err)
 					continue
 				}
@@ -173,9 +201,10 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				sup.StopAll()
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
 				for _, u := range cfg.MonitoredUsers {
-					if err := coord.HandleLifecycleTransition(shutCtx, u, "shutdown", baseHealth); err != nil {
+					if err := coord.HandleLifecycleTransition(shutCtx, u, "shutdown", healthForUser(u.AccountID)); err != nil {
 						log.Printf("PhoneMonService shutdown heartbeat %s failed: %v", u.DeviceID, err)
 					}
 				}
@@ -186,19 +215,19 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				switch c.EventType {
 				case 4:
 					for _, u := range cfg.MonitoredUsers {
-						if err := coord.HandleLifecycleTransition(ctx, u, "sleep", baseHealth); err != nil {
+						if err := coord.HandleLifecycleTransition(ctx, u, "sleep", healthForUser(u.AccountID)); err != nil {
 							log.Printf("PhoneMonService sleep heartbeat %s failed: %v", u.DeviceID, err)
 						}
 					}
 				case 18:
 					for _, u := range cfg.MonitoredUsers {
-						if err := coord.FlushAndRecord(ctx, u, "wake", baseHealth, nil); err != nil {
+						if err := coord.FlushAndRecord(ctx, u, "wake", healthForUser(u.AccountID), nil); err != nil {
 							log.Printf("PhoneMonService wake heartbeat %s failed: %v", u.DeviceID, err)
 						}
 					}
 				}
 			case svc.SessionChange:
-				handleSessionChange(ctx, c, cfg, eng, coord, clk, baseHealth, activeSessions, sessionToAccount)
+				handleSessionChange(ctx, c, cfg, eng, coord, clk, sup, healthForUser, activeSessions, sessionToAccount)
 			}
 		}
 	}
@@ -211,7 +240,8 @@ func handleSessionChange(
 	eng *tracker.Engine,
 	coord *runner.Coordinator,
 	clk sysclock.Clock,
-	health runner.HealthStatus,
+	sup *sessionSupervisor,
+	healthForUser func(accountID string) runner.HealthStatus,
 	activeSessions map[string]bool,
 	sessionToAccount map[uint32]string,
 ) {
@@ -247,13 +277,15 @@ func handleSessionChange(
 	case wtsSessionLogon, wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
 		activeSessions[accountID] = true
 		eng.SetScreenActive(accountID, true, nowMs)
+		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
 	case wtsSessionLock, wtsConsoleDisconnect, wtsRemoteDisconnect:
 		eng.SetScreenActive(accountID, false, nowMs)
 	case wtsSessionLogoff:
+		sup.StopSession(sessionID)
 		delete(sessionToAccount, sessionID)
 		activeSessions[accountID] = false
 		eng.SetScreenActive(accountID, false, nowMs)
-		if err := coord.HandleLifecycleTransition(ctx, u, "user_logout", health); err != nil {
+		if err := coord.HandleLifecycleTransition(ctx, u, "user_logout", healthForUser(accountID)); err != nil {
 			log.Printf("PhoneMonService logout heartbeat %s failed: %v", u.DeviceID, err)
 		}
 	}

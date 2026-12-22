@@ -23,6 +23,7 @@ import (
 	"phone_mon/desktop/internal/version"
 	"phone_mon/desktop/internal/win/service"
 	"phone_mon/desktop/internal/win/tpm"
+	"phone_mon/desktop/internal/win/uihelper"
 )
 
 const (
@@ -70,6 +71,16 @@ func main() {
 				if errors.As(err, &ue) || errors.Is(err, flag.ErrHelp) {
 					os.Exit(2)
 				}
+				os.Exit(1)
+			}
+			return
+		case "ui-helper":
+			if len(os.Args) > 2 {
+				writeStderr("Error: ui-helper accepts no arguments.\n")
+				os.Exit(2)
+			}
+			if err := uihelper.Run(context.Background(), os.Stdout); err != nil {
+				writeStderr("Error: %v\n", err)
 				os.Exit(1)
 			}
 			return

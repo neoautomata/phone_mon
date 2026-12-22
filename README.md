@@ -404,7 +404,7 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
 Runtime prerequisites: Windows 10 or 11 (`x64` or `ARM64`, Home or Pro) and an elevated Administrator PowerShell prompt.
 Build prerequisites (when building from source): Go 1.26 or newer. Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) to build `phonemon-session-helper.exe`.
 
-`PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. Currently, `windows/session-helper/` (`phonemon-session-helper.exe`) runs as a 5-second JSON keepalive scaffold. It reports `WindowTrackerOK: false` and `MediaHelperOK: false` until future builds enable live WinRT and Win32 collectors.
+`PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. It spawns its built-in `phonemon-winservice.exe ui-helper` inside each active monitored session (as `SYSTEM` in Session N) for live foreground app and PiP tracking (`WindowTrackerOK: true`). Currently, `MediaHelperOK` stays `false` until future builds add live WinRT GSMTC media tracking.
 
 1. Place your unencrypted PEM client certificate (`client.crt`) and private key (`client.key`) in `C:\ProgramData\PhoneMon\`. Do not pack them into a `.p12` file. If your private key has a passphrase, decrypt it first with `openssl pkey -in <key> -out client.key`. If you only have a `.p12` bundle, extract PEM files with `openssl pkcs12`. Delete temporary copies from your Downloads folder afterward.
 
