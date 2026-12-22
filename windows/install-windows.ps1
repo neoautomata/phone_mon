@@ -118,10 +118,10 @@ if (Get-Command cargo -ErrorAction SilentlyContinue) {
 
 $binPath = "`"$InstallDir\phonemon-winservice.exe`" -config `"$DataDir\config.json`""
 if (-not $existing) {
-    & sc.exe create PhoneMonService binPath= $binPath start= auto obj= LocalSystem DisplayName= "PhoneMon Desktop Monitoring Service" | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe create failed with exit code $LASTEXITCODE" }
+    New-Service -Name "PhoneMonService" -BinaryPathName $binPath -DisplayName "PhoneMon Desktop Monitoring Service" -StartupType Automatic | Out-Null
 } else {
-    & sc.exe config PhoneMonService binPath= $binPath start= auto | Out-Null
+    $escapedBinPath = $binPath.Replace('"', '\"')
+    & sc.exe config PhoneMonService binPath= $escapedBinPath start= auto | Out-Null
     if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
 }
 

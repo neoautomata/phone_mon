@@ -424,11 +424,14 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
         if (Test-Path .\phonemon-session-helper.exe) {
             Copy-Item -Force .\phonemon-session-helper.exe "C:\Program Files\PhoneMon\phonemon-session-helper.exe"
         }
-        sc.exe create PhoneMonService binPath= "`"C:\Program Files\PhoneMon\phonemon-winservice.exe`" -config `"C:\ProgramData\PhoneMon\config.json`"" start= auto obj= LocalSystem DisplayName= "PhoneMon Desktop Monitoring Service"
+        New-Service -Name PhoneMonService `
+          -BinaryPathName '"C:\Program Files\PhoneMon\phonemon-winservice.exe" -config "C:\ProgramData\PhoneMon\config.json"' `
+          -DisplayName "PhoneMon Desktop Monitoring Service" `
+          -StartupType Automatic
         sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000
         ```
 
-        If `PhoneMonService` already exists, stop it first (`Stop-Service PhoneMonService -Force`) and run `sc.exe config` instead of `sc.exe create`.
+        If `PhoneMonService` already exists, stop it first (`Stop-Service PhoneMonService -Force`) and update it with `sc.exe --% config PhoneMonService binPath= "\"C:\Program Files\PhoneMon\phonemon-winservice.exe\" -config \"C:\ProgramData\PhoneMon\config.json\"" start= auto`.
 
    - **Option B: Build from source**: Run the idempotent installer from the repository root. It detects `amd64` or `arm64` (or accepts `-Arch`). The script locks `C:\ProgramData\PhoneMon`, installs `PhoneMonService`, and sets 5-second restart recovery:
 
