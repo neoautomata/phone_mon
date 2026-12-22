@@ -363,13 +363,13 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
      sudo ./install-linux.sh
      ```
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account (never add parent or `sudo` accounts). Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account (never add parent or `sudo` accounts). Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
 
    ```bash
    sudo phonemonctl pair \
      -user <child> \
-     -device-id <host-child> \
-     -label "<Device Name>" \
+     -device-id <host-linux-child> \
+     -label "<Child Linux PC>" \
      -url "https://<your-phonemon-host>/ingest/v1" \
      -token "<manual-token-from-dashboard>" \
      -cert-pem /etc/phonemon/client.crt \
@@ -430,13 +430,13 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
      .\windows\install-windows.ps1
      ```
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 
    ```powershell
    & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
      -user <child> `
-     -device-id <pc-child> `
-     -label "<Device Name>" `
+     -device-id <host-win-child> `
+     -label "<Child Windows PC>" `
      -url "https://<your-phonemon-host>/ingest/v1" `
      -token "<manual-token-from-dashboard>" `
      -cert-pem "C:\ProgramData\PhoneMon\client.crt" `
