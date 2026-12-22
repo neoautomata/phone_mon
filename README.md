@@ -136,17 +136,26 @@ With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves twenty-tw
 
 ## Build and install the server
 
-Prerequisites: Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`).
+Prerequisites (when building from source): Go 1.26 or newer (`server/go.mod` specifies `go 1.26.0`).
 
 The [neoautomata/podman](https://github.com/neoautomata/podman) repository (`stacks/pm`) manages server containerization, reverse proxy routing, and mTLS deployment.
 
-To build and install the binary locally for development or manual testing:
+To install the server binary locally for development or manual testing:
 
-1. Run the installer script (runs Go tests and installs `phonemon-server` to `$PHONEMON_INSTALL_DIR`, default `$HOME/.local/bin`):
+1. Obtain `phonemon-server` using one of two options:
 
-   ```bash
-   ./install.sh
-   ```
+   - **Option A: Pre-compiled binary**: Copy `phonemon-server` to `$HOME/.local/bin/phonemon-server` and set mode `0755`:
+
+     ```bash
+     install -d -m 0755 "$HOME/.local/bin"
+     install -m 0755 ./phonemon-server "$HOME/.local/bin/phonemon-server"
+     ```
+
+   - **Option B: Build from source**: Run the installer script. It runs Go tests and installs `phonemon-server` to `$PHONEMON_INSTALL_DIR` (default `$HOME/.local/bin`):
+
+     ```bash
+     ./install.sh
+     ```
 
 1. Start the server behind your mTLS reverse proxy:
 
@@ -202,23 +211,25 @@ When Git metadata is unavailable, the build uses `YYYY.MM.DD_HHMM`.
 - **Linux**: `phonemon-agentd` checks `GET /ingest/v1/client/linux-<arch>/latest` automatically (2 minutes after startup, then every 6 hours unless `auto_update_disabled` is `true` in `/etc/phonemon/config.json`). It verifies SHA-256 digests, atomically replaces `phonemonctl` and `phonemon-agentd`, refreshes desktop bridges, and exits so `systemd` starts the new binary. Run `sudo phonemonctl update` for an immediate manual update.
 - **Windows**: `PhoneMonService` checks `GET /ingest/v1/client/windows-<arch>/latest` automatically on the same schedule. It verifies SHA-256 digests, rename-swaps `phonemon-winservice.exe` (moving the old executable to `.old` and deleting it on next startup), and triggers a Service Control Manager recovery restart. Run `phonemon-winservice.exe update` for an immediate manual update.
 
-## Build and sideload the Android app
+## Install and sideload the Android app
 
-Prerequisites: JDK 17 and Android SDK (API 35).
+Build prerequisites (only when building from source): JDK 17 and Android SDK (API 35).
 The app uses `applicationId` `com.neoautomata.phonemon.app` and targets API 35 with minimum SDK 26.
 
-1. Build the debug APK:
+1. Obtain the Android `.apk` file using one of two options:
 
-   ```bash
-   cd android
-   ./gradlew assembleDebug
-   ```
+   - **Option A: Download the pre-compiled APK**: Open the PhoneMon web dashboard and click the settings gear icon. Open **Client Downloads** and download the Android `.apk` file (requires `-updates-dir` or `-apk-dir` on the server). Copy the downloaded `.apk` file and `certs/kid-phone-1.p12` to the phone.
 
-1. Copy `android/app/build/outputs/apk/debug/app-debug.apk` and `certs/kid-phone-1.p12` to the phone.
+   - **Option B: Build from source**: Build the debug APK, then copy `android/app/build/outputs/apk/debug/app-debug.apk` and `certs/kid-phone-1.p12` to the phone:
+
+     ```bash
+     cd android
+     ./gradlew assembleDebug
+     ```
 
 1. In the parent Google Family Link app, temporarily enable **Apps from unknown sources** for the child device.
 
-1. Install `app-debug.apk` on the child phone.
+1. Install the `.apk` file on the child phone.
 
 1. Disable **Apps from unknown sources** in Family Link after installation.
 
@@ -314,9 +325,10 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 - Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`GetTickCount64` + Security Event ID `4616`) detect runtime clock edits. Both platforms also detect backward BIOS clock changes across reboots and NTP steps correcting BIOS clock drift.
 - The server records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events whenever local time falls outside the allowed 5-minute range.
 
-### Build and install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
+### Install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
 
-Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
+Runtime prerequisites: `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
+Build prerequisites (only when building from source): Go 1.26 or newer.
 
 1. Convert your client `.p12` certificate to PEM files (`client_cert_pem` and `client_key_pem`) owned by `root` (`0600`):
 
@@ -327,11 +339,30 @@ Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dco
    sudo chmod 0600 /etc/phonemon/client.crt /etc/phonemon/client.key
    ```
 
-1. Run the idempotent root installer. It runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs the desktop bridges and systemd unit:
+1. Install `phonemon-agentd`, `phonemonctl`, and the desktop bridges using one of two options:
 
-   ```bash
-   sudo ./install-linux.sh
-   ```
+   - **Option A: Pre-compiled binaries** (no Go toolchain or source repository needed):
+
+     1. Download `phonemon-agentd` and `phonemonctl` for your CPU architecture (`linux-amd64` or `linux-arm64`) from the dashboard (**Settings** > **Client Downloads**).
+
+     1. Check each file against its SHA-256 digest in **Client Downloads** (`sha256sum phonemon-agentd phonemonctl`).
+
+     1. Run the commands below from the download directory (replace the source filenames if they include a version or target suffix):
+
+        ```bash
+        sudo install -d -m 0755 /usr/local/bin
+        sudo install -m 0755 -o root -g root ./phonemon-agentd /usr/local/bin/phonemon-agentd
+        sudo install -m 0755 -o root -g root ./phonemonctl /usr/local/bin/phonemonctl
+        sudo install -d -m 0700 -o root -g root /etc/phonemon /var/lib/phonemon
+        sudo /usr/local/bin/phonemonctl install-bridges -root /
+        sudo systemctl daemon-reload
+        ```
+
+   - **Option B: Build from source**: Run the idempotent root installer. It runs `desktop/` `-race` tests, builds `phonemon-agentd` and `phonemonctl`, and installs the desktop bridges and systemd unit:
+
+     ```bash
+     sudo ./install-linux.sh
+     ```
 
 1. Generate a pairing URI on the PhoneMon dashboard (**Device Pairing (QR Code)**). Pair each monitored non-admin Linux account (never add parent or `sudo` accounts):
 
@@ -367,19 +398,43 @@ Prerequisites: Go 1.26 or newer, `systemd`, `pipewire-bin` (`pw-dump`), and `dco
    sudo systemctl daemon-reload
    ```
 
-### Build and install on Windows (10 / 11 x64 and ARM64, Home & Pro)
+### Install on Windows (10 / 11 x64 and ARM64, Home & Pro)
 
-Prerequisites: Go 1.26 or newer (supports both `amd64` and `arm64` native and cross builds). Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` on x64 or `aarch64-pc-windows-msvc` on Windows on ARM) to build `phonemon-session-helper.exe`.
+Runtime prerequisites: Windows 10 or 11 (`x64` or `ARM64`, Home or Pro) and an elevated Administrator PowerShell prompt.
+Build prerequisites (when building from source): Go 1.26 or newer. Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) to build `phonemon-session-helper.exe`.
 
 `PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. Currently, `windows/session-helper/` (`phonemon-session-helper.exe`) runs as a 5-second JSON keepalive scaffold. It reports `WindowTrackerOK: false` and `MediaHelperOK: false` until future builds enable live WinRT and Win32 collectors.
 
 1. Convert your `.p12` bundle to PEM files (`client_cert_pem` and `client_key_pem`) with `openssl pkcs12`. Place `client.crt` and `client.key` in `C:\ProgramData\PhoneMon\`.
 
-1. Open an elevated Administrator PowerShell prompt and run the idempotent installer. It auto-detects `amd64` vs `arm64` (or accepts `-Arch arm64` / `-Arch amd64`). The script locks `C:\ProgramData\PhoneMon` to `SYSTEM` and `Administrators`, installs `PhoneMonService`, and sets 5-second restart recovery:
+1. Open an elevated Administrator PowerShell prompt and install `PhoneMonService` using one of two options:
 
-   ```powershell
-   .\windows\install-windows.ps1
-   ```
+   - **Option A: Pre-compiled binaries** (no Go, Rust, or source repository needed):
+
+     1. Download `phonemon-winservice.exe` (and `phonemon-session-helper.exe`, if listed) for your CPU architecture (`windows-amd64` or `windows-arm64`) from the dashboard (**Settings** > **Client Downloads**).
+
+     1. Check each file against its SHA-256 digest in **Client Downloads** (`Get-FileHash -Algorithm SHA256 .\phonemon-winservice.exe`).
+
+     1. Run the commands below from the download directory. They lock `C:\ProgramData\PhoneMon`, copy the binaries, and register `PhoneMonService` with 5-second restart recovery. Replace the source filenames if they include a version or target suffix:
+
+        ```powershell
+        New-Item -ItemType Directory -Force -Path "C:\Program Files\PhoneMon", "C:\ProgramData\PhoneMon" | Out-Null
+        icacls.exe "C:\ProgramData\PhoneMon" /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F"
+        Copy-Item -Force .\phonemon-winservice.exe "C:\Program Files\PhoneMon\phonemon-winservice.exe"
+        if (Test-Path .\phonemon-session-helper.exe) {
+            Copy-Item -Force .\phonemon-session-helper.exe "C:\Program Files\PhoneMon\phonemon-session-helper.exe"
+        }
+        sc.exe create PhoneMonService binPath= "`"C:\Program Files\PhoneMon\phonemon-winservice.exe`" -config `"C:\ProgramData\PhoneMon\config.json`"" start= auto obj= LocalSystem DisplayName= "PhoneMon Desktop Monitoring Service"
+        sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000
+        ```
+
+        If `PhoneMonService` already exists, stop it first (`Stop-Service PhoneMonService -Force`) and run `sc.exe config` instead of `sc.exe create`.
+
+   - **Option B: Build from source**: Run the idempotent installer from the repository root. It detects `amd64` or `arm64` (or accepts `-Arch`). The script locks `C:\ProgramData\PhoneMon`, installs `PhoneMonService`, and sets 5-second restart recovery:
+
+     ```powershell
+     .\windows\install-windows.ps1
+     ```
 
 1. Generate a pairing URI on the PhoneMon dashboard. Pair each monitored Standard User account (never add parent or Administrator accounts):
 
