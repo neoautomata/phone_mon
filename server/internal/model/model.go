@@ -121,19 +121,20 @@ type ServerCheckin struct {
 
 // DeviceSummary describes one monitored device and its latest heartbeat.
 type DeviceSummary struct {
-	DeviceID        string     `json:"device_id"`
-	DeviceLabel     string     `json:"device_label"`
-	ProfileID       string     `json:"profile_id,omitempty"`
-	ClientCertCN    string     `json:"client_cert_cn,omitempty"`
-	DeviceClass     string     `json:"device_class,omitempty"`
-	Platform        string     `json:"platform,omitempty"`
-	LastSeenMs      int64      `json:"last_seen_ms"`
-	Paired          bool       `json:"paired"`
-	PairedAtMs      int64      `json:"paired_at_ms,omitempty"`
-	HardwareBacked  bool       `json:"hardware_backed"`
-	KeyFingerprint  string     `json:"key_fingerprint,omitempty"`
-	LastSeq         uint64     `json:"last_seq,omitempty"`
-	LatestHeartbeat *Heartbeat `json:"latest_heartbeat,omitempty"`
+	DeviceID          string     `json:"device_id"`
+	DeviceLabel       string     `json:"device_label"`
+	ProfileID         string     `json:"profile_id,omitempty"`
+	ClientCertCN      string     `json:"client_cert_cn,omitempty"`
+	DeviceClass       string     `json:"device_class,omitempty"`
+	Platform          string     `json:"platform,omitempty"`
+	IrregularCheckins bool       `json:"irregular_checkins"`
+	LastSeenMs        int64      `json:"last_seen_ms"`
+	Paired            bool       `json:"paired"`
+	PairedAtMs        int64      `json:"paired_at_ms,omitempty"`
+	HardwareBacked    bool       `json:"hardware_backed"`
+	KeyFingerprint    string     `json:"key_fingerprint,omitempty"`
+	LastSeq           uint64     `json:"last_seq,omitempty"`
+	LatestHeartbeat   *Heartbeat `json:"latest_heartbeat,omitempty"`
 }
 
 // DeviceKeyRecord holds a paired device's public key and replay-protection counter.

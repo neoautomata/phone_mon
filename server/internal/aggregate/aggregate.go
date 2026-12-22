@@ -547,6 +547,18 @@ func AttachHealth(
 	checkins []model.ServerCheckin,
 	expectedDeviceIDs ...string,
 ) {
+	AttachHealthWithOptions(summary, heartbeats, checkins, expectedDeviceIDs, nil)
+}
+
+// AttachHealthWithOptions populates per-bucket heartbeat status, disabled permissions, and server check-in counts.
+// Devices listed in irregularDeviceIDs classify uncovered buckets as inactive instead of missing.
+func AttachHealthWithOptions(
+	summary *TimelineSummary,
+	heartbeats []model.Heartbeat,
+	checkins []model.ServerCheckin,
+	expectedDeviceIDs []string,
+	irregularDeviceIDs []string,
+) {
 	if summary == nil || len(summary.Buckets) == 0 {
 		return
 	}
@@ -606,6 +618,15 @@ func AttachHealth(
 		if hb.DeviceID != "" {
 			if _, ok := devIndex[hb.DeviceID]; !ok {
 				devIndex[hb.DeviceID] = len(devIndex)
+			}
+		}
+	}
+	irregularSet := make(map[string]struct{}, len(irregularDeviceIDs))
+	for _, devID := range irregularDeviceIDs {
+		if devID != "" {
+			irregularSet[devID] = struct{}{}
+			if _, ok := devIndex[devID]; !ok {
+				devIndex[devID] = len(devIndex)
 			}
 		}
 	}
@@ -693,6 +714,19 @@ func AttachHealth(
 				} else {
 					inactive[i] = true
 				}
+			}
+		}
+	}
+
+	for devID := range irregularSet {
+		dIdx, hasDev := devIndex[devID]
+		for i := range summary.Buckets {
+			if multiDevice {
+				if hasDev {
+					devInactive[dIdx][i] = true
+				}
+			} else {
+				inactive[i] = true
 			}
 		}
 	}
@@ -812,6 +846,17 @@ func AttachMissedCheckins(
 	checkins []model.ServerCheckin,
 	nowMs int64,
 ) {
+	AttachMissedCheckinsWithOptions(summary, heartbeats, checkins, nowMs, nil)
+}
+
+// AttachMissedCheckinsWithOptions flags missed check-in buckets while skipping devices in irregularDeviceIDs.
+func AttachMissedCheckinsWithOptions(
+	summary *TimelineSummary,
+	heartbeats []model.Heartbeat,
+	checkins []model.ServerCheckin,
+	nowMs int64,
+	irregularDeviceIDs []string,
+) {
 	if summary == nil || len(summary.Buckets) == 0 || len(checkins) == 0 {
 		return
 	}
@@ -844,6 +889,13 @@ func AttachMissedCheckins(
 		hbsByDev[devID] = devHBs
 	}
 
+	irregularSet := make(map[string]struct{}, len(irregularDeviceIDs))
+	for _, devID := range irregularDeviceIDs {
+		if devID != "" {
+			irregularSet[devID] = struct{}{}
+		}
+	}
+
 	devIDs := make([]string, 0, len(checkinsByDev))
 	for devID := range checkinsByDev {
 		devIDs = append(devIDs, devID)
@@ -851,6 +903,9 @@ func AttachMissedCheckins(
 	sort.Strings(devIDs)
 
 	for _, devID := range devIDs {
+		if _, irregular := irregularSet[devID]; irregular {
+			continue
+		}
 		sorted := checkinsByDev[devID]
 		sort.Slice(sorted, func(i, j int) bool {
 			return sorted[i].ReceivedAtMs < sorted[j].ReceivedAtMs

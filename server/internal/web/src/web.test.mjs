@@ -748,3 +748,59 @@ test("mergeMediaSessionsForDisplay chains merges and keeps outer or different-ap
 
 	assert.deepEqual([...H.mergeMediaSessionsForDisplay([])], []);
 });
+
+test("aggregateProfileFreshness treats irregular_checkins devices as ok even when last_seen_ms is old", () => {
+	const now = 1_700_100_000_000;
+	const agg = H.aggregateProfileFreshness(
+		[
+			{
+				last_seen_ms: now - 5 * 60_000,
+				paired: true,
+				latest_heartbeat: { report_interval_minutes: 15 },
+			},
+			{
+				last_seen_ms: now - 72 * 3600_000,
+				paired: true,
+				irregular_checkins: true,
+				latest_heartbeat: { report_interval_minutes: 15 },
+			},
+		],
+		now,
+	);
+	assert.equal(agg.freshness, "ok");
+	assert.equal(agg.overdueCount, 0);
+	assert.equal(agg.staleCount, 0);
+	assert.equal(agg.staleOrOverdueCount, 0);
+});
+
+test("formatPairingTokenHtml chunks by 4 without spaces and classifies letters, digits, and symbols", () => {
+	const token = "Ab12-_Z9x";
+	const html = H.formatPairingTokenHtml(token);
+
+	// Stripping HTML tags must reproduce the exact token with zero inserted spaces.
+	const stripped = html.replace(/<[^>]+>/g, "");
+	assert.equal(stripped, token);
+
+	// 9 characters -> 3 chunks (4, 4, 1).
+	const chunkMatches = html.match(/class="tok-chunk"/g) ?? [];
+	assert.equal(chunkMatches.length, 3);
+
+	// Uppercase and lowercase letters share the same tok-letter class.
+	assert.ok(html.includes('<span class="tok-letter">A</span>'));
+	assert.ok(html.includes('<span class="tok-letter">b</span>'));
+	assert.ok(html.includes('<span class="tok-letter">Z</span>'));
+	assert.ok(html.includes('<span class="tok-letter">x</span>'));
+
+	// Digits use tok-digit.
+	assert.ok(html.includes('<span class="tok-digit">1</span>'));
+	assert.ok(html.includes('<span class="tok-digit">2</span>'));
+	assert.ok(html.includes('<span class="tok-digit">9</span>'));
+
+	// Symbols use tok-sym.
+	assert.ok(html.includes('<span class="tok-sym">-</span>'));
+	assert.ok(html.includes('<span class="tok-sym">_</span>'));
+
+	// Empty input returns empty string, and HTML special chars are escaped.
+	assert.equal(H.formatPairingTokenHtml(""), "");
+	assert.ok(H.formatPairingTokenHtml("<&>").includes("&lt;"));
+});

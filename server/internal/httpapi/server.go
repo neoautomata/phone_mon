@@ -91,6 +91,7 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc("/api/v1/devices", requireStore(cfg.Store, handleDevices(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/rename", requireStore(cfg.Store, handleRenameDevice(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/profile", requireStore(cfg.Store, handleAssignDeviceProfile(cfg.Store)))
+	mux.HandleFunc("/api/v1/devices/checkin-mode", requireStore(cfg.Store, handleSetDeviceCheckinMode(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/pairing", requireStore(cfg.Store, handleRevokeDevicePairing(cfg.Store)))
 	mux.HandleFunc("/api/v1/pairing/start", requireStore(cfg.Store, handleStartPairing(cfg.Store, cfg.Now)))
 	mux.HandleFunc("/api/v1/unlock/start", requireStore(cfg.Store, handleStartUnlock(cfg.Store, cfg.Now)))
@@ -1670,6 +1671,42 @@ func handleAssignDeviceProfile(store storage.Store) http.HandlerFunc {
 	}
 }
 
+func handleSetDeviceCheckinMode(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		var req struct {
+			DeviceID          string `json:"device_id"`
+			IrregularCheckins bool   `json:"irregular_checkins"`
+		}
+		if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+			writeJSONError(w, status, msg)
+			return
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		if req.DeviceID == "" {
+			writeJSONError(w, http.StatusBadRequest, "device_id is required")
+			return
+		}
+		if err := store.SetDeviceIrregularCheckins(r.Context(), req.DeviceID, req.IrregularCheckins); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "device does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to update device check-in mode")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":             "updated",
+			"device_id":          req.DeviceID,
+			"irregular_checkins": req.IrregularCheckins,
+		})
+	}
+}
+
 func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -1744,8 +1781,8 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 		}
 		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, data.AppSessions, data.PipSessions, data.MediaSessions)
 		aggregate.AttachHotspot(&summary, data.HotspotSessions)
-		aggregate.AttachHealth(&summary, data.Heartbeats, data.ServerCheckins, data.DeviceIDs...)
-		aggregate.AttachMissedCheckins(&summary, data.Heartbeats, data.ServerCheckins, now().UnixMilli())
+		aggregate.AttachHealthWithOptions(&summary, data.Heartbeats, data.ServerCheckins, data.DeviceIDs, data.IrregularDeviceIDs)
+		aggregate.AttachMissedCheckinsWithOptions(&summary, data.Heartbeats, data.ServerCheckins, now().UnixMilli(), data.IrregularDeviceIDs)
 		aggregate.AttachTamperEvents(&summary, data.TamperEvents)
 		writeJSON(w, http.StatusOK, summary)
 	}

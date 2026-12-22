@@ -1616,3 +1616,76 @@ func TestDesktopHeartbeatFieldsAndMultiDayPriorLookup(t *testing.T) {
 		t.Fatalf("unexpected DeviceSummary desktop fields: %+v", devs)
 	}
 }
+
+func TestSetDeviceIrregularCheckins(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	now := int64(1_700_000_000_000)
+
+	if err := store.SetDeviceIrregularCheckins(ctx, "missing-dev", true); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("expected ErrNotFound for missing device, got %v", err)
+	}
+
+	batch := model.ReportBatch{
+		BatchID:     "batch-boox-1",
+		DeviceID:    "boox-gocolor7",
+		DeviceLabel: "Boox GoColor7_2",
+		SentAtMs:    now,
+	}
+	if _, err := store.SaveBatch(ctx, batch, "kid-boox", now); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+	if err := store.UpsertProfile(ctx, "alex", "Alex", now); err != nil {
+		t.Fatalf("UpsertProfile: %v", err)
+	}
+	if err := store.AssignDeviceProfile(ctx, "boox-gocolor7", "alex"); err != nil {
+		t.Fatalf("AssignDeviceProfile: %v", err)
+	}
+
+	// Default must expect regular check-ins (false).
+	devs, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices: %v", err)
+	}
+	if len(devs) != 1 || devs[0].IrregularCheckins {
+		t.Fatalf("expected IrregularCheckins=false by default, got %+v", devs)
+	}
+
+	if err := store.SetDeviceIrregularCheckins(ctx, "boox-gocolor7", true); err != nil {
+		t.Fatalf("SetDeviceIrregularCheckins(true): %v", err)
+	}
+	devs, err = store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices after enable: %v", err)
+	}
+	if len(devs) != 1 || !devs[0].IrregularCheckins {
+		t.Fatalf("expected IrregularCheckins=true, got %+v", devs)
+	}
+
+	td, err := store.QueryDeviceTimelineData(ctx, "boox-gocolor7", now-3600_000, now+3600_000)
+	if err != nil {
+		t.Fatalf("QueryDeviceTimelineData: %v", err)
+	}
+	if len(td.IrregularDeviceIDs) != 1 || td.IrregularDeviceIDs[0] != "boox-gocolor7" {
+		t.Fatalf("Device TimelineData.IrregularDeviceIDs = %v, want [boox-gocolor7]", td.IrregularDeviceIDs)
+	}
+
+	ptd, err := store.QueryProfileTimelineData(ctx, "alex", now-3600_000, now+3600_000)
+	if err != nil {
+		t.Fatalf("QueryProfileTimelineData: %v", err)
+	}
+	if len(ptd.IrregularDeviceIDs) != 1 || ptd.IrregularDeviceIDs[0] != "boox-gocolor7" {
+		t.Fatalf("Profile TimelineData.IrregularDeviceIDs = %v, want [boox-gocolor7]", ptd.IrregularDeviceIDs)
+	}
+
+	if err := store.SetDeviceIrregularCheckins(ctx, "boox-gocolor7", false); err != nil {
+		t.Fatalf("SetDeviceIrregularCheckins(false): %v", err)
+	}
+	td, err = store.QueryDeviceTimelineData(ctx, "boox-gocolor7", now-3600_000, now+3600_000)
+	if err != nil {
+		t.Fatalf("QueryDeviceTimelineData after disable: %v", err)
+	}
+	if len(td.IrregularDeviceIDs) != 0 {
+		t.Fatalf("expected empty IrregularDeviceIDs after disable, got %v", td.IrregularDeviceIDs)
+	}
+}

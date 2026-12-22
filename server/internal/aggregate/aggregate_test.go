@@ -1127,3 +1127,95 @@ func TestAttachHealthMultiDeviceProfileAllCleanlyInactive(t *testing.T) {
 		}
 	}
 }
+
+func TestIrregularCheckinDevicesAreInactiveAndSkipMissedCheckins(t *testing.T) {
+	const minMs = 60 * 1000
+	base := int64(1_700_000_000_000)
+
+	t.Run("single irregular android device marks uncovered buckets inactive", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:                  "boox-gocolor7",
+				TimestampMs:               base + 15*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     15,
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "boox-gocolor7", ReceivedAtMs: base + 15*minMs, Endpoint: "ping"},
+		}
+
+		AttachHealthWithOptions(&summary, hbs, checkins, []string{"boox-gocolor7"}, []string{"boox-gocolor7"})
+		AttachMissedCheckinsWithOptions(&summary, hbs, checkins, base+60*minMs, []string{"boox-gocolor7"})
+
+		if summary.MissingBuckets != 0 {
+			t.Fatalf("MissingBuckets = %d, want 0", summary.MissingBuckets)
+		}
+		if summary.AliveBuckets == 0 {
+			t.Fatalf("AliveBuckets = 0, want > 0 for covered heartbeat buckets")
+		}
+		if summary.InactiveBuckets == 0 {
+			t.Fatalf("InactiveBuckets = 0, want > 0 for uncovered buckets")
+		}
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0", summary.TotalMissedCheckins)
+		}
+	})
+
+	t.Run("profile with regular phone and silent irregular android device stays alive", func(t *testing.T) {
+		summary := BuildTimeline(base, base+60*minMs, 5, nil, nil, nil)
+		var hbs []model.Heartbeat
+		var checkins []model.ServerCheckin
+		for m := int64(15); m <= 60; m += 15 {
+			hbs = append(hbs, model.Heartbeat{
+				DeviceID:                  "phone-1",
+				TimestampMs:               base + m*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     15,
+			})
+			checkins = append(checkins, model.ServerCheckin{
+				DeviceID:     "phone-1",
+				ReceivedAtMs: base + m*minMs,
+				Endpoint:     "ping",
+			})
+		}
+		// Irregular device checked in once at base and then went silent for the full hour.
+		checkins = append(checkins, model.ServerCheckin{
+			DeviceID:     "boox-gocolor7",
+			ReceivedAtMs: base,
+			Endpoint:     "ping",
+		})
+
+		AttachHealthWithOptions(
+			&summary,
+			hbs,
+			checkins,
+			[]string{"phone-1", "boox-gocolor7"},
+			[]string{"boox-gocolor7"},
+		)
+		AttachMissedCheckinsWithOptions(
+			&summary,
+			hbs,
+			checkins,
+			base+60*minMs,
+			[]string{"boox-gocolor7"},
+		)
+
+		if summary.MissingBuckets != 0 {
+			t.Fatalf("MissingBuckets = %d, want 0", summary.MissingBuckets)
+		}
+		if summary.AliveBuckets != 12 {
+			t.Fatalf("AliveBuckets = %d, want 12", summary.AliveBuckets)
+		}
+		if summary.TotalMissedCheckins != 0 {
+			t.Fatalf("TotalMissedCheckins = %d, want 0", summary.TotalMissedCheckins)
+		}
+	})
+}

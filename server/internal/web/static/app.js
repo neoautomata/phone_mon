@@ -41,7 +41,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -452,7 +452,8 @@ function renderHealthForSelection(sel) {
         hb?.platform === "linux" ||
         hb?.platform === "windows";
     const isCleanInactive = isDesktopInactiveHeartbeat(hb);
-    const freshness = isCleanInactive
+    const isIrregular = Boolean(dev.irregular_checkins);
+    const freshness = isCleanInactive || isIrregular
         ? "ok"
         : classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
     const seenText = formatLastSeenText(dev.last_seen_ms);
@@ -463,7 +464,9 @@ function renderHealthForSelection(sel) {
     };
     let html = isCleanInactive
         ? `<span class="pill future">Inactive (${escapeHtml(hb?.source ?? "off")} · ${escapeHtml(seenText)})</span>`
-        : `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
+        : isIrregular
+            ? `<span class="pill future">Irregular check-ins · Last report: ${escapeHtml(seenText)}</span>`
+            : `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
     if (dev.client_cert_cn) {
         html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
     }
@@ -536,7 +539,8 @@ function renderProfileManager() {
         return;
     }
     const table = document.createElement("table");
-    table.innerHTML = "<thead><tr><th>Device</th><th>Profile</th></tr></thead>";
+    table.innerHTML =
+        "<thead><tr><th>Device</th><th>Profile</th><th>Check-ins</th></tr></thead>";
     const tbody = document.createElement("tbody");
     for (const d of devicesCache) {
         const tr = document.createElement("tr");
@@ -560,7 +564,22 @@ function renderProfileManager() {
             void assignDeviceProfile(d.device_id, sel.value);
         });
         tdSel.appendChild(sel);
-        tr.append(tdDev, tdSel);
+        const tdMode = document.createElement("td");
+        const modeSel = document.createElement("select");
+        modeSel.setAttribute("aria-label", `Check-in expectation for ${d.device_id}`);
+        const regOpt = document.createElement("option");
+        regOpt.value = "regular";
+        regOpt.textContent = "Regular (default)";
+        const irrOpt = document.createElement("option");
+        irrOpt.value = "irregular";
+        irrOpt.textContent = "Irregular (occasional)";
+        modeSel.append(regOpt, irrOpt);
+        modeSel.value = d.irregular_checkins ? "irregular" : "regular";
+        modeSel.addEventListener("change", () => {
+            void setDeviceIrregularCheckins(d.device_id, modeSel.value === "irregular");
+        });
+        tdMode.appendChild(modeSel);
+        tr.append(tdDev, tdSel, tdMode);
         tbody.appendChild(tr);
     }
     table.appendChild(tbody);
@@ -749,13 +768,56 @@ async function generatePairingToken() {
                 qrWarningHtml +
                 `<p class="mono token-summary">${encodedSummary}</p>` +
                 `<p>Manual token fallback:</p>` +
-                `<span class="token-code">${escapeHtml(data.pairing_token)}</span>` +
+                `<div class="token-code-row">` +
+                `<code class="token-code">${formatPairingTokenHtml(data.pairing_token)}</code>` +
+                `<button type="button" class="btn-copy-token" id="copyPairingTokenBtn">Copy token</button>` +
+                `</div>` +
                 `</div>`;
+        const copyBtn = document.getElementById("copyPairingTokenBtn");
+        if (copyBtn) {
+            copyBtn.addEventListener("click", () => {
+                void copyTextToClipboard(data.pairing_token, copyBtn);
+            });
+        }
         pairingTokenBox.hidden = false;
     }
     catch {
         showError("The dashboard failed to generate a pairing token.");
     }
+}
+async function copyTextToClipboard(text, btn) {
+    const origLabel = btn.dataset.origLabel || btn.textContent || "Copy token";
+    btn.dataset.origLabel = origLabel;
+    let copied = false;
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+        try {
+            await navigator.clipboard.writeText(text);
+            copied = true;
+        }
+        catch {
+            copied = false;
+        }
+    }
+    if (!copied) {
+        const ta = document.createElement("textarea");
+        ta.value = text;
+        ta.setAttribute("readonly", "");
+        ta.style.position = "fixed";
+        ta.style.opacity = "0";
+        document.body.appendChild(ta);
+        ta.select();
+        try {
+            copied = document.execCommand("copy");
+        }
+        catch {
+            copied = false;
+        }
+        document.body.removeChild(ta);
+    }
+    btn.textContent = copied ? "Copied!" : "Copy failed";
+    window.setTimeout(() => {
+        btn.textContent = origLabel;
+    }, 2000);
 }
 async function generateUnlockQr(explicitDeviceId) {
     const deviceId = typeof explicitDeviceId === "string"
@@ -950,6 +1012,30 @@ async function assignDeviceProfile(deviceId, profileId) {
     }
     catch {
         showError("The dashboard failed to assign the device.");
+    }
+}
+async function setDeviceIrregularCheckins(deviceId, irregular) {
+    try {
+        const res = await fetch("/api/v1/devices/checkin-mode", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+                device_id: deviceId,
+                irregular_checkins: irregular,
+            }),
+        });
+        if (!res.ok) {
+            const errBody = await parseErrorBody(res);
+            showError(errBody.error ||
+                `The dashboard failed to update check-in expectations (HTTP ${res.status}).`);
+            return;
+        }
+        syncErrorBanner();
+        await loadDirectory();
+        await loadTimeline();
+    }
+    catch {
+        showError("The dashboard failed to update check-in expectations.");
     }
 }
 async function loadTimeline() {

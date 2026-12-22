@@ -11,6 +11,7 @@ interface DayRange {
 interface ProfileDeviceFreshnessInput {
 	last_seen_ms: number;
 	paired: boolean;
+	irregular_checkins?: boolean;
 	latest_heartbeat?: {
 		report_interval_minutes?: number;
 		device_class?: string;
@@ -121,6 +122,7 @@ interface PhoneMonHelpersModule {
 		reducedMotion: boolean,
 	): HoldRepeatTiming;
 	escapeHtml(str: string | number | null | undefined): string;
+	formatPairingTokenHtml(token: string): string;
 	fmtDuration(ms: number | undefined): string;
 	fmtMinutes(totalMin: number): string;
 	fmtIsoDateTime(ms: number): string;
@@ -165,6 +167,34 @@ interface Window {
 			/[&<>"']/g,
 			(c) => HTML_ESCAPE_MAP[c] ?? c,
 		);
+	}
+
+	function formatPairingTokenHtml(token: string): string {
+		const raw = String(token ?? "");
+		if (raw.length === 0) {
+			return "";
+		}
+		const chunks: string[] = [];
+		for (let i = 0; i < raw.length; i += 4) {
+			const slice = raw.slice(i, i + 4);
+			let inner = "";
+			for (let j = 0; j < slice.length; j++) {
+				const ch = slice.charAt(j);
+				const escaped = escapeHtml(ch);
+				if (ch >= "0" && ch <= "9") {
+					inner += `<span class="tok-digit">${escaped}</span>`;
+				} else if (
+					(ch >= "A" && ch <= "Z") ||
+					(ch >= "a" && ch <= "z")
+				) {
+					inner += `<span class="tok-letter">${escaped}</span>`;
+				} else {
+					inner += `<span class="tok-sym">${escaped}</span>`;
+				}
+			}
+			chunks.push(`<span class="tok-chunk">${inner}</span>`);
+		}
+		return chunks.join("");
 	}
 
 	function fmtMinutes(totalMin: number): string {
@@ -293,13 +323,14 @@ interface Window {
 		let unpairedCount = 0;
 
 		for (const d of devices) {
-			const f = isDesktopInactiveHeartbeat(d.latest_heartbeat)
-				? "ok"
-				: classifyReportFreshness(
-						d.last_seen_ms,
-						d.latest_heartbeat?.report_interval_minutes || 15,
-						nowMs,
-					);
+			const f =
+				d.irregular_checkins || isDesktopInactiveHeartbeat(d.latest_heartbeat)
+					? "ok"
+					: classifyReportFreshness(
+							d.last_seen_ms,
+							d.latest_heartbeat?.report_interval_minutes || 15,
+							nowMs,
+						);
 			if (freshnessRank(f) > freshnessRank(worst)) {
 				worst = f;
 			}
@@ -744,6 +775,7 @@ interface Window {
 		findLastNonFutureBucketIndex,
 		getHoldRepeatTiming,
 		escapeHtml,
+		formatPairingTokenHtml,
 		fmtDuration,
 		fmtMinutes,
 		fmtIsoDateTime,

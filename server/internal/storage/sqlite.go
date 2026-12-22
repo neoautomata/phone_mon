@@ -38,14 +38,15 @@ var ErrBackdatedReport = errors.New("report contains data older than the most re
 
 // TimelineData holds a consistent snapshot of sessions, health, and tamper events for one timeline query.
 type TimelineData struct {
-	AppSessions     []model.AppSession
-	PipSessions     []model.PipSession
-	MediaSessions   []model.MediaSession
-	HotspotSessions []model.HotspotSession
-	Heartbeats      []model.Heartbeat
-	ServerCheckins  []model.ServerCheckin
-	TamperEvents    []model.TamperEvent
-	DeviceIDs       []string
+	AppSessions        []model.AppSession
+	PipSessions        []model.PipSession
+	MediaSessions      []model.MediaSession
+	HotspotSessions    []model.HotspotSession
+	Heartbeats         []model.Heartbeat
+	ServerCheckins     []model.ServerCheckin
+	TamperEvents       []model.TamperEvent
+	DeviceIDs          []string
+	IrregularDeviceIDs []string
 }
 
 // Store defines persistence operations required by the HTTP server.
@@ -70,6 +71,7 @@ type Store interface {
 	UpsertProfile(ctx context.Context, profileID, displayName string, nowMs int64) error
 	DeleteProfile(ctx context.Context, profileID string) error
 	AssignDeviceProfile(ctx context.Context, deviceID, profileID string) error
+	SetDeviceIrregularCheckins(ctx context.Context, deviceID string, irregular bool) error
 	QueryProfileSessions(ctx context.Context, profileID string, startMs, endMs int64) (
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
@@ -250,7 +252,8 @@ func initSchema(db *sql.DB) error {
 			profile_id TEXT NOT NULL DEFAULT '',
 			client_cert_cn TEXT NOT NULL DEFAULT '',
 			last_seen_ms INTEGER NOT NULL,
-			last_reported_point_ms INTEGER NOT NULL DEFAULT 0
+			last_reported_point_ms INTEGER NOT NULL DEFAULT 0,
+			irregular_checkins INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE TABLE IF NOT EXISTS batches (
 			batch_id TEXT NOT NULL,
@@ -380,6 +383,9 @@ func initSchema(db *sql.DB) error {
 	if err := ensureDeviceLastReportedColumn(db); err != nil {
 		return err
 	}
+	if err := ensureDeviceIrregularCheckinsColumn(db); err != nil {
+		return err
+	}
 	if err := ensureMediaMetadataColumns(db); err != nil {
 		return err
 	}
@@ -455,6 +461,41 @@ func ensureHeartbeatColumns(db *sql.DB) (retErr error) {
 	if !hasOSVersion {
 		if _, err := db.Exec(`ALTER TABLE heartbeats ADD COLUMN os_version TEXT NOT NULL DEFAULT ''`); err != nil {
 			return fmt.Errorf("add heartbeats.os_version column: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureDeviceIrregularCheckinsColumn(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return fmt.Errorf("inspect devices columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close devices table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasCol := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan devices table_info: %w", err)
+		}
+		if name == "irregular_checkins" {
+			hasCol = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate devices table_info: %w", err)
+	}
+	if !hasCol {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN irregular_checkins INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add devices.irregular_checkins column: %w", err)
 		}
 	}
 	return nil
@@ -1033,6 +1074,7 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			d.profile_id,
 			d.client_cert_cn,
 			d.last_seen_ms,
+			d.irregular_checkins,
 			k.paired_at_ms,
 			k.hardware_backed,
 			k.key_fingerprint,
@@ -1069,18 +1111,21 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 	devices = []model.DeviceSummary{}
 	for rows.Next() {
 		var d model.DeviceSummary
+		var irregularCheckins int
 		var pairedAt, hwBacked, lastSeq sql.NullInt64
 		var keyFP sql.NullString
 		var hbTS, usage, notif, access, batt, sdk, intervalMin sql.NullInt64
 		var appVer, devModel, hbSource, devClass, platform, osVer sql.NullString
 		if err := rows.Scan(
 			&d.DeviceID, &d.DeviceLabel, &d.ProfileID, &d.ClientCertCN, &d.LastSeenMs,
+			&irregularCheckins,
 			&pairedAt, &hwBacked, &keyFP, &lastSeq,
 			&hbTS, &usage, &notif, &access, &batt, &appVer, &sdk, &devModel, &intervalMin, &hbSource,
 			&devClass, &platform, &osVer,
 		); err != nil {
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
+		d.IrregularCheckins = irregularCheckins != 0
 		if pairedAt.Valid {
 			d.Paired = true
 			d.PairedAtMs = pairedAt.Int64
@@ -1307,15 +1352,29 @@ func (s *SQLiteStore) QueryDeviceTimelineData(
 	if err != nil {
 		return TimelineData{}, err
 	}
+	var irregularCheckins int
+	var irregularIDs []string
+	err = s.db.QueryRowContext(
+		ctx,
+		`SELECT irregular_checkins FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&irregularCheckins)
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return TimelineData{}, fmt.Errorf("query device irregular_checkins: %w", err)
+	}
+	if irregularCheckins != 0 {
+		irregularIDs = []string{deviceID}
+	}
 	return TimelineData{
-		AppSessions:     apps,
-		PipSessions:     pips,
-		MediaSessions:   media,
-		HotspotSessions: hotspots,
-		Heartbeats:      heartbeats,
-		ServerCheckins:  checkins,
-		TamperEvents:    tamperEvents,
-		DeviceIDs:       []string{deviceID},
+		AppSessions:        apps,
+		PipSessions:        pips,
+		MediaSessions:      media,
+		HotspotSessions:    hotspots,
+		Heartbeats:         heartbeats,
+		ServerCheckins:     checkins,
+		TamperEvents:       tamperEvents,
+		DeviceIDs:          []string{deviceID},
+		IrregularDeviceIDs: irregularIDs,
 	}, nil
 }
 
@@ -1337,7 +1396,7 @@ func (s *SQLiteStore) QueryProfileTimelineData(
 		return TimelineData{}, fmt.Errorf("query profile: %w", err)
 	}
 
-	deviceIDs, err := s.queryProfileDeviceIDsLocked(ctx, profileID)
+	deviceIDs, irregularIDs, err := s.queryProfileDeviceIDsLocked(ctx, profileID)
 	if err != nil {
 		return TimelineData{}, err
 	}
@@ -1371,28 +1430,29 @@ func (s *SQLiteStore) QueryProfileTimelineData(
 		return TimelineData{}, err
 	}
 	return TimelineData{
-		AppSessions:     apps,
-		PipSessions:     pips,
-		MediaSessions:   media,
-		HotspotSessions: hotspots,
-		Heartbeats:      heartbeats,
-		ServerCheckins:  checkins,
-		TamperEvents:    tamperEvents,
-		DeviceIDs:       deviceIDs,
+		AppSessions:        apps,
+		PipSessions:        pips,
+		MediaSessions:      media,
+		HotspotSessions:    hotspots,
+		Heartbeats:         heartbeats,
+		ServerCheckins:     checkins,
+		TamperEvents:       tamperEvents,
+		DeviceIDs:          deviceIDs,
+		IrregularDeviceIDs: irregularIDs,
 	}, nil
 }
 
 func (s *SQLiteStore) queryProfileDeviceIDsLocked(
 	ctx context.Context,
 	profileID string,
-) (deviceIDs []string, retErr error) {
+) (deviceIDs []string, irregularIDs []string, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT device_id FROM devices WHERE profile_id = ? ORDER BY device_id ASC`,
+		`SELECT device_id, irregular_checkins FROM devices WHERE profile_id = ? ORDER BY device_id ASC`,
 		profileID,
 	)
 	if err != nil {
-		return nil, fmt.Errorf("query profile devices: %w", err)
+		return nil, nil, fmt.Errorf("query profile devices: %w", err)
 	}
 	defer func() {
 		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
@@ -1402,15 +1462,19 @@ func (s *SQLiteStore) queryProfileDeviceIDsLocked(
 
 	for rows.Next() {
 		var id string
-		if err := rows.Scan(&id); err != nil {
-			return nil, fmt.Errorf("scan profile device: %w", err)
+		var irregular int
+		if err := rows.Scan(&id, &irregular); err != nil {
+			return nil, nil, fmt.Errorf("scan profile device: %w", err)
 		}
 		deviceIDs = append(deviceIDs, id)
+		if irregular != 0 {
+			irregularIDs = append(irregularIDs, id)
+		}
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("iterate profile devices: %w", err)
+		return nil, nil, fmt.Errorf("iterate profile devices: %w", err)
 	}
-	return deviceIDs, nil
+	return deviceIDs, irregularIDs, nil
 }
 
 // ListProfiles returns all profiles with their assigned devices sorted by display name.
@@ -1571,6 +1635,33 @@ func (s *SQLiteStore) AssignDeviceProfile(ctx context.Context, deviceID, profile
 
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit tx: %w", err)
+	}
+	return nil
+}
+
+// SetDeviceIrregularCheckins sets whether deviceID is expected to check in irregularly.
+func (s *SQLiteStore) SetDeviceIrregularCheckins(ctx context.Context, deviceID string, irregular bool) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	val := 0
+	if irregular {
+		val = 1
+	}
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE devices SET irregular_checkins = ? WHERE device_id = ?`,
+		val, deviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("update device irregular_checkins: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
 	}
 	return nil
 }

@@ -1783,3 +1783,81 @@ func TestIngestClientUpdateEndpoints(t *testing.T) {
 		t.Fatalf("expected 200 and exact bytes for /api/v1/downloads/linux-amd64/phonemon-agentd, got %d", dashClientRec.Code)
 	}
 }
+
+func TestDeviceCheckinModeEndpointAndTimeline(t *testing.T) {
+	base := int64(1_700_000_000_000)
+	const minMs = 60 * 1000
+	nowMs := base + 60*minMs
+
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	ctx := context.Background()
+	if _, err := store.SaveBatch(ctx, model.ReportBatch{
+		BatchID:     "b-boox-1",
+		DeviceID:    "boox-1",
+		DeviceLabel: "Boox GoColor7_2",
+		SentAtMs:    base,
+		Heartbeats: []model.Heartbeat{
+			{
+				TimestampMs:               base,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     15,
+			},
+		},
+	}, "boox-cn", base); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+	if err := store.RecordServerCheckin(ctx, "boox-1", "ping", "boox-cn", base); err != nil {
+		t.Fatalf("RecordServerCheckin: %v", err)
+	}
+
+	// Enable irregular check-ins via POST /api/v1/devices/checkin-mode.
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/checkin-mode", strings.NewReader(`{"device_id":"boox-1","irregular_checkins":true}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Sec-Fetch-Site", "same-origin")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/v1/devices/checkin-mode status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+
+	// Timeline must report 0 missing buckets and 0 missed check-ins.
+	tlURL := "/api/v1/timeline?device_id=boox-1&start_ms=1700000000000&end_ms=1700003600000&bucket_minutes=5"
+	tlRec := httptest.NewRecorder()
+	h.ServeHTTP(tlRec, httptest.NewRequest(http.MethodGet, tlURL, nil))
+	if tlRec.Code != http.StatusOK {
+		t.Fatalf("GET timeline status = %d, body = %s", tlRec.Code, tlRec.Body.String())
+	}
+	var tl struct {
+		MissingBuckets      int `json:"missing_buckets"`
+		InactiveBuckets     int `json:"inactive_buckets"`
+		TotalMissedCheckins int `json:"total_missed_checkins"`
+	}
+	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if tl.MissingBuckets != 0 || tl.InactiveBuckets == 0 || tl.TotalMissedCheckins != 0 {
+		t.Fatalf("unexpected irregular timeline summary: %+v", tl)
+	}
+
+	// Unknown device returns 404.
+	notFoundReq := httptest.NewRequest(http.MethodPost, "/api/v1/devices/checkin-mode", strings.NewReader(`{"device_id":"nope","irregular_checkins":true}`))
+	notFoundReq.Header.Set("Content-Type", "application/json")
+	notFoundReq.Header.Set("Sec-Fetch-Site", "same-origin")
+	notFoundRec := httptest.NewRecorder()
+	h.ServeHTTP(notFoundRec, notFoundReq)
+	if notFoundRec.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown device, got %d", notFoundRec.Code)
+	}
+}

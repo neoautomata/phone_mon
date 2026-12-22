@@ -835,15 +835,63 @@ tr:last-child td {
   font-weight: 600;
 }
 
+.token-code-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 10px;
+}
+
 .token-code {
-  display: block;
-  background: var(--color-primary);
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  row-gap: 4px;
+  background: #0f172a;
   border: 1px solid var(--color-border);
   border-radius: 6px;
-  padding: 8px 10px;
-  color: var(--color-foreground);
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 0.78rem;
+  padding: 10px 12px;
+  color: #f8fafc;
+  font-family: "JetBrains Mono", "Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Liberation Mono", ui-monospace, monospace;
+  font-size: 1rem;
+  line-height: 1.5;
+  letter-spacing: 0.06em;
+  font-variant-ligatures: none;
+  font-feature-settings: "zero" 1;
+  user-select: all;
+}
+
+.tok-chunk {
+  display: inline-block;
+  white-space: nowrap;
+}
+
+.tok-chunk:not(:last-child) {
+  margin-right: 0.6em;
+}
+
+.tok-letter {
+  color: #f8fafc;
+}
+
+.tok-digit {
+  color: #60a5fa;
+  font-weight: 700;
+}
+
+.tok-sym {
+  color: #f87171;
+  font-weight: 700;
+  background: rgba(248, 113, 113, 0.16);
+  border-bottom: 1px solid rgba(248, 113, 113, 0.65);
+  border-radius: 3px;
+  padding: 0 2px;
+}
+
+.btn-copy-token {
+  flex-shrink: 0;
+  padding: 8px 12px;
+  font-size: 0.85rem;
 }
 
 .app-footer {

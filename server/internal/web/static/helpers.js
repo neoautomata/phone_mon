@@ -18,6 +18,33 @@
     function escapeHtml(str) {
         return String(str ?? "").replace(/[&<>"']/g, (c) => HTML_ESCAPE_MAP[c] ?? c);
     }
+    function formatPairingTokenHtml(token) {
+        const raw = String(token ?? "");
+        if (raw.length === 0) {
+            return "";
+        }
+        const chunks = [];
+        for (let i = 0; i < raw.length; i += 4) {
+            const slice = raw.slice(i, i + 4);
+            let inner = "";
+            for (let j = 0; j < slice.length; j++) {
+                const ch = slice.charAt(j);
+                const escaped = escapeHtml(ch);
+                if (ch >= "0" && ch <= "9") {
+                    inner += `<span class="tok-digit">${escaped}</span>`;
+                }
+                else if ((ch >= "A" && ch <= "Z") ||
+                    (ch >= "a" && ch <= "z")) {
+                    inner += `<span class="tok-letter">${escaped}</span>`;
+                }
+                else {
+                    inner += `<span class="tok-sym">${escaped}</span>`;
+                }
+            }
+            chunks.push(`<span class="tok-chunk">${inner}</span>`);
+        }
+        return chunks.join("");
+    }
     function fmtMinutes(totalMin) {
         if (!Number.isFinite(totalMin) || totalMin <= 0)
             return "0m";
@@ -132,7 +159,7 @@
         let staleCount = 0;
         let unpairedCount = 0;
         for (const d of devices) {
-            const f = isDesktopInactiveHeartbeat(d.latest_heartbeat)
+            const f = d.irregular_checkins || isDesktopInactiveHeartbeat(d.latest_heartbeat)
                 ? "ok"
                 : classifyReportFreshness(d.last_seen_ms, d.latest_heartbeat?.report_interval_minutes || 15, nowMs);
             if (freshnessRank(f) > freshnessRank(worst)) {
@@ -508,6 +535,7 @@
         findLastNonFutureBucketIndex,
         getHoldRepeatTiming,
         escapeHtml,
+        formatPairingTokenHtml,
         fmtDuration,
         fmtMinutes,
         fmtIsoDateTime,
