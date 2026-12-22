@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -251,6 +252,10 @@ func Save(path string, cfg Config) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers rejects directory handles with ERROR_ACCESS_DENIED.
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

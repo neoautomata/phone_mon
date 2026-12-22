@@ -14,6 +14,7 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 )
@@ -171,6 +172,10 @@ func (s *SoftwareSigner) SavePKCS8(path string) error {
 }
 
 func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers rejects directory handles with ERROR_ACCESS_DENIED.
+		return nil
+	}
 	d, err := os.Open(dir)
 	if err != nil {
 		return err

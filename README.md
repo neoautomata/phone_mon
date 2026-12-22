@@ -330,7 +330,7 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 Runtime prerequisites: `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
 Build prerequisites (only when building from source): Go 1.26 or newer.
 
-1. Convert your client `.p12` certificate to PEM files (`client_cert_pem` and `client_key_pem`) owned by `root` (`0600`):
+1. Place your unencrypted PEM client certificate and private key in `/etc/phonemon` owned by `root` (`0600`). Copy your `.crt` and `.key` files directly if you already have PEM files. If you only have a `.p12` bundle, extract the PEM files with `openssl pkcs12`:
 
    ```bash
    sudo install -d -m 0700 -o root -g root /etc/phonemon
@@ -364,15 +364,17 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
      sudo ./install-linux.sh
      ```
 
-1. Generate a pairing URI on the PhoneMon dashboard (**Device Pairing (QR Code)**). Pair each monitored non-admin Linux account (never add parent or `sudo` accounts):
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account (never add parent or `sudo` accounts). Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
 
    ```bash
    sudo phonemonctl pair \
      -user <child> \
      -device-id <host-child> \
+     -label "<Device Name>" \
+     -url "https://<your-phonemon-host>/ingest/v1" \
+     -token "<manual-token-from-dashboard>" \
      -cert-pem /etc/phonemon/client.crt \
-     -key-pem /etc/phonemon/client.key \
-     -pair-uri 'phonemon://pair?...'
+     -key-pem /etc/phonemon/client.key
    ```
 
 1. Enable and start the daemon (`phonemon-agentd.service` uses `Type=notify`, `WatchdogSec=60s`, and `RuntimeDirectory=phonemon`):
@@ -405,7 +407,7 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
 
 `PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. Currently, `windows/session-helper/` (`phonemon-session-helper.exe`) runs as a 5-second JSON keepalive scaffold. It reports `WindowTrackerOK: false` and `MediaHelperOK: false` until future builds enable live WinRT and Win32 collectors.
 
-1. Convert your `.p12` bundle to PEM files (`client_cert_pem` and `client_key_pem`) with `openssl pkcs12`. Place `client.crt` and `client.key` in `C:\ProgramData\PhoneMon\`.
+1. Place your unencrypted PEM client certificate (`client.crt`) and private key (`client.key`) in `C:\ProgramData\PhoneMon\`. Do not pack them into a `.p12` file. If your private key has a passphrase, decrypt it first with `openssl pkey -in <key> -out client.key`. If you only have a `.p12` bundle, extract PEM files with `openssl pkcs12`. Delete temporary copies from your Downloads folder afterward.
 
 1. Open an elevated Administrator PowerShell prompt and install `PhoneMonService` using one of two options:
 
@@ -439,15 +441,17 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
      .\windows\install-windows.ps1
      ```
 
-1. Generate a pairing URI on the PhoneMon dashboard. Pair each monitored Standard User account (never add parent or Administrator accounts):
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 
    ```powershell
    & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
      -user <child> `
      -device-id <pc-child> `
+     -label "<Device Name>" `
+     -url "https://<your-phonemon-host>/ingest/v1" `
+     -token "<manual-token-from-dashboard>" `
      -cert-pem "C:\ProgramData\PhoneMon\client.crt" `
-     -key-pem "C:\ProgramData\PhoneMon\client.key" `
-     -pair-uri "phonemon://pair?..."
+     -key-pem "C:\ProgramData\PhoneMon\client.key"
    ```
 
 1. Start and check the service:
