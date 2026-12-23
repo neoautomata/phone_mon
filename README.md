@@ -200,7 +200,6 @@ Every build embeds a UTC version string in the format `YYYY.MM.DD_HHMM-<commit_h
 When Git metadata is unavailable, the build uses `YYYY.MM.DD_HHMM`.
 
 - **Go binaries** (`phonemon-server`, `phonemon-agentd`, `phonemonctl`, `phonemon-winservice`): Install scripts inject the version at link time. Direct `go build` runs read Go VCS metadata or the binary modification timestamp. Run `-version` (or `phonemonctl version`) to print the version.
-- **Windows session helper** (`phonemon-session-helper`): `build.rs` computes the version automatically during `cargo build`. Run `--version` to print the version.
 - **Android app**: `android/app/build.gradle.kts` sets `versionName` automatically at build time. The app displays the version at the bottom of the Settings screen.
 - **Web dashboard**: The server exposes the version at `GET /api/v1/version` and displays it in the footer.
 
@@ -307,7 +306,7 @@ Xiaomi devices stop background services and revoke Accessibility services unless
 
 ## Desktop agents (Linux and Windows)
 
-PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (x64 and ARM64, Home and Pro). Both agents share the Go module in `desktop/`, and Windows pairs it with `windows/session-helper/`.
+PhoneMon supports Linux (Debian testing and other modern systemd distributions) and Windows 10 and 11 (x64 and ARM64, Home and Pro). Both agents share the single Go module in `desktop/`.
 
 ### Selective user monitoring, signing keys, and mTLS
 
@@ -401,7 +400,7 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
 ### Install on Windows (10 / 11 x64 and ARM64, Home & Pro)
 
 Runtime prerequisites: Windows 10 or 11 (`x64` or `ARM64`, Home or Pro) and an elevated Administrator PowerShell prompt.
-Build prerequisites (when building from source): Go 1.26 or newer. Install Rust with the matching MSVC target (`x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc`) to build `phonemon-session-helper.exe`.
+Build prerequisites (when building from source): Go 1.26 or newer.
 
 `PhoneMonService` gates telemetry on active allowlisted WTS user SIDs. It spawns its built-in `phonemon-winservice.exe ui-helper` (as `SYSTEM` in Session N) for foreground app, PiP, and 5-minute idle tracking (`WindowTrackerOK: true`), plus `phonemon-winservice.exe media-helper` (under the user token) for WinRT GSMTC media and audio output tracking (`MediaHelperOK: true`). It also polls Mobile Hotspot/USB tethering, VPN adapters, and Security Event ID `4616`, and serves read-only 7-day activity for `phonemon-winservice.exe status`.
 
@@ -415,7 +414,7 @@ Build prerequisites (when building from source): Go 1.26 or newer. Install Rust 
 
      1. Check the file against its SHA-256 digest in **Client Downloads** (`Get-FileHash -Algorithm SHA256 .\phonemon-windows-*.zip`).
 
-     1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. It detects `phonemon-winservice.exe` (and `phonemon-session-helper.exe`, if present) in its directory, locks `C:\ProgramData\PhoneMon`, copies the binaries, and registers `PhoneMonService` with 5-second restart recovery:
+     1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. It detects `phonemon-winservice.exe` in its directory, locks `C:\ProgramData\PhoneMon`, copies the binary, and registers `PhoneMonService` with 5-second restart recovery:
 
         ```powershell
         Expand-Archive -Path .\phonemon-windows-*.zip -DestinationPath .\phonemon-win -Force

@@ -12,8 +12,6 @@ import (
 	"strings"
 	"syscall"
 	"time"
-
-	"phone_mon/desktop/internal/win/classify"
 )
 
 const psMediaPollScript = `
@@ -26,20 +24,6 @@ function Await-WinRT($op, $resultType) {
     $t.Wait(3000) | Out-Null
     if ($t.IsCompleted -and -not $t.IsFaulted) { return $t.Result }
     return $null
-}
-function Get-AudioHint {
-    $devs = Get-CimInstance Win32_SoundDevice | Where-Object { $_.Status -eq 'OK' }
-    foreach ($d in $devs) {
-        $id = [string]$d.PNPDeviceID
-        $name = [string]$d.Name
-        if ($id -match 'BTHENUM|BTHHFENUM' -or $name -match 'Bluetooth|AirPods|Buds|Headset') {
-            return @{ id = 'BTHENUM\AUDIO'; ff = 3 }
-        }
-        if ($name -match 'Headphone|Headset|Earphone') {
-            return @{ id = 'HDAUDIO\HEADPHONES'; ff = 3 }
-        }
-    }
-    return @{ id = 'HDAUDIO\SPEAKER'; ff = 2 }
 }
 $mgr = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
 while ($true) {
@@ -62,8 +46,7 @@ while ($true) {
             }
         }
     }
-    $aud = Get-AudioHint
-    @{ playing = $playing; source_app = $src; title = $title; artist = $artist; audio_id = $aud.id; audio_ff = $aud.ff } | ConvertTo-Json -Compress
+    @{ playing = $playing; source_app = $src; title = $title; artist = $artist } | ConvertTo-Json -Compress
     Start-Sleep -Seconds 5
 }
 `
@@ -73,8 +56,6 @@ type rawPSMedia struct {
 	SourceApp string `json:"source_app"`
 	Title     string `json:"title"`
 	Artist    string `json:"artist"`
-	AudioID   string `json:"audio_id"`
-	AudioFF   int    `json:"audio_ff"`
 }
 
 // Run polls Windows WinRT GSMTC media playback and audio output in the current user session
@@ -119,6 +100,10 @@ func Run(ctx context.Context, w io.Writer) error {
 		if err := json.Unmarshal([]byte(line), &raw); err != nil {
 			continue
 		}
+		audioOut := "speaker"
+		if raw.Playing {
+			audioOut = queryDefaultAudioOutput()
+		}
 		ev := Event{
 			Type:        "media",
 			TSMs:        time.Now().UnixMilli(),
@@ -126,7 +111,7 @@ func Run(ctx context.Context, w io.Writer) error {
 			SourceApp:   raw.SourceApp,
 			Title:       raw.Title,
 			Artist:      raw.Artist,
-			AudioOutput: classify.AudioOutput(raw.AudioID, raw.AudioFF),
+			AudioOutput: audioOut,
 		}
 		if err := enc.Encode(ev); err != nil {
 			return fmt.Errorf("encode media event: %w", err)

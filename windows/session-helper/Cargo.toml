@@ -1,5 +1,0 @@
-[package]
-name = "phonemon-session-helper"
-version = "0.2.0"
-edition = "2021"
-description = "Per-session Windows helper for PhoneMon (UIPI-safe UI watcher and WinRT GSMTC/WASAPI media monitor)."

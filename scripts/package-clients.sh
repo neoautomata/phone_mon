@@ -9,9 +9,7 @@ CDPATH=""
 #   ./scripts/package-clients.sh [OUTPUT_DIR]
 #
 # Optional environment variables:
-#   PHONEMON_VERSION           Override embedded build version (default: UTC timestamp + git short hash).
-#   PHONEMON_WIN_HELPER_AMD64  Path to pre-built windows-amd64 phonemon-session-helper.exe.
-#   PHONEMON_WIN_HELPER_ARM64  Path to pre-built windows-arm64 phonemon-session-helper.exe.
+#   PHONEMON_VERSION  Override embedded build version (default: UTC timestamp + git short hash).
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)"
 OUT_DIR="${1:-${PHONEMON_UPDATES_DIR:-$ROOT_DIR/dist/updates}}"
@@ -101,34 +99,8 @@ package_linux() {
 EOF
 }
 
-resolve_win_helper() {
-  local arch="$1"
-  local rust_target="$2"
-  local prebuilt_env="$3"
-  local out_path="$4"
-
-  if [[ -n "$prebuilt_env" && -f "$prebuilt_env" ]]; then
-    cp -- "$prebuilt_env" "$out_path"
-    return 0
-  fi
-  if command -v cargo >/dev/null 2>&1 && command -v rustup >/dev/null 2>&1; then
-    if rustup target list --installed 2>/dev/null | grep -qx "$rust_target"; then
-      echo "Building phonemon-session-helper.exe (${BUILD_VERSION}, ${rust_target})..."
-      (
-        cd -- "$ROOT_DIR/windows/session-helper"
-        PHONEMON_VERSION="$BUILD_VERSION" cargo build --release --target "$rust_target"
-      )
-      cp -- "$ROOT_DIR/windows/session-helper/target/${rust_target}/release/phonemon-session-helper.exe" "$out_path"
-      return 0
-    fi
-  fi
-  return 1
-}
-
 package_windows() {
   local arch="$1"
-  local rust_target="$2"
-  local prebuilt_env="$3"
   local target="windows-${arch}"
   local target_dir="${OUT_DIR}/${target}"
   local stage_dir="${WORK_DIR}/${target}"
@@ -144,17 +116,7 @@ package_windows() {
       -o "${target_dir}/phonemon-winservice.exe" ./cmd/phonemon-winservice
   )
 
-  local has_helper=0
-  if resolve_win_helper "$arch" "$rust_target" "$prebuilt_env" "${target_dir}/phonemon-session-helper.exe"; then
-    has_helper=1
-  else
-    echo "Warning: Skipping phonemon-session-helper.exe for ${target} (no Rust target ${rust_target} or prebuilt helper)." >&2
-  fi
-
   cp -- "${target_dir}/phonemon-winservice.exe" "${ROOT_DIR}/windows/install-windows.ps1" "$stage_dir/"
-  if [[ "$has_helper" -eq 1 ]]; then
-    cp -- "${target_dir}/phonemon-session-helper.exe" "$stage_dir/"
-  fi
 
   python3 - "$stage_dir" "${target_dir}/${bundle_name}" <<'PY'
 import os
@@ -171,33 +133,7 @@ PY
   svc_sha="$(file_sha256 "${target_dir}/phonemon-winservice.exe")"
   bundle_sha="$(file_sha256 "${target_dir}/${bundle_name}")"
 
-  if [[ "$has_helper" -eq 1 ]]; then
-    local helper_sha
-    helper_sha="$(file_sha256 "${target_dir}/phonemon-session-helper.exe")"
-    cat > "${target_dir}/latest.json" <<EOF
-{
-  "version": "${BUILD_VERSION}",
-  "target": "${target}",
-  "artifacts": [
-    {
-      "name": "phonemon-winservice.exe",
-      "filename": "phonemon-winservice.exe",
-      "sha256": "${svc_sha}"
-    },
-    {
-      "name": "phonemon-session-helper.exe",
-      "filename": "phonemon-session-helper.exe",
-      "sha256": "${helper_sha}"
-    }
-  ],
-  "bundle": {
-    "filename": "${bundle_name}",
-    "sha256": "${bundle_sha}"
-  }
-}
-EOF
-  else
-    cat > "${target_dir}/latest.json" <<EOF
+  cat > "${target_dir}/latest.json" <<EOF
 {
   "version": "${BUILD_VERSION}",
   "target": "${target}",
@@ -214,12 +150,11 @@ EOF
   }
 }
 EOF
-  fi
 }
 
 package_linux amd64
 package_linux arm64
-package_windows amd64 x86_64-pc-windows-gnu "${PHONEMON_WIN_HELPER_AMD64:-}"
-package_windows arm64 aarch64-pc-windows-gnullvm "${PHONEMON_WIN_HELPER_ARM64:-}"
+package_windows amd64
+package_windows arm64
 
 echo "Packaged client releases (${BUILD_VERSION}) in ${OUT_DIR}"

@@ -83,7 +83,7 @@ func ValidArtifactForTarget(target, artifactName string) bool {
 	case "linux-amd64", "linux-arm64":
 		return artifactName == "phonemon-agentd" || artifactName == "phonemonctl"
 	case "windows-amd64", "windows-arm64":
-		return artifactName == "phonemon-winservice.exe" || artifactName == "phonemon-session-helper.exe"
+		return artifactName == "phonemon-winservice.exe"
 	default:
 		return false
 	}

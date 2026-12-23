@@ -136,11 +136,24 @@ func Run(ctx context.Context, cfgPath string) error {
 	pendingAlerts := make(map[string][]string) // deviceID -> alerts
 	var screenActiveMu sync.RWMutex
 	screenActiveByUID := make(map[string]bool)
+	idleByUID := make(map[string]bool)
 
 	isScreenActive := func(uid string) bool {
 		screenActiveMu.RLock()
 		defer screenActiveMu.RUnlock()
 		return screenActiveByUID[uid]
+	}
+	setUserIdle := func(uid string, idle bool, nowMs int64) {
+		screenActiveMu.Lock()
+		prevIdle := idleByUID[uid]
+		idleByUID[uid] = idle
+		if idle {
+			screenActiveByUID[uid] = false
+		}
+		screenActiveMu.Unlock()
+		if idle && !prevIdle {
+			eng.SetScreenActive(uid, false, nowMs)
+		}
 	}
 
 	addAlert := func(deviceID, alert string) {
@@ -229,8 +242,9 @@ func Run(ctx context.Context, cfgPath string) error {
 					continue
 				}
 				seenActive[sess.UID] = true
-				screenActive := sess.Active && !sess.Locked && dpmsOn
 				screenActiveMu.Lock()
+				userIdle := idleByUID[sess.UID]
+				screenActive := sess.Active && !sess.Locked && dpmsOn && !userIdle
 				screenActiveByUID[sess.UID] = screenActive
 				screenActiveMu.Unlock()
 				eng.SetScreenActive(sess.UID, screenActive, nowMs)
@@ -257,7 +271,7 @@ func Run(ctx context.Context, cfgPath string) error {
 							addAlert(u.DeviceID, sh)
 						}
 					}
-					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, isScreenActive, addAlert, clk)
+					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, isScreenActive, setUserIdle, addAlert, clk)
 				} else if sess.Active && (sess.Type == "tty" || sess.Type == "unspecified") {
 					eng.SetForeground(sess.UID, "linux."+sess.Type, strings.ToUpper(sess.Type)+" Session", nowMs)
 				}
@@ -266,6 +280,10 @@ func Run(ctx context.Context, cfgPath string) error {
 			// Detect logouts of previously active allowlisted users.
 			for uid, wasActive := range activeByUID {
 				if wasActive && !seenActive[uid] {
+					screenActiveMu.Lock()
+					delete(idleByUID, uid)
+					delete(screenActiveByUID, uid)
+					screenActiveMu.Unlock()
 					screenActiveMu.Lock()
 					delete(screenActiveByUID, uid)
 					screenActiveMu.Unlock()
@@ -323,6 +341,7 @@ func ensureHelperRunning(
 	u config.MonitoredUser,
 	eng *tracker.Engine,
 	isScreenActive func(uid string) bool,
+	setUserIdle func(uid string, idle bool, nowMs int64),
 	addAlert func(deviceID, alert string),
 	clk sysclock.Clock,
 ) {
@@ -454,6 +473,9 @@ func ensureHelperRunning(
 			hh.mu.Unlock()
 
 			switch ev.Type {
+			case "idle":
+				const linuxIdleThresholdMs = 5 * 60 * 1000
+				setUserIdle(u.AccountID, ev.IdleMs >= linuxIdleThresholdMs, nowMs)
 			case "focus":
 				id := resolvePIDInRoot(ev.PID, ev.AppID, ev.WMClass)
 				eng.SetForeground(u.AccountID, id.PackageName, id.AppLabel, nowMs)

@@ -45,10 +45,6 @@
                         Remove="uninstall"
                         Wait="yes" />
       </Component>
-
-      <Component Id="HelperBinary" Bitness="always64">
-        <File Id="PhoneMonSessionHelperExe" Source="build\phonemon-session-helper.exe" KeyPath="yes" />
-      </Component>
     </ComponentGroup>
 
     <Component Id="ProtectedDataDir" Directory="DATADIR" Bitness="always64">

@@ -23,7 +23,7 @@ import (
 
 // HelperEvent carries one telemetry or keepalive message from the unprivileged helper to the daemon.
 type HelperEvent struct {
-	Type        string `json:"type"` // "keepalive", "focus", "media", "bridge_status"
+	Type        string `json:"type"` // "keepalive", "focus", "media", "bridge_status", "idle"
 	TimestampMs int64  `json:"ts_ms"`
 	Bridge      string `json:"bridge,omitempty"`
 	AppID       string `json:"app_id,omitempty"`
@@ -36,6 +36,7 @@ type HelperEvent struct {
 	MediaArtist string `json:"media_artist,omitempty"`
 	WindowOK    bool   `json:"window_ok,omitempty"`
 	MediaOK     bool   `json:"media_ok,omitempty"`
+	IdleMs      int64  `json:"idle_ms,omitempty"`
 }
 
 // ActivityProvider returns the 7-day privacy-scoped activity summary for uidStr.

@@ -1,7 +1,7 @@
 #Requires -RunAsAdministrator
 <#
 .SYNOPSIS
-    Idempotent Windows Administrator installer for PhoneMonService and phonemon-session-helper.
+    Idempotent Windows Administrator installer for PhoneMonService.
 .DESCRIPTION
     Supports both Windows x64 (amd64) and Windows on ARM (arm64). Builds binaries for the
     target architecture, restricts C:\ProgramData\PhoneMon to SYSTEM and Administrators only,
@@ -43,18 +43,13 @@ if ($Arch -eq "auto") {
     }
 }
 
-$rustTarget = if ($Arch -eq "arm64") { "aarch64-pc-windows-msvc" } else { "x86_64-pc-windows-msvc" }
-Write-Host "Target Windows architecture: $Arch (Rust target: $rustTarget)"
+Write-Host "Target Windows architecture: $Arch"
 
 $prebuiltService = Join-Path $PSScriptRoot "phonemon-winservice.exe"
-$prebuiltHelper = Join-Path $PSScriptRoot "phonemon-session-helper.exe"
 $usePrebuilt = Test-Path -LiteralPath $prebuiltService -PathType Leaf
 
 if ($usePrebuilt) {
     Assert-NoReparsePoints -TargetPath $prebuiltService
-    if (Test-Path -LiteralPath $prebuiltHelper -PathType Leaf) {
-        Assert-NoReparsePoints -TargetPath $prebuiltHelper
-    }
     foreach ($tool in @("sc.exe", "icacls.exe")) {
         if (-not (Get-Command $tool -ErrorAction SilentlyContinue)) {
             throw "Required command '$tool' is not installed."
@@ -101,10 +96,6 @@ function Copy-BinaryIfDifferent {
 if ($usePrebuilt) {
     Write-Host "Installing pre-compiled phonemon-winservice.exe from $PSScriptRoot..."
     Copy-BinaryIfDifferent -SourcePath $prebuiltService -DestPath (Join-Path $InstallDir "phonemon-winservice.exe")
-    if (Test-Path -LiteralPath $prebuiltHelper -PathType Leaf) {
-        Write-Host "Installing pre-compiled phonemon-session-helper.exe from $PSScriptRoot..."
-        Copy-BinaryIfDifferent -SourcePath $prebuiltHelper -DestPath (Join-Path $InstallDir "phonemon-session-helper.exe")
-    }
 } else {
     function Get-BuildVersion {
         if (-not [string]::IsNullOrWhiteSpace($env:PHONEMON_VERSION)) {
@@ -136,21 +127,6 @@ if ($usePrebuilt) {
         if ($LASTEXITCODE -ne 0) { throw "go build failed with exit code $LASTEXITCODE" }
     } finally {
         Pop-Location
-    }
-
-    if (Get-Command cargo -ErrorAction SilentlyContinue) {
-        Write-Host "Building phonemon-session-helper.exe ($BuildVersion, $rustTarget)..."
-        Push-Location (Join-Path $RepoRoot "windows\session-helper")
-        try {
-            $env:PHONEMON_VERSION = $BuildVersion
-            & cargo build --release --target $rustTarget
-            if ($LASTEXITCODE -ne 0) { throw "cargo build failed with exit code $LASTEXITCODE" }
-            Copy-Item -Force "target\$rustTarget\release\phonemon-session-helper.exe" (Join-Path $InstallDir "phonemon-session-helper.exe")
-        } finally {
-            Pop-Location
-        }
-    } else {
-        Write-Warning "cargo is not installed. Skipping phonemon-session-helper.exe build. Install Rust with target $rustTarget to build the session helper."
     }
 }
 

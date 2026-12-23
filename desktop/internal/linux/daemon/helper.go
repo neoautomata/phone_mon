@@ -10,6 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -75,6 +77,9 @@ func RunHelper(ctx context.Context) error {
 
 	// 3. Stream PipeWire audio playback and sink classification via pw-dump -m.
 	go watchPipeWire(helperCtx, send)
+
+	// 4. Poll GNOME Mutter / freedesktop ScreenSaver D-Bus idle timer every 15 seconds.
+	go watchSessionIdle(helperCtx, send)
 
 	<-helperCtx.Done()
 	return nil
@@ -186,4 +191,74 @@ func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
 		_ = cmd.Wait()
 		time.Sleep(3 * time.Second)
 	}
+}
+
+func watchSessionIdle(ctx context.Context, send func(ipc.HelperEvent)) {
+	if _, err := exec.LookPath("gdbus"); err != nil {
+		return
+	}
+	poll := func() {
+		if ms, ok := querySessionIdleMs(ctx); ok {
+			send(ipc.HelperEvent{Type: "idle", IdleMs: ms})
+		}
+	}
+	poll()
+	ticker := time.NewTicker(15 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			poll()
+		}
+	}
+}
+
+func querySessionIdleMs(ctx context.Context) (int64, bool) {
+	queries := [][]string{
+		{
+			"call", "--session",
+			"--dest", "org.gnome.Mutter.IdleMonitor",
+			"--object-path", "/org/gnome/Mutter/IdleMonitor/Core",
+			"--method", "org.gnome.Mutter.IdleMonitor.GetIdletime",
+		},
+		{
+			"call", "--session",
+			"--dest", "org.freedesktop.ScreenSaver",
+			"--object-path", "/org/freedesktop/ScreenSaver",
+			"--method", "org.freedesktop.ScreenSaver.GetSessionIdleTime",
+		},
+	}
+	for _, args := range queries {
+		qCtx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		out, err := exec.CommandContext(qCtx, "gdbus", args...).Output()
+		cancel()
+		if err != nil {
+			continue
+		}
+		if ms, ok := parseGdbusIdleMs(string(out)); ok {
+			return ms, true
+		}
+	}
+	return 0, false
+}
+
+// parseGdbusIdleMs extracts the millisecond count from gdbus output such as "(uint64 42500,)" or "(uint32 12000,)".
+func parseGdbusIdleMs(raw string) (int64, bool) {
+	trimmed := strings.TrimSpace(raw)
+	trimmed = strings.TrimPrefix(trimmed, "(")
+	trimmed = strings.TrimSuffix(trimmed, ")")
+	trimmed = strings.TrimSuffix(trimmed, ",")
+	trimmed = strings.TrimSpace(trimmed)
+	fields := strings.Fields(trimmed)
+	if len(fields) == 0 {
+		return 0, false
+	}
+	valStr := fields[len(fields)-1]
+	n, err := strconv.ParseInt(valStr, 10, 64)
+	if err != nil || n < 0 {
+		return 0, false
+	}
+	return n, true
 }
