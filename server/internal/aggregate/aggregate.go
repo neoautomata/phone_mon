@@ -4,6 +4,7 @@ package aggregate
 import (
 	"math"
 	"sort"
+	"strings"
 
 	"phone_mon/server/internal/model"
 )
@@ -262,6 +263,7 @@ func BuildTimeline(
 	var lockedAll []interval
 	lockedByPkg := make(map[string][]interval)
 	lockedByKey := make(map[mediaKey][]interval)
+	mediaTitleByEntry := make(map[string][]interval)
 	var clippedLocked []model.MediaSession
 	var clippedMedia []model.MediaSession
 
@@ -279,9 +281,7 @@ func BuildTimeline(
 		clippedMedia = append(clippedMedia, copySession)
 
 		if titleEntry := formatMediaTitleEntry(labels, s); titleEntry != "" {
-			distribute(buckets, windowStartMs, bucketMs, clippedStart, clippedEnd, func(b *Bucket, _ int64) {
-				b.MediaTitles = appendUniqueString(b.MediaTitles, titleEntry)
-			})
+			mediaTitleByEntry[titleEntry] = append(mediaTitleByEntry[titleEntry], interval{start: clippedStart, end: clippedEnd})
 		}
 
 		if s.ScreenState != "locked" {
@@ -293,6 +293,60 @@ func BuildTimeline(
 		key := mediaKey{pkg: s.PackageName, output: s.AudioOutput}
 		lockedByKey[key] = append(lockedByKey[key], iv)
 		clippedLocked = append(clippedLocked, copySession)
+	}
+
+	if len(mediaTitleByEntry) > 0 {
+		bucketTitleDurs := make([]map[string]int64, len(buckets))
+		for title, ivs := range mediaTitleByEntry {
+			t := title
+			for _, iv := range mergeIntervals(ivs) {
+				firstIdx := int((iv.start - windowStartMs) / bucketMs)
+				lastIdx := int((iv.end - 1 - windowStartMs) / bucketMs)
+				if firstIdx < 0 {
+					firstIdx = 0
+				}
+				if lastIdx >= len(buckets) {
+					lastIdx = len(buckets) - 1
+				}
+				for i := firstIdx; i <= lastIdx; i++ {
+					oStart := iv.start
+					if buckets[i].StartMs > oStart {
+						oStart = buckets[i].StartMs
+					}
+					oEnd := iv.end
+					if buckets[i].EndMs < oEnd {
+						oEnd = buckets[i].EndMs
+					}
+					if oEnd > oStart {
+						if bucketTitleDurs[i] == nil {
+							bucketTitleDurs[i] = make(map[string]int64)
+						}
+						bucketTitleDurs[i][t] += oEnd - oStart
+					}
+				}
+			}
+		}
+		for i, durMap := range bucketTitleDurs {
+			if len(durMap) == 0 {
+				continue
+			}
+			titles := make([]string, 0, len(durMap))
+			for t := range durMap {
+				titles = append(titles, t)
+			}
+			sort.Slice(titles, func(a, b int) bool {
+				da, db := durMap[titles[a]], durMap[titles[b]]
+				if da != db {
+					return da > db
+				}
+				la, lb := strings.ToLower(titles[a]), strings.ToLower(titles[b])
+				if la != lb {
+					return la < lb
+				}
+				return titles[a] < titles[b]
+			})
+			buckets[i].MediaTitles = titles
+		}
 	}
 
 	var totalLockedMediaMs int64
@@ -443,15 +497,6 @@ func formatMediaTitleEntry(labels map[string]string, s model.MediaSession) strin
 		return track
 	}
 	return appName + ": " + track
-}
-
-func appendUniqueString(slice []string, item string) []string {
-	for _, existing := range slice {
-		if existing == item {
-			return slice
-		}
-	}
-	return append(slice, item)
 }
 
 func mergeIntervals(in []interval) []interval {

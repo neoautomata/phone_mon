@@ -187,6 +187,97 @@
             unpairedCount,
         };
     }
+    function compareDeviceNames(a, b) {
+        const nameA = (a.device_label || a.device_id).toLowerCase();
+        const nameB = (b.device_label || b.device_id).toLowerCase();
+        if (nameA !== nameB) {
+            return nameA < nameB ? -1 : 1;
+        }
+        if (a.device_id !== b.device_id) {
+            return a.device_id < b.device_id ? -1 : 1;
+        }
+        return 0;
+    }
+    function buildCombinedHealthRollup(devices, nowMs = Date.now()) {
+        const sorted = devices.slice().sort(compareDeviceNames);
+        const issues = [];
+        let healthyCount = 0;
+        for (const d of sorted) {
+            const name = d.device_label || d.device_id;
+            const hb = d.latest_heartbeat;
+            const isDesktop = hb?.device_class === "desktop" ||
+                hb?.platform === "linux" ||
+                hb?.platform === "windows";
+            const isCleanInactive = isDesktopInactiveHeartbeat(hb);
+            const isIrregular = Boolean(d.irregular_checkins);
+            const freshness = isCleanInactive || isIrregular
+                ? "ok"
+                : classifyReportFreshness(d.last_seen_ms, hb?.report_interval_minutes || 15, nowMs);
+            const devIssues = [];
+            if (freshness === "warn") {
+                devIssues.push({
+                    device_id: d.device_id,
+                    device_name: name,
+                    severity: "warn",
+                    label: "overdue",
+                });
+            }
+            else if (freshness === "stale") {
+                devIssues.push({
+                    device_id: d.device_id,
+                    device_name: name,
+                    severity: "stale",
+                    label: "stale",
+                });
+            }
+            if (!d.paired) {
+                devIssues.push({
+                    device_id: d.device_id,
+                    device_name: name,
+                    severity: "warn",
+                    label: "unpaired",
+                });
+            }
+            if (hb) {
+                const checks = isDesktop
+                    ? [
+                        [hb.usage_access_granted, "Session OFF"],
+                        [hb.notification_access_granted, "Media OFF"],
+                        [hb.accessibility_enabled, "Window Tracker OFF"],
+                        [hb.battery_opt_ignored, "Watchdog OFF"],
+                    ]
+                    : [
+                        [hb.usage_access_granted, "Usage OFF"],
+                        [hb.notification_access_granted, "Notifications OFF"],
+                        [hb.accessibility_enabled, "Accessibility/PiP OFF"],
+                        [hb.battery_opt_ignored, "No Battery Opt OFF"],
+                    ];
+                for (const [ok, label] of checks) {
+                    if (!ok) {
+                        devIssues.push({
+                            device_id: d.device_id,
+                            device_name: name,
+                            severity: "warn",
+                            label,
+                        });
+                    }
+                }
+            }
+            if (devIssues.length === 0) {
+                healthyCount++;
+            }
+            else {
+                for (const issue of devIssues) {
+                    issues.push(issue);
+                }
+            }
+        }
+        return {
+            totalDevices: sorted.length,
+            healthyCount,
+            issues,
+        };
+    }
     function isEmptyFutureBucket(bucket, nowMs = Date.now()) {
         if (!(bucket.start_ms > nowMs)) {
             return false;
@@ -524,11 +615,70 @@
             a.package_name.localeCompare(b.package_name));
         return result;
     }
+    function parseDashboardSelection(raw) {
+        if (!raw)
+            return null;
+        if (raw.startsWith("profile:")) {
+            const id = raw.slice("profile:".length).trim();
+            return id ? { kind: "profile", id } : null;
+        }
+        if (raw.startsWith("device:")) {
+            const id = raw.slice("device:".length).trim();
+            return id ? { kind: "device", id } : null;
+        }
+        if (raw.startsWith("devices:")) {
+            const parts = raw
+                .slice("devices:".length)
+                .split(",")
+                .map((s) => s.trim())
+                .filter((s) => s.length > 0);
+            const seen = new Set();
+            const ids = [];
+            for (const id of parts) {
+                if (!seen.has(id)) {
+                    seen.add(id);
+                    ids.push(id);
+                }
+            }
+            if (ids.length === 0)
+                return null;
+            if (ids.length === 1)
+                return { kind: "device", id: ids[0] };
+            return { kind: "devices", ids };
+        }
+        return null;
+    }
+    function serializeDashboardSelection(sel) {
+        if (!sel)
+            return "";
+        if (sel.kind === "profile")
+            return `profile:${sel.id}`;
+        if (sel.kind === "device")
+            return `device:${sel.id}`;
+        if (sel.ids.length === 0)
+            return "";
+        if (sel.ids.length === 1)
+            return `device:${sel.ids[0]}`;
+        return `devices:${sel.ids.join(",")}`;
+    }
+    function buildTimelineQueryParams(sel, startMs, endMs, bucketMinutes) {
+        const targetParams = sel.kind === "profile"
+            ? `profile_id=${encodeURIComponent(sel.id)}`
+            : sel.kind === "device"
+                ? `device_id=${encodeURIComponent(sel.id)}`
+                : sel.ids
+                    .map((id) => `device_id=${encodeURIComponent(id)}`)
+                    .join("&");
+        return (`${targetParams}` +
+            `&start_ms=${startMs}&end_ms=${endMs}` +
+            `&bucket_minutes=${encodeURIComponent(String(bucketMinutes))}`);
+    }
     global.PhoneMonHelpers = {
         classifyReportFreshness,
         formatLastSeenText,
         isDesktopInactiveHeartbeat,
         aggregateProfileFreshness,
+        buildCombinedHealthRollup,
         isEmptyFutureBucket,
         canStepForwardPeriod,
         findContiguousBucketIndex,
@@ -544,5 +694,8 @@
         validateAutoRefreshMinutes,
         shouldPersistPairIngestUrl,
         mergeMediaSessionsForDisplay,
+        parseDashboardSelection,
+        serializeDashboardSelection,
+        buildTimelineQueryParams,
     };
 })(globalThis);

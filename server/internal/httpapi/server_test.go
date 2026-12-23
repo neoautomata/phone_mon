@@ -11,6 +11,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -983,6 +984,10 @@ func (s timelineErrStore) QueryDeviceTimelineData(_ context.Context, _ string, _
 	return storage.TimelineData{}, errors.New("timeline db unavailable")
 }
 
+func (s timelineErrStore) QueryDevicesTimelineData(_ context.Context, _ []string, _, _ int64) (storage.TimelineData, error) {
+	return storage.TimelineData{}, errors.New("multi-device timeline db unavailable")
+}
+
 func (s timelineErrStore) QueryProfileTimelineData(_ context.Context, _ string, _, _ int64) (storage.TimelineData, error) {
 	return storage.TimelineData{}, errors.New("profile timeline db unavailable")
 }
@@ -1002,6 +1007,7 @@ func TestTimelineHealthQueryErrorMessage(t *testing.T) {
 
 	for _, query := range []string{
 		"device_id=kid-1&start_ms=1700000000000&end_ms=1700000600000",
+		"device_id=kid-1&device_id=kid-2&start_ms=1700000000000&end_ms=1700000600000",
 		"profile_id=alex&start_ms=1700000000000&end_ms=1700000600000",
 	} {
 		req := httptest.NewRequest(http.MethodGet, "/api/v1/timeline?"+query, nil)
@@ -1873,5 +1879,112 @@ func TestDeviceCheckinModeEndpointAndTimeline(t *testing.T) {
 	h.ServeHTTP(notFoundRec, notFoundReq)
 	if notFoundRec.Code != http.StatusNotFound {
 		t.Fatalf("expected 404 for unknown device, got %d", notFoundRec.Code)
+	}
+}
+
+func TestMultiDeviceTimelineEndpoint(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	for _, tc := range []struct {
+		id    string
+		pkg   string
+		start int64
+		end   int64
+	}{
+		{"dev-1", "com.one", base, base + 120_000},
+		{"dev-2", "com.two", base + 120_000, base + 300_000},
+		{"dev-3", "com.three", base, base + 300_000},
+	} {
+		_, err := store.SaveBatch(ctx, model.ReportBatch{
+			BatchID:     "b-" + tc.id,
+			DeviceID:    tc.id,
+			DeviceLabel: tc.id,
+			SentAtMs:    tc.end,
+			AppSessions: []model.AppSession{
+				{
+					ID:          "s-" + tc.id,
+					PackageName: tc.pkg,
+					AppLabel:    tc.pkg,
+					StartMs:     tc.start,
+					EndMs:       tc.end,
+					Category:    "foreground",
+				},
+			},
+		}, tc.id+"-cn", tc.end)
+		if err != nil {
+			t.Fatalf("SaveBatch(%s): %v", tc.id, err)
+		}
+	}
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+		Now:   func() time.Time { return time.UnixMilli(base + 600_000) },
+	})
+
+	// Combine dev-1 and dev-2 without a profile; dev-3 must be excluded.
+	rec := httptest.NewRecorder()
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=dev-1&device_id=dev-2&start_ms=1700000000000&end_ms=1700000600000&bucket_minutes=5",
+		nil,
+	)
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("GET multi-device timeline status = %d, body = %s", rec.Code, rec.Body.String())
+	}
+	var tl struct {
+		TotalForegroundMs int64 `json:"total_foreground_ms"`
+		AppTotals         []struct {
+			PackageName string `json:"package_name"`
+			DurationMs  int64  `json:"duration_ms"`
+		} `json:"app_totals"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &tl); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if tl.TotalForegroundMs != 300_000 {
+		t.Fatalf("TotalForegroundMs = %d, want 300000", tl.TotalForegroundMs)
+	}
+	if len(tl.AppTotals) != 2 {
+		t.Fatalf("AppTotals = %+v, want 2 apps", tl.AppTotals)
+	}
+
+	// Reject combining device_id and profile_id.
+	badRec := httptest.NewRecorder()
+	h.ServeHTTP(badRec, httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=dev-1&device_id=dev-2&profile_id=alex&start_ms=1700000000000&end_ms=1700000600000",
+		nil,
+	))
+	if badRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for device_id + profile_id, got %d", badRec.Code)
+	}
+
+	// Reject invalid device_id in repeated list.
+	invalidRec := httptest.NewRecorder()
+	h.ServeHTTP(invalidRec, httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=dev-1&device_id=bad/id&start_ms=1700000000000&end_ms=1700000600000",
+		nil,
+	))
+	if invalidRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for invalid device_id, got %d", invalidRec.Code)
+	}
+
+	// Reject more than 64 device_id values.
+	var parts []string
+	for i := 0; i < 65; i++ {
+		parts = append(parts, "device_id=d"+strconv.Itoa(i))
+	}
+	tooManyRec := httptest.NewRecorder()
+	h.ServeHTTP(tooManyRec, httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?"+strings.Join(parts, "&")+"&start_ms=1700000000000&end_ms=1700000600000",
+		nil,
+	))
+	if tooManyRec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for >64 device_ids, got %d", tooManyRec.Code)
 	}
 }

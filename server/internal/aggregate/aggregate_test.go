@@ -1219,3 +1219,58 @@ func TestIrregularCheckinDevicesAreInactiveAndSkipMissedCheckins(t *testing.T) {
 		}
 	})
 }
+
+func TestBucketMediaTitlesSortedByDurationDescThenTitleAsc(t *testing.T) {
+	base := int64(1_700_000_000_000)
+	media := []model.MediaSession{
+		{
+			ID:          "m1",
+			PackageName: "com.spotify.music",
+			AppLabel:    "Spotify",
+			StartMs:     base,
+			EndMs:       base + 60_000, // 1m (tie with m3)
+			ScreenState: "screen_on",
+			AudioOutput: "speaker",
+			MediaTitle:  "Zeta Song",
+		},
+		{
+			ID:          "m2",
+			PackageName: "com.spotify.music",
+			AppLabel:    "Spotify",
+			StartMs:     base + 60_000,
+			EndMs:       base + 240_000, // 3m (longest)
+			ScreenState: "screen_on",
+			AudioOutput: "speaker",
+			MediaTitle:  "Middle Song",
+		},
+		{
+			ID:          "m3",
+			PackageName: "com.spotify.music",
+			AppLabel:    "Spotify",
+			StartMs:     base + 240_000,
+			EndMs:       base + 300_000, // 1m (tie with m1, A-Z before Zeta)
+			ScreenState: "screen_on",
+			AudioOutput: "speaker",
+			MediaTitle:  "alpha song",
+		},
+	}
+
+	summary := BuildTimeline(base, base+300_000, 5, nil, nil, media)
+	if len(summary.Buckets) != 1 {
+		t.Fatalf("len(Buckets) = %d, want 1", len(summary.Buckets))
+	}
+	want := []string{
+		"Spotify: Middle Song",
+		"Spotify: alpha song",
+		"Spotify: Zeta Song",
+	}
+	got := summary.Buckets[0].MediaTitles
+	if len(got) != len(want) {
+		t.Fatalf("MediaTitles = %v, want %v", got, want)
+	}
+	for i := range want {
+		if got[i] != want[i] {
+			t.Fatalf("MediaTitles[%d] = %q, want %q (full: %v)", i, got[i], want[i], got)
+		}
+	}
+}

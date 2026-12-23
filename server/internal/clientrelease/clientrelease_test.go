@@ -127,3 +127,36 @@ func TestResolveBundle(t *testing.T) {
 		t.Fatalf("expected error for .zip bundle on linux target")
 	}
 }
+
+func TestResolveLatestSortsArtifactsByFilename(t *testing.T) {
+	root := t.TempDir()
+	linuxDir := filepath.Join(root, "linux-amd64")
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeBinary(t, filepath.Join(linuxDir, "phonemon-agentd"), []byte("agentd"))
+	writeBinary(t, filepath.Join(linuxDir, "phonemonctl"), []byte("ctl"))
+	// List phonemonctl before phonemon-agentd in manifest JSON; output must be sorted A-Z by filename.
+	manifest := `{
+		"version": "2026.12.23_1000",
+		"target": "linux-amd64",
+		"artifacts": [
+			{"name": "phonemonctl", "filename": "phonemonctl"},
+			{"name": "phonemon-agentd", "filename": "phonemon-agentd"}
+		]
+	}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	rel, err := ResolveLatest(root, "linux-amd64")
+	if err != nil {
+		t.Fatalf("ResolveLatest failed: %v", err)
+	}
+	if len(rel.Artifacts) != 2 {
+		t.Fatalf("len(Artifacts) = %d, want 2", len(rel.Artifacts))
+	}
+	if rel.Artifacts[0].Filename != "phonemon-agentd" || rel.Artifacts[1].Filename != "phonemonctl" {
+		t.Fatalf("unexpected artifact order: %+v", rel.Artifacts)
+	}
+}

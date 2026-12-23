@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 )
 
@@ -186,6 +187,18 @@ func ResolveLatest(updatesDir, target string) (Release, error) {
 			Path:      artifactPath,
 		})
 	}
+
+	sort.Slice(artifacts, func(i, j int) bool {
+		li := strings.ToLower(artifacts[i].Filename)
+		lj := strings.ToLower(artifacts[j].Filename)
+		if li != lj {
+			return li < lj
+		}
+		if artifacts[i].Filename != artifacts[j].Filename {
+			return artifacts[i].Filename < artifacts[j].Filename
+		}
+		return artifacts[i].Name < artifacts[j].Name
+	})
 
 	var bundle *Artifact
 	if m.Bundle != nil {

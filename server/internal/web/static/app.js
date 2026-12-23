@@ -7,6 +7,11 @@ function requireElement(id) {
     return el;
 }
 const deviceSelect = requireElement("deviceSelect");
+const multiDevicePicker = requireElement("multiDevicePicker");
+const multiDeviceBtn = requireElement("multiDeviceBtn");
+const multiDeviceMenu = requireElement("multiDeviceMenu");
+const multiDeviceList = requireElement("multiDeviceList");
+const multiDeviceClearBtn = requireElement("multiDeviceClearBtn");
 const prevDayBtn = requireElement("prevDayBtn");
 const dateInput = requireElement("dateInput");
 const nextDayBtn = requireElement("nextDayBtn");
@@ -41,11 +46,13 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, aggregateProfileFreshness, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
 let tamperError = "";
+let currentSelection = null;
+let healthDetailsExpanded = false;
 let directoryReqId = 0;
 let timelineAbort = null;
 let autoRefreshTimer = null;
@@ -289,15 +296,128 @@ function syncErrorBanner() {
     errorBanner.hidden = true;
 }
 function parseSelection(val) {
-    if (!val)
-        return null;
-    if (val.startsWith("profile:")) {
-        return { kind: "profile", id: val.slice("profile:".length) };
+    return parseDashboardSelection(val);
+}
+function setMultiDeviceMenuOpen(open) {
+    multiDeviceMenu.hidden = !open;
+    multiDeviceBtn.setAttribute("aria-expanded", open ? "true" : "false");
+}
+function syncMultiDeviceButton() {
+    const hasEnoughDevices = devicesCache.length >= 2;
+    multiDeviceBtn.disabled = !hasEnoughDevices;
+    if (!hasEnoughDevices) {
+        setMultiDeviceMenuOpen(false);
+        multiDeviceBtn.classList.remove("active");
+        multiDeviceBtn.textContent = "Multi-device";
+        multiDeviceBtn.title = "Add at least 2 devices to use multi-device view";
+        return;
     }
-    if (val.startsWith("device:")) {
-        return { kind: "device", id: val.slice("device:".length) };
+    if (currentSelection?.kind === "devices") {
+        multiDeviceBtn.classList.add("active");
+        multiDeviceBtn.textContent = `Multi-device (${currentSelection.ids.length})`;
+        multiDeviceBtn.title = "Edit selected devices";
     }
-    return null;
+    else {
+        multiDeviceBtn.classList.remove("active");
+        multiDeviceBtn.textContent = "Multi-device";
+        multiDeviceBtn.title = "Select multiple devices to view combined activity";
+    }
+}
+function syncDeviceSelectCustomOption() {
+    const existing = deviceSelect.querySelector('option[data-custom-multi="1"]');
+    if (currentSelection?.kind === "devices") {
+        const val = serializeDashboardSelection(currentSelection);
+        const label = `Selected devices (${currentSelection.ids.length})`;
+        if (existing) {
+            existing.value = val;
+            existing.textContent = label;
+        }
+        else {
+            const opt = document.createElement("option");
+            opt.dataset.customMulti = "1";
+            opt.value = val;
+            opt.textContent = label;
+            deviceSelect.insertBefore(opt, deviceSelect.firstChild);
+        }
+        deviceSelect.value = val;
+        return;
+    }
+    if (existing) {
+        existing.remove();
+    }
+    if (currentSelection) {
+        const serialized = serializeDashboardSelection(currentSelection);
+        if (Array.from(deviceSelect.options).some((opt) => opt.value === serialized)) {
+            deviceSelect.value = serialized;
+        }
+    }
+}
+function renderMultiDevicePicker() {
+    multiDeviceList.innerHTML = "";
+    const checkedIds = new Set();
+    if (currentSelection?.kind === "devices") {
+        for (const id of currentSelection.ids) {
+            checkedIds.add(id);
+        }
+    }
+    else if (currentSelection?.kind === "device") {
+        checkedIds.add(currentSelection.id);
+    }
+    if (devicesCache.length === 0) {
+        multiDeviceList.innerHTML =
+            '<div class="empty">No devices registered yet.</div>';
+        multiDeviceClearBtn.disabled = true;
+        syncMultiDeviceButton();
+        return;
+    }
+    multiDeviceClearBtn.disabled = checkedIds.size === 0;
+    for (const d of devicesCache) {
+        const row = document.createElement("label");
+        row.className = "multi-device-item";
+        const cb = document.createElement("input");
+        cb.type = "checkbox";
+        cb.value = d.device_id;
+        cb.checked = checkedIds.has(d.device_id);
+        cb.addEventListener("change", () => {
+            handleMultiDeviceCheckboxChange();
+        });
+        const text = document.createElement("span");
+        text.className = "multi-device-item-label";
+        const label = d.device_label || d.device_id;
+        text.innerHTML =
+            label !== d.device_id
+                ? `${escapeHtml(label)} <span class="multi-device-item-id">(${escapeHtml(d.device_id)})</span>`
+                : `<span class="multi-device-item-id">${escapeHtml(d.device_id)}</span>`;
+        text.title = `${label} (${d.device_id})`;
+        row.append(cb, text);
+        multiDeviceList.appendChild(row);
+    }
+    syncMultiDeviceButton();
+}
+function handleMultiDeviceCheckboxChange() {
+    const checked = Array.from(multiDeviceList.querySelectorAll('input[type="checkbox"]:checked')).map((cb) => cb.value);
+    multiDeviceClearBtn.disabled = checked.length === 0;
+    pendingPeriodNav = null;
+    if (checked.length >= 2) {
+        currentSelection = { kind: "devices", ids: checked };
+    }
+    else if (checked.length === 1) {
+        currentSelection = { kind: "device", id: checked[0] };
+    }
+    else {
+        currentSelection = null;
+    }
+    if (currentSelection) {
+        writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
+    }
+    syncDeviceSelectCustomOption();
+    syncMultiDeviceButton();
+    if (!currentSelection) {
+        renderHealthForSelection(null);
+        clearSummary();
+        return;
+    }
+    void loadTimeline();
 }
 async function parseErrorBody(res) {
     try {
@@ -346,9 +466,12 @@ async function loadDirectory() {
         devicesCache = devData.devices ?? [];
         profilesCache = profData.profiles ?? [];
         tamperCache = tamperData.events ?? [];
-        const prev = deviceSelect.value || readPref(PREF_SELECTED_TARGET);
+        const prev = serializeDashboardSelection(currentSelection) ||
+            deviceSelect.value ||
+            readPref(PREF_SELECTED_TARGET);
         deviceSelect.innerHTML = "";
         const validValues = new Set();
+        const validDeviceIds = new Set();
         if (profilesCache.length > 0) {
             const group = document.createElement("optgroup");
             group.label = "Profiles (Combined)";
@@ -373,6 +496,7 @@ async function loadDirectory() {
                 opt.textContent = `${d.device_label || d.device_id} (${d.device_id})`;
                 group.appendChild(opt);
                 validValues.add(val);
+                validDeviceIds.add(d.device_id);
             }
             deviceSelect.appendChild(group);
         }
@@ -381,13 +505,33 @@ async function loadDirectory() {
             opt.value = "";
             opt.textContent = "No profiles or devices available";
             deviceSelect.appendChild(opt);
+            currentSelection = null;
+            renderMultiDevicePicker();
             renderHealthForSelection(null);
         }
         else {
-            if (prev && validValues.has(prev)) {
-                deviceSelect.value = prev;
+            const parsedPrev = parseSelection(prev);
+            if (parsedPrev?.kind === "devices") {
+                const surviving = parsedPrev.ids.filter((id) => validDeviceIds.has(id));
+                if (surviving.length >= 2) {
+                    currentSelection = { kind: "devices", ids: surviving };
+                }
+                else if (surviving.length === 1) {
+                    currentSelection = { kind: "device", id: surviving[0] };
+                }
+                else {
+                    currentSelection = parseSelection(deviceSelect.value);
+                }
             }
-            renderHealthForSelection(parseSelection(deviceSelect.value));
+            else if (prev && validValues.has(prev)) {
+                currentSelection = parsedPrev;
+            }
+            else {
+                currentSelection = parseSelection(deviceSelect.value);
+            }
+            syncDeviceSelectCustomOption();
+            renderMultiDevicePicker();
+            renderHealthForSelection(currentSelection);
         }
         renderProfileManager();
         renderPairingAndTamper();
@@ -398,55 +542,7 @@ async function loadDirectory() {
         showError("The dashboard failed to load devices and profiles. Check the server connection.");
     }
 }
-function renderHealthForSelection(sel) {
-    const el = requireElement("healthBar");
-    if (!sel) {
-        el.textContent = "No devices send reports yet.";
-        return;
-    }
-    if (sel.kind === "profile") {
-        const prof = profilesCache.find((p) => p.profile_id === sel.id);
-        if (!prof) {
-            el.textContent = "Selected profile does not exist.";
-            return;
-        }
-        const devs = prof.devices ?? [];
-        if (devs.length === 0) {
-            el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
-            return;
-        }
-        const agg = aggregateProfileFreshness(devs);
-        const freshness = agg.freshness;
-        const seenText = formatLastSeenText(agg.newestMs);
-        const allOk = (fn) => devs.every((d) => Boolean(d.latest_heartbeat && fn(d.latest_heartbeat)));
-        const permPill = (ok, label) => {
-            const cls = !ok ? "warn" : freshness === "warn" ? "stale" : "ok";
-            const title = ok && freshness === "warn" ? ' title="Status may be out of date"' : "";
-            return `<span class="pill ${cls}"${title}>${label}: ${ok ? "ALL OK" : "CHECK"}</span>`;
-        };
-        let html = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices) ` +
-            `<span class="pill ${freshness}">Latest report: ${escapeHtml(seenText)}</span>`;
-        if (agg.overdueCount > 0) {
-            html += `<span class="pill warn">${agg.overdueCount} ${agg.overdueCount === 1 ? "device" : "devices"} overdue</span>`;
-        }
-        if (agg.staleCount > 0) {
-            html += `<span class="pill stale">${agg.staleCount} ${agg.staleCount === 1 ? "device" : "devices"} stale</span>`;
-        }
-        if (agg.unpairedCount > 0) {
-            html += `<span class="pill warn">${agg.unpairedCount} unpaired</span>`;
-        }
-        html += permPill(allOk((h) => h.usage_access_granted), "Usage");
-        html += permPill(allOk((h) => h.notification_access_granted), "Notifications");
-        html += permPill(allOk((h) => h.accessibility_enabled), "Accessibility/PiP");
-        html += permPill(allOk((h) => h.battery_opt_ignored), "No Battery Opt");
-        el.innerHTML = html;
-        return;
-    }
-    const dev = devicesCache.find((d) => d.device_id === sel.id);
-    if (!dev) {
-        el.textContent = "No devices send reports yet.";
-        return;
-    }
+function renderSingleDeviceBadgesHtml(dev) {
     const hb = dev.latest_heartbeat;
     const isDesktop = hb?.device_class === "desktop" ||
         hb?.platform === "linux" ||
@@ -494,7 +590,128 @@ function renderHealthForSelection(sel) {
             html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
         }
     }
-    el.innerHTML = html;
+    return html;
+}
+function renderCombinedHealthBar(container, headerHtml, devs) {
+    const sortedDevs = devs.slice().sort((a, b) => {
+        const na = (a.device_label || a.device_id).toLowerCase();
+        const nb = (b.device_label || b.device_id).toLowerCase();
+        if (na !== nb)
+            return na < nb ? -1 : 1;
+        return a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0;
+    });
+    const rollup = buildCombinedHealthRollup(sortedDevs);
+    let summaryHtml = headerHtml;
+    if (rollup.issues.length === 0) {
+        const okLabel = rollup.totalDevices === 1
+            ? "Healthy"
+            : `All ${rollup.totalDevices} devices healthy`;
+        summaryHtml += ` <span class="pill ok">${okLabel}</span>`;
+    }
+    else {
+        for (const issue of rollup.issues) {
+            summaryHtml += ` <span class="pill ${issue.severity}">${escapeHtml(issue.device_name)}: ${escapeHtml(issue.label)}</span>`;
+        }
+    }
+    container.innerHTML = "";
+    const summaryRow = document.createElement("div");
+    summaryRow.className = "health-bar-summary";
+    summaryRow.innerHTML = summaryHtml;
+    const toggleBtn = document.createElement("button");
+    toggleBtn.type = "button";
+    toggleBtn.className = "health-details-toggle";
+    toggleBtn.setAttribute("aria-expanded", healthDetailsExpanded ? "true" : "false");
+    toggleBtn.textContent = healthDetailsExpanded
+        ? `Hide devices (${sortedDevs.length}) ▴`
+        : `Show devices (${sortedDevs.length}) ▾`;
+    summaryRow.appendChild(toggleBtn);
+    const detailsWrap = document.createElement("div");
+    detailsWrap.className = "health-bar-details";
+    detailsWrap.hidden = !healthDetailsExpanded;
+    for (const d of sortedDevs) {
+        const row = document.createElement("div");
+        row.className = "health-device-row";
+        const devBtn = document.createElement("button");
+        devBtn.type = "button";
+        devBtn.className = "health-device-link";
+        devBtn.textContent = d.device_label || d.device_id;
+        devBtn.title = `Inspect ${d.device_label || d.device_id} (${d.device_id})`;
+        devBtn.addEventListener("click", () => {
+            pendingPeriodNav = null;
+            setMultiDeviceMenuOpen(false);
+            currentSelection = { kind: "device", id: d.device_id };
+            writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
+            syncDeviceSelectCustomOption();
+            renderMultiDevicePicker();
+            void loadTimeline();
+        });
+        const badgesSpan = document.createElement("span");
+        badgesSpan.innerHTML = renderSingleDeviceBadgesHtml(d);
+        row.append(devBtn);
+        while (badgesSpan.firstChild) {
+            row.appendChild(badgesSpan.firstChild);
+        }
+        detailsWrap.appendChild(row);
+    }
+    toggleBtn.addEventListener("click", () => {
+        healthDetailsExpanded = !healthDetailsExpanded;
+        detailsWrap.hidden = !healthDetailsExpanded;
+        toggleBtn.setAttribute("aria-expanded", healthDetailsExpanded ? "true" : "false");
+        toggleBtn.textContent = healthDetailsExpanded
+            ? `Hide devices (${sortedDevs.length}) ▴`
+            : `Show devices (${sortedDevs.length}) ▾`;
+    });
+    container.append(summaryRow, detailsWrap);
+}
+function renderHealthForSelection(sel) {
+    const el = requireElement("healthBar");
+    if (!sel) {
+        el.textContent =
+            devicesCache.length === 0
+                ? "No devices send reports yet."
+                : "Select a profile or one or more devices to inspect status.";
+        return;
+    }
+    if (sel.kind === "profile") {
+        const prof = profilesCache.find((p) => p.profile_id === sel.id);
+        if (!prof) {
+            el.textContent = "Selected profile does not exist.";
+            return;
+        }
+        const devs = prof.devices ?? [];
+        if (devs.length === 0) {
+            el.innerHTML = `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} <span class="pill warn">0 devices assigned</span>`;
+            return;
+        }
+        renderCombinedHealthBar(el, `<strong>Profile:</strong> ${escapeHtml(prof.display_name)} (${devs.length} devices)`, devs);
+        return;
+    }
+    if (sel.kind === "devices") {
+        const byId = new Map();
+        for (const d of devicesCache) {
+            byId.set(d.device_id, d);
+        }
+        const devs = sel.ids
+            .map((id) => byId.get(id))
+            .filter((d) => Boolean(d));
+        if (devs.length === 0) {
+            el.textContent = "Selected devices do not exist.";
+            return;
+        }
+        const names = devs.map((d) => d.device_label || d.device_id);
+        const summaryNames = names.length <= 3
+            ? names.join(", ")
+            : `${names.slice(0, 2).join(", ")} +${names.length - 2} more`;
+        const header = `<strong title="${escapeHtml(names.join(", "))}">Devices:</strong> <span title="${escapeHtml(names.join(", "))}">${escapeHtml(summaryNames)}</span> (${devs.length} devices)`;
+        renderCombinedHealthBar(el, header, devs);
+        return;
+    }
+    const dev = devicesCache.find((d) => d.device_id === sel.id);
+    if (!dev) {
+        el.textContent = "No devices send reports yet.";
+        return;
+    }
+    el.innerHTML = renderSingleDeviceBadgesHtml(dev);
 }
 function renderProfileManager() {
     const profWrap = requireElement("profileListWrap");
@@ -1039,7 +1256,7 @@ async function setDeviceIrregularCheckins(deviceId, irregular) {
     }
 }
 async function loadTimeline() {
-    const sel = parseSelection(deviceSelect.value);
+    const sel = currentSelection ?? parseSelection(deviceSelect.value);
     if (!sel) {
         if (timelineAbort) {
             timelineAbort.abort();
@@ -1065,9 +1282,7 @@ async function loadTimeline() {
     const controller = new AbortController();
     timelineAbort = controller;
     const bucket = bucketSelect.value;
-    const queryKey = sel.kind === "profile" ? "profile_id" : "device_id";
-    const url = `/api/v1/timeline?${queryKey}=${encodeURIComponent(sel.id)}` +
-        `&start_ms=${range.start}&end_ms=${range.end}&bucket_minutes=${encodeURIComponent(bucket)}`;
+    const url = `/api/v1/timeline?${buildTimelineQueryParams(sel, range.start, range.end, bucket)}`;
     try {
         const res = await fetch(url, { signal: controller.signal });
         if (timelineAbort !== controller)
@@ -1355,16 +1570,22 @@ function renderSummary(data) {
             body.innerHTML = `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
         }
         else {
-            const appList = Object.entries(b.apps ?? {})
-                .sort((a, c) => c[1] - a[1])
+            const sortBucketEntries = (entries) => Object.entries(entries ?? {}).sort((a, c) => {
+                if (c[1] !== a[1])
+                    return c[1] - a[1];
+                const la = (appLabels.get(a[0]) || a[0]).toLowerCase();
+                const lc = (appLabels.get(c[0]) || c[0]).toLowerCase();
+                if (la !== lc)
+                    return la < lc ? -1 : 1;
+                return a[0] < c[0] ? -1 : a[0] > c[0] ? 1 : 0;
+            });
+            const appList = sortBucketEntries(b.apps)
                 .map(([k, v]) => fmtDetailApp(k, v))
                 .join(", ");
-            const pipList = Object.entries(b.pip_apps ?? {})
-                .sort((a, c) => c[1] - a[1])
+            const pipList = sortBucketEntries(b.pip_apps)
                 .map(([k, v]) => fmtDetailApp(k, v))
                 .join(", ");
-            const lockedList = Object.entries(b.locked_apps ?? {})
-                .sort((a, c) => c[1] - a[1])
+            const lockedList = sortBucketEntries(b.locked_apps)
                 .map(([k, v]) => fmtDetailApp(k, v))
                 .join(", ");
             const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(", ");
@@ -1372,6 +1593,8 @@ function renderSummary(data) {
                 .map(escapeHtml)
                 .join(", ");
             const tamperList = (b.tamper_events ?? [])
+                .slice()
+                .sort((a, c) => c.timestamp_ms - a.timestamp_ms || c.id - a.id)
                 .map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
                 .join(", ");
             const statusPillCls = st === "alive"
@@ -1581,7 +1804,10 @@ function renderSummary(data) {
             };
         }),
     ]
-        .sort((a, b) => b.start - a.start)
+        .sort((a, b) => b.start - a.start ||
+        b.end - a.end ||
+        a.kind.localeCompare(b.kind) ||
+        a.desc.localeCompare(b.desc))
         .slice(0, 30);
     renderTable("sessionListWrap", combined, ["Time", "Type", "Details", "Duration"], (r) => [
         `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
@@ -1610,7 +1836,9 @@ function renderSummary(data) {
     });
     const hotspots = (data.hotspot_sessions ?? [])
         .slice()
-        .sort((a, b) => b.start_ms - a.start_ms);
+        .sort((a, b) => b.start_ms - a.start_ms ||
+        b.end_ms - a.end_ms ||
+        a.id.localeCompare(b.id));
     renderTable("hotspotTableWrap", hotspots, ["Time", "Source", "Duration"], (h) => [
         `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
         escapeHtml(h.source),
@@ -1749,8 +1977,38 @@ else {
 }
 deviceSelect.addEventListener("change", () => {
     pendingPeriodNav = null;
-    writePref(PREF_SELECTED_TARGET, deviceSelect.value);
+    setMultiDeviceMenuOpen(false);
+    currentSelection = parseSelection(deviceSelect.value);
+    writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
+    syncDeviceSelectCustomOption();
+    renderMultiDevicePicker();
     void loadTimeline();
+});
+multiDeviceBtn.addEventListener("click", () => {
+    if (multiDeviceBtn.disabled)
+        return;
+    setMultiDeviceMenuOpen(Boolean(multiDeviceMenu.hidden));
+});
+multiDeviceClearBtn.addEventListener("click", () => {
+    const boxes = multiDeviceList.querySelectorAll('input[type="checkbox"]:checked');
+    for (const cb of boxes) {
+        cb.checked = false;
+    }
+    handleMultiDeviceCheckboxChange();
+});
+document.addEventListener("click", (ev) => {
+    if (multiDeviceMenu.hidden)
+        return;
+    const target = ev.target;
+    if (target && !multiDevicePicker.contains(target)) {
+        setMultiDeviceMenuOpen(false);
+    }
+});
+window.addEventListener("keydown", (ev) => {
+    if (ev.key === "Escape" && !multiDeviceMenu.hidden) {
+        setMultiDeviceMenuOpen(false);
+        multiDeviceBtn.focus();
+    }
 });
 bindDayHoldButton(prevDayBtn, () => {
     pendingPeriodNav = null;

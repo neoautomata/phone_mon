@@ -1725,6 +1725,31 @@ func handleSetDeviceCheckinMode(store storage.Store) http.HandlerFunc {
 	}
 }
 
+const maxTimelineDevices = 64
+
+func parseTimelineDeviceIDs(raw []string) ([]string, error) {
+	seen := make(map[string]struct{}, len(raw))
+	out := make([]string, 0, len(raw))
+	for _, entry := range raw {
+		id := strings.TrimSpace(entry)
+		if id == "" {
+			continue
+		}
+		if !model.ValidDeviceID(id) {
+			return nil, errors.New("device_id must match [a-zA-Z0-9._-]{1,64}")
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		out = append(out, id)
+		if len(out) > maxTimelineDevices {
+			return nil, errors.New("query must not include more than 64 device_id values")
+		}
+	}
+	return out, nil
+}
+
 func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
@@ -1737,18 +1762,18 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 			return
 		}
 		q := r.URL.Query()
-		deviceID := strings.TrimSpace(q.Get("device_id"))
+		deviceIDs, err := parseTimelineDeviceIDs(q["device_id"])
+		if err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
 		profileID := strings.TrimSpace(q.Get("profile_id"))
-		if deviceID == "" && profileID == "" {
+		if len(deviceIDs) == 0 && profileID == "" {
 			writeJSONError(w, http.StatusBadRequest, "query must include device_id or profile_id")
 			return
 		}
-		if deviceID != "" && profileID != "" {
+		if len(deviceIDs) > 0 && profileID != "" {
 			writeJSONError(w, http.StatusBadRequest, "query must not include both device_id and profile_id")
-			return
-		}
-		if deviceID != "" && !model.ValidDeviceID(deviceID) {
-			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
 			return
 		}
 		if profileID != "" && !model.ValidProfileID(profileID) {
@@ -1790,8 +1815,14 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query timeline data")
 				return
 			}
+		} else if len(deviceIDs) == 1 {
+			data, err = store.QueryDeviceTimelineData(r.Context(), deviceIDs[0], startMs, endMs)
+			if err != nil {
+				writeJSONError(w, http.StatusInternalServerError, "server failed to query timeline data")
+				return
+			}
 		} else {
-			data, err = store.QueryDeviceTimelineData(r.Context(), deviceID, startMs, endMs)
+			data, err = store.QueryDevicesTimelineData(r.Context(), deviceIDs, startMs, endMs)
 			if err != nil {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to query timeline data")
 				return

@@ -278,7 +278,7 @@ func TestListDevicesWithAndWithoutHeartbeats(t *testing.T) {
 		t.Fatalf("expected 2 devices, got %d", len(devices))
 	}
 
-	// Ordered by last_seen_ms DESC: dev-b first, dev-a second.
+	// Ordered by display name (case-insensitive) then device_id: "dev-b" precedes "Kid Phone".
 	if devices[0].DeviceID != "dev-b" || devices[0].DeviceLabel != "dev-b" || devices[0].LatestHeartbeat != nil {
 		t.Fatalf("unexpected devices[0]: %+v", devices[0])
 	}
@@ -287,6 +287,42 @@ func TestListDevicesWithAndWithoutHeartbeats(t *testing.T) {
 	}
 	if devices[1].LatestHeartbeat.AppVersion != "1.2.0" || !devices[1].LatestHeartbeat.AccessibilityEnabled {
 		t.Fatalf("expected latest heartbeat v1.2.0, got %+v", devices[1].LatestHeartbeat)
+	}
+}
+
+func TestListDevicesSortedByNameCaseInsensitiveWithIDTieBreaker(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	const base int64 = 1700000000000
+
+	for i, tc := range []struct {
+		id    string
+		label string
+	}{
+		{"dev-z", "zeta"},
+		{"dev-b", "Alpha"},
+		{"dev-a", "alpha"},
+		{"dev-m", ""},
+	} {
+		b := sampleBatch(tc.id, "b1", base+int64(i*60_000))
+		b.DeviceLabel = tc.label
+		if _, err := store.SaveBatch(ctx, b, "cn-"+tc.id, base+int64(i*60_000)); err != nil {
+			t.Fatalf("SaveBatch(%s): %v", tc.id, err)
+		}
+	}
+
+	devices, err := store.ListDevices(ctx)
+	if err != nil {
+		t.Fatalf("ListDevices failed: %v", err)
+	}
+	wantIDs := []string{"dev-a", "dev-b", "dev-m", "dev-z"}
+	if len(devices) != len(wantIDs) {
+		t.Fatalf("len(devices) = %d, want %d", len(devices), len(wantIDs))
+	}
+	for i, want := range wantIDs {
+		if devices[i].DeviceID != want {
+			t.Fatalf("devices[%d].DeviceID = %q, want %q (full order: %+v)", i, devices[i].DeviceID, want, devices)
+		}
 	}
 }
 
@@ -1687,5 +1723,79 @@ func TestSetDeviceIrregularCheckins(t *testing.T) {
 	}
 	if len(td.IrregularDeviceIDs) != 0 {
 		t.Fatalf("expected empty IrregularDeviceIDs after disable, got %v", td.IrregularDeviceIDs)
+	}
+}
+
+func TestQueryDevicesTimelineDataCombinesSelectedDevicesOnly(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	saveOne := func(devID, pkg, label string, startOffset, endOffset int64) {
+		t.Helper()
+		_, err := store.SaveBatch(ctx, model.ReportBatch{
+			BatchID:     "b-" + devID,
+			DeviceID:    devID,
+			DeviceLabel: devID,
+			SentAtMs:    base + endOffset,
+			AppSessions: []model.AppSession{
+				{
+					ID:          "s-" + devID,
+					PackageName: pkg,
+					AppLabel:    label,
+					StartMs:     base + startOffset,
+					EndMs:       base + endOffset,
+					Category:    "foreground",
+				},
+			},
+			Heartbeat: &model.Heartbeat{
+				TimestampMs:               base + endOffset,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				AppVersion:                "1.0",
+				DeviceModel:               "Test",
+				ReportIntervalMinutes:     15,
+			},
+		}, devID+"-cn", base+endOffset)
+		if err != nil {
+			t.Fatalf("SaveBatch(%s): %v", devID, err)
+		}
+	}
+
+	saveOne("dev-a", "com.alpha", "Alpha", 0, 120_000)
+	saveOne("dev-b", "com.beta", "Beta", 120_000, 300_000)
+	saveOne("dev-c", "com.gamma", "Gamma", 0, 600_000)
+
+	if err := store.SetDeviceIrregularCheckins(ctx, "dev-b", true); err != nil {
+		t.Fatalf("SetDeviceIrregularCheckins: %v", err)
+	}
+
+	// Duplicate IDs should be deduplicated and dev-c excluded.
+	td, err := store.QueryDevicesTimelineData(ctx, []string{"dev-a", "dev-b", "dev-a"}, base, base+600_000)
+	if err != nil {
+		t.Fatalf("QueryDevicesTimelineData: %v", err)
+	}
+	if len(td.DeviceIDs) != 2 || td.DeviceIDs[0] != "dev-a" || td.DeviceIDs[1] != "dev-b" {
+		t.Fatalf("DeviceIDs = %v, want [dev-a dev-b]", td.DeviceIDs)
+	}
+	if len(td.IrregularDeviceIDs) != 1 || td.IrregularDeviceIDs[0] != "dev-b" {
+		t.Fatalf("IrregularDeviceIDs = %v, want [dev-b]", td.IrregularDeviceIDs)
+	}
+	if len(td.AppSessions) != 2 {
+		t.Fatalf("AppSessions len = %d, want 2 (dev-a and dev-b only)", len(td.AppSessions))
+	}
+	if len(td.Heartbeats) != 2 {
+		t.Fatalf("Heartbeats len = %d, want 2", len(td.Heartbeats))
+	}
+
+	// Empty list returns empty TimelineData without error.
+	emptyTD, err := store.QueryDevicesTimelineData(ctx, nil, base, base+600_000)
+	if err != nil {
+		t.Fatalf("QueryDevicesTimelineData(nil): %v", err)
+	}
+	if len(emptyTD.DeviceIDs) != 0 || len(emptyTD.AppSessions) != 0 {
+		t.Fatalf("expected empty TimelineData, got %+v", emptyTD)
 	}
 }

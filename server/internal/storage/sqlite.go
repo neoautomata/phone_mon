@@ -67,6 +67,7 @@ type Store interface {
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
 	QueryDeviceTimelineData(ctx context.Context, deviceID string, startMs, endMs int64) (TimelineData, error)
+	QueryDevicesTimelineData(ctx context.Context, deviceIDs []string, startMs, endMs int64) (TimelineData, error)
 	ListProfiles(ctx context.Context) ([]model.Profile, error)
 	UpsertProfile(ctx context.Context, profileID, displayName string, nowMs int64) error
 	DeleteProfile(ctx context.Context, profileID string) error
@@ -1038,7 +1039,7 @@ func insertMediaSessions(ctx context.Context, tx *sql.Tx, deviceID string, sessi
 	return nil
 }
 
-// ListDevices returns all known devices sorted by most recent report time.
+// ListDevices returns all known devices sorted by display name (case-insensitive) and device ID.
 func (s *SQLiteStore) ListDevices(ctx context.Context) ([]model.DeviceSummary, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -1097,7 +1098,7 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			ON k.device_id = d.device_id
 		LEFT JOIN latest_heartbeats h
 			ON h.device_id = d.device_id AND h.rn = 1
-		ORDER BY d.last_seen_ms DESC`,
+		ORDER BY LOWER(CASE WHEN d.device_label != '' THEN d.device_label ELSE d.device_id END) ASC, d.device_id ASC`,
 	)
 	if err != nil {
 		return nil, fmt.Errorf("query devices: %w", err)
@@ -1376,6 +1377,405 @@ func (s *SQLiteStore) QueryDeviceTimelineData(
 		DeviceIDs:          []string{deviceID},
 		IrregularDeviceIDs: irregularIDs,
 	}, nil
+}
+
+// QueryDevicesTimelineData loads sessions, health records, and tamper events across multiple deviceIDs under one lock.
+func (s *SQLiteStore) QueryDevicesTimelineData(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (TimelineData, error) {
+	seen := make(map[string]struct{}, len(deviceIDs))
+	uniqueIDs := make([]string, 0, len(deviceIDs))
+	for _, id := range deviceIDs {
+		id = strings.TrimSpace(id)
+		if id == "" {
+			continue
+		}
+		if _, dup := seen[id]; dup {
+			continue
+		}
+		seen[id] = struct{}{}
+		uniqueIDs = append(uniqueIDs, id)
+	}
+	if len(uniqueIDs) == 0 {
+		return TimelineData{}, nil
+	}
+	if len(uniqueIDs) == 1 {
+		return s.QueryDeviceTimelineData(ctx, uniqueIDs[0], startMs, endMs)
+	}
+
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	irregularIDs, err := s.queryIrregularDeviceIDsLocked(ctx, uniqueIDs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	apps, err := s.queryDevicesAppSessionsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	pips, err := s.queryDevicesPipSessionsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	media, err := s.queryDevicesMediaSessionsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hotspots, err := s.queryDevicesHotspotSessionsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	hbStart, hbEnd := clampHealthWindow(startMs, endMs)
+	heartbeats, err := s.queryDevicesHeartbeatsLocked(ctx, uniqueIDs, hbStart, hbEnd)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	checkins, err := s.queryDevicesCheckinsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	tamperEvents, err := s.queryDevicesTamperEventsLocked(ctx, uniqueIDs, startMs, endMs)
+	if err != nil {
+		return TimelineData{}, err
+	}
+	return TimelineData{
+		AppSessions:        apps,
+		PipSessions:        pips,
+		MediaSessions:      media,
+		HotspotSessions:    hotspots,
+		Heartbeats:         heartbeats,
+		ServerCheckins:     checkins,
+		TamperEvents:       tamperEvents,
+		DeviceIDs:          uniqueIDs,
+		IrregularDeviceIDs: irregularIDs,
+	}, nil
+}
+
+func sqlInPlaceholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
+func stringArgs(ids []string, extra ...any) []any {
+	args := make([]any, 0, len(ids)+len(extra))
+	for _, id := range ids {
+		args = append(args, id)
+	}
+	return append(args, extra...)
+}
+
+func (s *SQLiteStore) queryIrregularDeviceIDsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+) (irregularIDs []string, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT device_id FROM devices WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND irregular_checkins != 0 ORDER BY device_id ASC`,
+		stringArgs(deviceIDs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query irregular devices: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close irregular device rows: %w", closeErr)
+		}
+	}()
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("scan irregular device: %w", err)
+		}
+		irregularIDs = append(irregularIDs, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate irregular devices: %w", err)
+	}
+	return irregularIDs, nil
+}
+
+func (s *SQLiteStore) queryDevicesAppSessionsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (apps []model.AppSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, package_name, app_label, start_ms, end_ms, category
+		 FROM app_sessions
+		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device app sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device app session rows: %w", closeErr)
+		}
+	}()
+	for rows.Next() {
+		var a model.AppSession
+		if err := rows.Scan(&a.ID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
+			return nil, fmt.Errorf("scan multi-device app session: %w", err)
+		}
+		apps = append(apps, a)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate multi-device app sessions: %w", err)
+	}
+	return apps, nil
+}
+
+func (s *SQLiteStore) queryDevicesPipSessionsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (pips []model.PipSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source
+		 FROM pip_sessions
+		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device pip sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device pip session rows: %w", closeErr)
+		}
+	}()
+	for rows.Next() {
+		var p model.PipSession
+		if err := rows.Scan(
+			&p.ID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
+			&p.StartMs, &p.EndMs, &p.Source,
+		); err != nil {
+			return nil, fmt.Errorf("scan multi-device pip session: %w", err)
+		}
+		pips = append(pips, p)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate multi-device pip sessions: %w", err)
+	}
+	return pips, nil
+}
+
+func (s *SQLiteStore) queryDevicesMediaSessionsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (media []model.MediaSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist
+		 FROM media_sessions
+		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device media sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device media session rows: %w", closeErr)
+		}
+	}()
+	for rows.Next() {
+		var m model.MediaSession
+		if err := rows.Scan(
+			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
+			&m.ScreenState, &m.AudioOutput, &m.MediaTitle, &m.MediaArtist,
+		); err != nil {
+			return nil, fmt.Errorf("scan multi-device media session: %w", err)
+		}
+		media = append(media, m)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate multi-device media sessions: %w", err)
+	}
+	return media, nil
+}
+
+func (s *SQLiteStore) queryDevicesHotspotSessionsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (hotspots []model.HotspotSession, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, start_ms, end_ms, source
+		 FROM hotspot_sessions
+		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
+		 ORDER BY start_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device hotspot sessions: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device hotspot session rows: %w", closeErr)
+		}
+	}()
+	return scanHotspots(rows)
+}
+
+func (s *SQLiteStore) queryDevicesHeartbeatsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (hbs []model.Heartbeat, retErr error) {
+	ph := sqlInPlaceholders(len(deviceIDs))
+	priorRows, err := s.db.QueryContext(
+		ctx,
+		`WITH ranked AS (
+			SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+			       accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+			       device_model, report_interval_minutes, source, device_class, platform, os_version,
+			       ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY timestamp_ms DESC) AS rn
+			FROM heartbeats
+			WHERE device_id IN (`+ph+`) AND timestamp_ms < ?
+		)
+		SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+		       accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+		       device_model, report_interval_minutes, source, device_class, platform, os_version
+		FROM ranked
+		WHERE rn = 1
+		ORDER BY timestamp_ms ASC`,
+		stringArgs(deviceIDs, startMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query prior multi-device heartbeats: %w", err)
+	}
+	priors, scanErr := scanHeartbeats(priorRows)
+	closeErr := priorRows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if closeErr != nil {
+		return nil, fmt.Errorf("close prior multi-device heartbeat rows: %w", closeErr)
+	}
+	hbs = append(hbs, priors...)
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT device_id, timestamp_ms, usage_access_granted, notification_access_granted,
+		        accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
+		        device_model, report_interval_minutes, source, device_class, platform, os_version
+		 FROM heartbeats
+		 WHERE device_id IN (`+ph+`) AND timestamp_ms >= ? AND timestamp_ms <= ?
+		 ORDER BY timestamp_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device heartbeats: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device heartbeat rows: %w", closeErr)
+		}
+	}()
+	inWindow, err := scanHeartbeats(rows)
+	if err != nil {
+		return nil, err
+	}
+	return append(hbs, inWindow...), nil
+}
+
+func (s *SQLiteStore) queryDevicesCheckinsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (checkins []model.ServerCheckin, retErr error) {
+	ph := sqlInPlaceholders(len(deviceIDs))
+	priorRows, err := s.db.QueryContext(
+		ctx,
+		`WITH prior AS (
+			SELECT device_id, received_at_ms, endpoint, client_cert_cn,
+			       ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY received_at_ms DESC) AS rn
+			FROM server_checkins
+			WHERE device_id IN (`+ph+`) AND received_at_ms < ?
+		)
+		SELECT device_id, received_at_ms, endpoint, client_cert_cn
+		FROM prior
+		WHERE rn = 1
+		ORDER BY received_at_ms ASC`,
+		stringArgs(deviceIDs, startMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query prior multi-device server checkins: %w", err)
+	}
+	priors, scanErr := scanCheckins(priorRows)
+	closePriorErr := priorRows.Close()
+	if scanErr != nil {
+		return nil, scanErr
+	}
+	if closePriorErr != nil {
+		return nil, fmt.Errorf("close prior multi-device server checkin rows: %w", closePriorErr)
+	}
+
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT device_id, received_at_ms, endpoint, client_cert_cn
+		 FROM server_checkins
+		 WHERE device_id IN (`+ph+`) AND received_at_ms >= ? AND received_at_ms < ?
+		 ORDER BY received_at_ms ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device server checkins: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device server checkin rows: %w", closeErr)
+		}
+	}()
+	inWindow, err := scanCheckins(rows)
+	if err != nil {
+		return nil, err
+	}
+	if len(priors) == 0 {
+		return inWindow, nil
+	}
+	out := make([]model.ServerCheckin, 0, len(priors)+len(inWindow))
+	out = append(out, priors...)
+	out = append(out, inWindow...)
+	return out, nil
+}
+
+func (s *SQLiteStore) queryDevicesTamperEventsLocked(
+	ctx context.Context,
+	deviceIDs []string,
+	startMs, endMs int64,
+) (events []model.TamperEvent, retErr error) {
+	rows, err := s.db.QueryContext(
+		ctx,
+		`SELECT id, device_id, timestamp_ms, event_type, details
+		 FROM tamper_events
+		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND timestamp_ms >= ? AND timestamp_ms < ?
+		 ORDER BY timestamp_ms ASC, id ASC`,
+		stringArgs(deviceIDs, startMs, endMs)...,
+	)
+	if err != nil {
+		return nil, fmt.Errorf("query multi-device tamper events: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close multi-device tamper event rows: %w", closeErr)
+		}
+	}()
+	return scanTamperEvents(rows)
 }
 
 // QueryProfileTimelineData loads all sessions, health records, tamper events, and assigned devices for profileID under one lock.

@@ -120,6 +120,108 @@ body {
   color: #ffffff;
 }
 
+.multi-device-picker {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+}
+
+#multiDeviceBtn.active {
+  border-color: var(--color-screen);
+  background: rgba(59, 130, 246, 0.22);
+  color: #ffffff;
+}
+
+.multi-device-menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 40;
+  min-width: 260px;
+  max-width: 340px;
+  background: var(--color-card);
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.45);
+  padding: 10px 12px;
+}
+
+.multi-device-menu-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding-bottom: 8px;
+  margin-bottom: 8px;
+  border-bottom: 1px solid var(--color-border-subtle);
+  font-size: 0.78rem;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--color-muted-fg);
+}
+
+.btn-link {
+  background: transparent;
+  border: none;
+  color: #93c5fd;
+  min-height: 0;
+  padding: 2px 4px;
+  font-size: 0.78rem;
+  font-weight: 600;
+}
+
+.btn-link:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  text-decoration: underline;
+}
+
+.multi-device-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 280px;
+  overflow-y: auto;
+}
+
+.multi-device-item {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  cursor: pointer;
+  font-size: 0.86rem;
+}
+
+.multi-device-item:hover {
+  background: rgba(248, 250, 252, 0.06);
+}
+
+.multi-device-item input[type="checkbox"] {
+  min-height: 0;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  padding: 0;
+  flex-shrink: 0;
+  accent-color: var(--color-screen);
+}
+
+.multi-device-item-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.multi-device-item-id {
+  color: var(--color-muted-fg);
+  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+  font-size: 0.74rem;
+}
+
 .date-nav {
   display: inline-flex;
   align-items: center;
@@ -256,6 +358,59 @@ main {
   gap: 10px 14px;
   align-items: center;
   font-size: 0.86rem;
+}
+
+.health-bar-summary {
+  width: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  align-items: center;
+}
+
+.health-details-toggle {
+  margin-left: auto;
+  min-height: 30px;
+  padding: 4px 10px;
+  font-size: 0.78rem;
+  background: rgba(30, 41, 59, 0.7);
+  border-color: var(--color-border);
+}
+
+.health-bar-details {
+  width: 100%;
+  margin-top: 6px;
+  padding-top: 10px;
+  border-top: 1px solid var(--color-border-subtle);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.health-device-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 10px;
+  padding: 6px 8px;
+  border-radius: var(--radius-sm);
+  background: rgba(15, 23, 42, 0.55);
+}
+
+.health-device-link {
+  background: transparent;
+  border: none;
+  color: #93c5fd;
+  min-height: 0;
+  padding: 2px 4px;
+  font-size: 0.84rem;
+  font-weight: 700;
+}
+
+.health-device-link:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  text-decoration: underline;
 }
 
 .pill {

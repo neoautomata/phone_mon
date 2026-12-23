@@ -22,6 +22,16 @@
     <div class="controls">
       <div class="controls-group" id="dashboardControls">
         <select id="deviceSelect" aria-label="Profile or Device"></select>
+        <div class="multi-device-picker" id="multiDevicePicker">
+          <button id="multiDeviceBtn" type="button" aria-haspopup="true" aria-expanded="false" aria-controls="multiDeviceMenu" title="Select multiple devices to view combined activity">Multi-device</button>
+          <div class="multi-device-menu" id="multiDeviceMenu" role="dialog" aria-label="Select devices" hidden>
+            <div class="multi-device-menu-head">
+              <span>Select devices</span>
+              <button id="multiDeviceClearBtn" type="button" class="btn-link">Clear</button>
+            </div>
+            <div class="multi-device-list" id="multiDeviceList"></div>
+          </div>
+        </div>
         <div class="date-nav">
           <button id="prevDayBtn" type="button" aria-label="Previous day" title="Previous day">&lt;</button>
           <input type="date" id="dateInput" aria-label="Date">

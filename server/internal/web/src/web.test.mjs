@@ -804,3 +804,208 @@ test("formatPairingTokenHtml chunks by 4 without spaces and classifies letters, 
 	assert.equal(H.formatPairingTokenHtml(""), "");
 	assert.ok(H.formatPairingTokenHtml("<&>").includes("&lt;"));
 });
+
+test("parseDashboardSelection, serializeDashboardSelection, and buildTimelineQueryParams handle profiles, single devices, and multi-device selections", () => {
+	assert.equal(H.parseDashboardSelection(""), null);
+	assert.equal(H.parseDashboardSelection("unknown:foo"), null);
+	assert.equal(H.parseDashboardSelection("devices:"), null);
+
+	const plain = (v) => JSON.parse(JSON.stringify(v));
+
+	assert.deepEqual(plain(H.parseDashboardSelection("profile:alex")), {
+		kind: "profile",
+		id: "alex",
+	});
+	assert.deepEqual(plain(H.parseDashboardSelection("device:pixel-8")), {
+		kind: "device",
+		id: "pixel-8",
+	});
+	// Single ID under devices: collapses to single device selection.
+	assert.deepEqual(plain(H.parseDashboardSelection("devices:pixel-8")), {
+		kind: "device",
+		id: "pixel-8",
+	});
+	// Multiple IDs are deduplicated in order.
+	assert.deepEqual(
+		plain(
+			H.parseDashboardSelection("devices:pixel-8,laptop-1,pixel-8, ,tablet-2"),
+		),
+		{
+			kind: "devices",
+			ids: ["pixel-8", "laptop-1", "tablet-2"],
+		},
+	);
+
+	assert.equal(H.serializeDashboardSelection(null), "");
+	assert.equal(
+		H.serializeDashboardSelection({ kind: "profile", id: "alex" }),
+		"profile:alex",
+	);
+	assert.equal(
+		H.serializeDashboardSelection({ kind: "device", id: "pixel-8" }),
+		"device:pixel-8",
+	);
+	assert.equal(
+		H.serializeDashboardSelection({ kind: "devices", ids: ["pixel-8"] }),
+		"device:pixel-8",
+	);
+	assert.equal(
+		H.serializeDashboardSelection({
+			kind: "devices",
+			ids: ["pixel-8", "laptop-1"],
+		}),
+		"devices:pixel-8,laptop-1",
+	);
+
+	assert.equal(
+		H.buildTimelineQueryParams(
+			{ kind: "profile", id: "alex" },
+			1000,
+			2000,
+			5,
+		),
+		"profile_id=alex&start_ms=1000&end_ms=2000&bucket_minutes=5",
+	);
+	assert.equal(
+		H.buildTimelineQueryParams(
+			{ kind: "device", id: "pixel-8" },
+			1000,
+			2000,
+			15,
+		),
+		"device_id=pixel-8&start_ms=1000&end_ms=2000&bucket_minutes=15",
+	);
+	assert.equal(
+		H.buildTimelineQueryParams(
+			{ kind: "devices", ids: ["pixel-8", "laptop-1"] },
+			1000,
+			2000,
+			60,
+		),
+		"device_id=pixel-8&device_id=laptop-1&start_ms=1000&end_ms=2000&bucket_minutes=60",
+	);
+});
+
+test("buildCombinedHealthRollup reports only real device issues with native platform labels", () => {
+	const now = 1_700_000_000_000;
+	const min = 60_000;
+	const plain = (v) => JSON.parse(JSON.stringify(v));
+
+	// All healthy (including clean desktop shutdown, irregular device, and paired device without heartbeat yet).
+	const healthy = plain(
+		H.buildCombinedHealthRollup(
+			[
+				{
+					device_id: "phone-1",
+					device_label: "Pixel 8",
+					last_seen_ms: now - 3 * min,
+					paired: true,
+					latest_heartbeat: {
+						report_interval_minutes: 15,
+						usage_access_granted: true,
+						notification_access_granted: true,
+						accessibility_enabled: true,
+						battery_opt_ignored: true,
+					},
+				},
+				{
+					device_id: "linux-1",
+					device_label: "Laptop",
+					last_seen_ms: now - 10 * 60 * min,
+					paired: true,
+					latest_heartbeat: {
+						device_class: "desktop",
+						platform: "linux",
+						source: "shutdown",
+						usage_access_granted: true,
+						notification_access_granted: true,
+						accessibility_enabled: true,
+						battery_opt_ignored: true,
+					},
+				},
+				{
+					device_id: "boox-1",
+					device_label: "Boox",
+					last_seen_ms: now - 48 * 60 * min,
+					paired: true,
+					irregular_checkins: true,
+				},
+			],
+			now,
+		),
+	);
+	assert.equal(healthy.totalDevices, 3);
+	assert.equal(healthy.healthyCount, 3);
+	assert.deepEqual(healthy.issues, []);
+
+	// Issues are sorted by device display name A-Z and use native Android/Desktop labels.
+	const withIssues = plain(
+		H.buildCombinedHealthRollup(
+			[
+				{
+					device_id: "tab-1",
+					device_label: "Tablet",
+					last_seen_ms: now - 120 * min,
+					paired: false,
+					latest_heartbeat: {
+						report_interval_minutes: 15,
+						usage_access_granted: true,
+						notification_access_granted: false,
+						accessibility_enabled: true,
+						battery_opt_ignored: true,
+					},
+				},
+				{
+					device_id: "desk-1",
+					device_label: "Alpha Laptop",
+					last_seen_ms: now - 25 * min,
+					paired: true,
+					latest_heartbeat: {
+						device_class: "desktop",
+						platform: "linux",
+						report_interval_minutes: 15,
+						usage_access_granted: true,
+						notification_access_granted: true,
+						accessibility_enabled: false,
+						battery_opt_ignored: true,
+					},
+				},
+			],
+			now,
+		),
+	);
+	assert.equal(withIssues.totalDevices, 2);
+	assert.equal(withIssues.healthyCount, 0);
+	assert.deepEqual(withIssues.issues, [
+		{
+			device_id: "desk-1",
+			device_name: "Alpha Laptop",
+			severity: "stale",
+			label: "stale",
+		},
+		{
+			device_id: "desk-1",
+			device_name: "Alpha Laptop",
+			severity: "warn",
+			label: "Window Tracker OFF",
+		},
+		{
+			device_id: "tab-1",
+			device_name: "Tablet",
+			severity: "warn",
+			label: "overdue",
+		},
+		{
+			device_id: "tab-1",
+			device_name: "Tablet",
+			severity: "warn",
+			label: "unpaired",
+		},
+		{
+			device_id: "tab-1",
+			device_name: "Tablet",
+			severity: "warn",
+			label: "Notifications OFF",
+		},
+	]);
+});
