@@ -18,7 +18,9 @@ class MediaSessionTracker(
         val screenState: String,
         val audioOutput: String,
         val mediaTitle: String = "",
-        val mediaArtist: String = ""
+        val mediaArtist: String = "",
+        // Non-null while the player is in STATE_BUFFERING/seeking; caps how long a stall keeps the session open.
+        val bufferingSinceMs: Long? = null
     )
 
     private var screenLocked: Boolean = false
@@ -36,12 +38,33 @@ class MediaSessionTracker(
         return onActiveMediaChanged(mapped, nowMs)
     }
 
-    fun onActiveMediaChanged(playing: Map<String, TrackInfo>, nowMs: Long): List<MediaSessionRecord> {
+    fun onActiveMediaChanged(
+        playing: Map<String, TrackInfo>,
+        nowMs: Long,
+        buffering: Set<String> = emptySet()
+    ): List<MediaSessionRecord> {
         val completed = mutableListOf<MediaSessionRecord>()
         val stopped = active.keys - playing.keys
         for (pkg in stopped) {
-            val session = active.remove(pkg) ?: continue
-            completed.addAll(buildRecords(session, nowMs))
+            val session = active[pkg] ?: continue
+            // Keep an already-active session open during brief buffering or seeking (up to BUFFERING_GRACE_MS)
+            // so adaptive bitrate switches, +/-10s seeks, and ad transitions do not fragment one video.
+            if (pkg in buffering) {
+                val since = session.bufferingSinceMs ?: nowMs
+                if (nowMs - since < BUFFERING_GRACE_MS) {
+                    if (session.bufferingSinceMs == null) {
+                        active[pkg] = session.copy(bufferingSinceMs = since)
+                    }
+                    continue
+                }
+                // Close a permanently stalled buffer at the moment buffering started so stall time is not counted.
+                active.remove(pkg)
+                completed.addAll(buildRecords(session, since))
+                continue
+            }
+            active.remove(pkg)
+            val endMs = session.bufferingSinceMs ?: nowMs
+            completed.addAll(buildRecords(session, endMs))
         }
         val state = currentScreenState()
         for ((pkg, rawTrack) in playing) {
@@ -58,6 +81,21 @@ class MediaSessionTracker(
                     mediaTitle = title,
                     mediaArtist = artist
                 )
+            } else if (title.isEmpty() && artist.isEmpty() && (existing.mediaTitle.isNotEmpty() || existing.mediaArtist.isNotEmpty())) {
+                // Ignore transient empty metadata flickers during ad transitions or controller rebinds.
+                if (existing.bufferingSinceMs != null) {
+                    active[pkg] = existing.copy(bufferingSinceMs = null)
+                }
+            } else if (existing.mediaTitle.isEmpty() && existing.mediaArtist.isEmpty() &&
+                (title.isNotEmpty() || artist.isNotEmpty()) &&
+                nowMs - existing.startMs < METADATA_ATTACH_WINDOW_MS
+            ) {
+                // Attach late-arriving metadata in place when STATE_PLAYING arrives slightly before onMetadataChanged.
+                active[pkg] = existing.copy(
+                    mediaTitle = title,
+                    mediaArtist = artist,
+                    bufferingSinceMs = null
+                )
             } else if (existing.mediaTitle != title || existing.mediaArtist != artist) {
                 // Split the session when the track or episode changes so the tracker records each title and artist separately.
                 completed.addAll(buildRecords(existing, nowMs))
@@ -69,6 +107,24 @@ class MediaSessionTracker(
                     mediaTitle = title,
                     mediaArtist = artist
                 )
+            } else if (existing.bufferingSinceMs != null) {
+                active[pkg] = existing.copy(bufferingSinceMs = null)
+            }
+        }
+        return completed
+    }
+
+    /**
+     * Closes active sessions that have remained in buffering/seeking for at least BUFFERING_GRACE_MS.
+     */
+    fun expireStalledBuffering(nowMs: Long): List<MediaSessionRecord> {
+        val completed = mutableListOf<MediaSessionRecord>()
+        for (pkg in active.keys.toList()) {
+            val session = active[pkg] ?: continue
+            val since = session.bufferingSinceMs ?: continue
+            if (nowMs - since >= BUFFERING_GRACE_MS) {
+                active.remove(pkg)
+                completed.addAll(buildRecords(session, since))
             }
         }
         return completed
@@ -161,6 +217,8 @@ class MediaSessionTracker(
 
     companion object {
         const val MAX_SPAN_MS = UsageEventParser.MAX_SPAN_MS
+        const val BUFFERING_GRACE_MS = 15_000L
+        private const val METADATA_ATTACH_WINDOW_MS = 5_000L
         private const val MIN_DURATION_MS = 1_000L
         private const val MAX_SESSION_MS = 23 * 60 * 60 * 1000L
         private const val MAX_METADATA_CHARS = 128

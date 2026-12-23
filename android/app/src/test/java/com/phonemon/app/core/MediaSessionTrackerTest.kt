@@ -224,4 +224,77 @@ class MediaSessionTrackerTest {
         assertEquals(128, sanitized.length)
         assertEquals("A".repeat(128), sanitized)
     }
+
+    @Test
+    fun keepsSessionOpenAcrossBriefBufferingAndExpiresStalledBuffer() {
+        val tracker = MediaSessionTracker { "YouTube" }
+        val video = MediaSessionTracker.TrackInfo("This Cooler is Impossible", "Linus Tech Tips")
+
+        // Start playing at t0.
+        assertTrue(tracker.onActiveMediaChanged(mapOf("com.google.android.youtube" to video), t0).isEmpty())
+
+        // Brief buffering at t0 + 30s, resumes playing 3s later -> must stay one continuous session.
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                playing = emptyMap(),
+                nowMs = t0 + 30_000L,
+                buffering = setOf("com.google.android.youtube")
+            ).isEmpty()
+        )
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                playing = mapOf("com.google.android.youtube" to video),
+                nowMs = t0 + 33_000L
+            ).isEmpty()
+        )
+
+        // Permanent buffer stall starting at t0 + 60s -> expires after BUFFERING_GRACE_MS (15s), closing at t0 + 60s.
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                playing = emptyMap(),
+                nowMs = t0 + 60_000L,
+                buffering = setOf("com.google.android.youtube")
+            ).isEmpty()
+        )
+        val expired = tracker.expireStalledBuffering(t0 + 60_000L + MediaSessionTracker.BUFFERING_GRACE_MS)
+        assertEquals(1, expired.size)
+        assertEquals(t0, expired[0].startMs)
+        assertEquals(t0 + 60_000L, expired[0].endMs)
+        assertEquals("This Cooler is Impossible", expired[0].mediaTitle)
+    }
+
+    @Test
+    fun ignoresEmptyMetadataFlickerAndAttachesLateMetadataInPlace() {
+        val tracker = MediaSessionTracker { "YouTube" }
+        val video = MediaSessionTracker.TrackInfo("Video One", "Creator A")
+
+        // STATE_PLAYING arrives with empty metadata, then real metadata arrives 2s later -> attached in place.
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                mapOf("com.google.android.youtube" to MediaSessionTracker.TrackInfo("", "")),
+                t0
+            ).isEmpty()
+        )
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                mapOf("com.google.android.youtube" to video),
+                t0 + 2_000L
+            ).isEmpty()
+        )
+
+        // Brief empty metadata flicker at t0 + 40s must not split the active session.
+        assertTrue(
+            tracker.onActiveMediaChanged(
+                mapOf("com.google.android.youtube" to MediaSessionTracker.TrackInfo("", "")),
+                t0 + 40_000L
+            ).isEmpty()
+        )
+
+        val stopped = tracker.stopAll(t0 + 90_000L)
+        assertEquals(1, stopped.size)
+        assertEquals(t0, stopped[0].startMs)
+        assertEquals(t0 + 90_000L, stopped[0].endMs)
+        assertEquals("Video One", stopped[0].mediaTitle)
+        assertEquals("Creator A", stopped[0].mediaArtist)
+    }
 }

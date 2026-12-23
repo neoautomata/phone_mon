@@ -856,6 +856,70 @@ test("summarizeMediaSessionTotals computes merged combined, locked, and unlocked
 	assert.equal(got.combinedMs, 25 * min);
 });
 
+test("mergeMediaSessionsForDisplay merges consecutive unlocked fragments of the same video while keeping distinct videos separate", () => {
+	const t0 = 1_700_000_000_000;
+	const sec = 1000;
+
+	const merged = H.mergeMediaSessionsForDisplay([
+		{
+			id: "yt1",
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			start_ms: t0,
+			end_ms: t0 + 4 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "This Cooler is Impossible",
+			media_artist: "Linus Tech Tips",
+		},
+		{
+			id: "yt2",
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			start_ms: t0 + 6 * sec,
+			end_ms: t0 + 78 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "This Cooler is Impossible",
+			media_artist: "Linus Tech Tips",
+		},
+		{
+			id: "yt3",
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			start_ms: t0 + 82 * sec,
+			end_ms: t0 + 113 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "This Cooler is Impossible",
+			media_artist: "Linus Tech Tips",
+		},
+		{
+			id: "yt4",
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			start_ms: t0 + 115 * sec,
+			end_ms: t0 + 129 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "A Windows Mac Mini?",
+			media_artist: "ShortCircuit",
+		},
+	]);
+
+	assert.equal(merged.length, 2);
+	assert.equal(merged[0].tracks[0], "A Windows Mac Mini? — ShortCircuit");
+	assert.equal(merged[0].duration_ms, 14 * sec);
+	assert.equal(merged[0].merged_count, 1);
+
+	assert.equal(
+		merged[1].tracks[0],
+		"This Cooler is Impossible — Linus Tech Tips",
+	);
+	assert.equal(merged[1].duration_ms, (4 + 72 + 31) * sec);
+	assert.equal(merged[1].merged_count, 3);
+});
+
 test("parseDashboardSelection, serializeDashboardSelection, and buildTimelineQueryParams handle profiles, single devices, and multi-device selections", () => {
 	assert.equal(H.parseDashboardSelection(""), null);
 	assert.equal(H.parseDashboardSelection("unknown:foo"), null);

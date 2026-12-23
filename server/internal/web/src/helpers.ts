@@ -862,6 +862,7 @@ interface Window {
 		}
 
 		const result: DisplayMediaSession[] = [];
+		const unabsorbedUnlocked: MediaSessionInput[] = [];
 
 		for (const u of unlocked) {
 			const pkg = u.package_name || "";
@@ -882,20 +883,70 @@ interface Window {
 				}
 			}
 			if (!absorbed) {
+				unabsorbedUnlocked.push(u);
+			}
+		}
+
+		// Merge consecutive unlocked sessions for the same app and same track when the gap is strictly
+		// less than gapLimit. Unlike locked sessions (which merge across tracks per app), unlocked
+		// sessions require matching track metadata so distinct videos remain separate rows while
+		// buffering, seek, or 15-minute sync-checkpoint splits of the same video collapse into one row.
+		const unlockedByKey: Record<string, MediaSessionInput[]> =
+			Object.create(null);
+		for (const u of unabsorbedUnlocked) {
+			const key = `${u.package_name || ""}\u0000${formatMediaTrack(u)}`;
+			let bucket = unlockedByKey[key];
+			if (!bucket) {
+				bucket = [];
+				unlockedByKey[key] = bucket;
+			}
+			bucket.push(u);
+		}
+		for (const key of Object.keys(unlockedByKey)) {
+			const rawList = unlockedByKey[key];
+			if (!rawList) continue;
+			const list = rawList
+				.slice()
+				.sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+			const uGroups: Array<{
+				start_ms: number;
+				end_ms: number;
+				members: MediaSessionInput[];
+			}> = [];
+			for (const s of list) {
+				const prev = uGroups[uGroups.length - 1];
+				if (prev && s.start_ms - prev.end_ms < gapLimit) {
+					if (s.end_ms > prev.end_ms) {
+						prev.end_ms = s.end_ms;
+					}
+					prev.members.push(s);
+				} else {
+					uGroups.push({
+						start_ms: s.start_ms,
+						end_ms: s.end_ms,
+						members: [s],
+					});
+				}
+			}
+			for (const ug of uGroups) {
+				const first = ug.members[0];
+				if (!first) continue;
 				const outputs: string[] = [];
-				pushUnique(outputs, u.audio_output);
 				const tracks: string[] = [];
-				pushUnique(tracks, formatMediaTrack(u));
+				for (const m of ug.members) {
+					pushUnique(outputs, m.audio_output);
+					pushUnique(tracks, formatMediaTrack(m));
+				}
 				result.push({
-					package_name: u.package_name,
-					app_label: u.app_label || u.package_name,
-					start_ms: u.start_ms,
-					end_ms: u.end_ms,
-					duration_ms: durMs,
-					screen_state: u.screen_state,
+					package_name: first.package_name,
+					app_label: resolveDisplayAppLabel(first.package_name, ug.members),
+					start_ms: ug.start_ms,
+					end_ms: ug.end_ms,
+					duration_ms: computeUnionDurationMs(ug.members),
+					screen_state: first.screen_state,
 					audio_outputs: outputs,
 					tracks,
-					merged_count: 1,
+					merged_count: ug.members.length,
 				});
 			}
 		}

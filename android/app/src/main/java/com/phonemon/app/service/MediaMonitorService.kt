@@ -43,6 +43,12 @@ class MediaMonitorService : NotificationListenerService() {
     private var audioManager: AudioManager? = null
     private val mainHandler = Handler(Looper.getMainLooper())
     private val controllers = mutableMapOf<MediaController, MediaController.Callback>()
+    private val bufferingExpiryRunnable = Runnable {
+        val expired = synchronized(trackerLock) {
+            if (!::tracker.isInitialized) emptyList() else tracker.expireStalledBuffering(System.currentTimeMillis())
+        }
+        persistAsync(expired)
+    }
 
     private val sessionsListener = MediaSessionManager.OnActiveSessionsChangedListener { activeList ->
         rebindControllers(activeList ?: emptyList())
@@ -210,9 +216,20 @@ class MediaMonitorService : NotificationListenerService() {
 
     private fun evaluatePlayingPackages() {
         val playing = mutableMapOf<String, MediaSessionTracker.TrackInfo>()
+        val buffering = mutableSetOf<String>()
         for (ctrl in controllers.keys) {
-            if (ctrl.playbackState?.state != PlaybackState.STATE_PLAYING) continue
+            val state = ctrl.playbackState?.state ?: continue
             val pkg = ctrl.packageName ?: continue
+            if (state == PlaybackState.STATE_BUFFERING ||
+                state == PlaybackState.STATE_FAST_FORWARDING ||
+                state == PlaybackState.STATE_REWINDING
+            ) {
+                // Track transient buffering/seeking states so MediaSessionTracker keeps an active session open
+                // across brief seeks or bitrate switches instead of splitting one video into short fragments.
+                buffering.add(pkg)
+                continue
+            }
+            if (state != PlaybackState.STATE_PLAYING) continue
             val meta = ctrl.metadata
             val title = meta?.getString(MediaMetadata.METADATA_KEY_TITLE)
                 ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_TITLE)
@@ -222,11 +239,26 @@ class MediaMonitorService : NotificationListenerService() {
                 ?: meta?.getString(MediaMetadata.METADATA_KEY_AUTHOR)
                 ?: meta?.getString(MediaMetadata.METADATA_KEY_DISPLAY_SUBTITLE)
                 ?: ""
-            playing[pkg] = MediaSessionTracker.TrackInfo(title = title, artist = artist)
+            val candidate = MediaSessionTracker.TrackInfo(title = title, artist = artist)
+            val prev = playing[pkg]
+            // When one package exposes multiple MediaControllers (e.g., browser tabs or a stale + live session),
+            // prefer non-empty metadata so an empty secondary controller does not overwrite the active track.
+            if (prev == null ||
+                candidate.title.isNotBlank() ||
+                candidate.artist.isNotBlank() ||
+                (prev.title.isBlank() && prev.artist.isBlank())
+            ) {
+                playing[pkg] = candidate
+            }
         }
+        mainHandler.removeCallbacks(bufferingExpiryRunnable)
         val completed = synchronized(trackerLock) {
             if (!::tracker.isInitialized) return
-            tracker.onActiveMediaChanged(playing, System.currentTimeMillis())
+            tracker.onActiveMediaChanged(playing, System.currentTimeMillis(), buffering)
+        }
+        if (buffering.isNotEmpty()) {
+            // Close stalled buffers after BUFFERING_GRACE_MS even if the player emits no further callbacks.
+            mainHandler.postDelayed(bufferingExpiryRunnable, MediaSessionTracker.BUFFERING_GRACE_MS)
         }
         persistAsync(completed)
     }
@@ -341,6 +373,7 @@ class MediaMonitorService : NotificationListenerService() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        mainHandler.removeCallbacks(bufferingExpiryRunnable)
         try {
             unregisterReceiver(screenReceiver)
         } catch (_: IllegalArgumentException) {
