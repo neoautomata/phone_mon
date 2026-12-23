@@ -2,7 +2,9 @@
 set -euo pipefail
 CDPATH=""
 
-# Install the root PhoneMon Linux daemon, CLI, systemd service, and GNOME/KDE bridges.
+# Idempotent root installer for the PhoneMon Linux daemon, CLI, systemd service, and desktop bridges.
+# Safe to re-run on already-paired hosts: preserves /etc/phonemon and /var/lib/phonemon state,
+# replaces binaries atomically, and starts or restarts phonemon-agentd.service.
 # Target: Debian testing and other modern systemd Linux distributions.
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"

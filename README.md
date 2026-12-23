@@ -361,6 +361,8 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
      sudo ./install-linux.sh
      ```
 
+   Both options are idempotent. Re-running `sudo ./install-linux.sh` on an already-paired Linux host preserves `/etc/phonemon` and `/var/lib/phonemon` state, updates binaries and bridges, and starts or restarts `phonemon-agentd.service`. Skip the pairing step below on upgrades.
+
 1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account (never add parent or `sudo` accounts). Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
 
    ```bash
@@ -428,6 +430,8 @@ Build prerequisites (when building from source): Go 1.26 or newer.
      ```powershell
      .\windows\install-windows.ps1
      ```
+
+   Both options are idempotent. Re-running `.\install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database, updates `phonemon-winservice.exe`, and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
 
 1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 

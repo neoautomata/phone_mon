@@ -3,9 +3,10 @@
 .SYNOPSIS
     Idempotent Windows Administrator installer for PhoneMonService.
 .DESCRIPTION
-    Supports both Windows x64 (amd64) and Windows on ARM (arm64). Builds binaries for the
-    target architecture, restricts C:\ProgramData\PhoneMon to SYSTEM and Administrators only,
-    installs PhoneMonService under LocalSystem, and configures automatic restart on failure.
+    Supports both Windows x64 (amd64) and Windows on ARM (arm64). Safe to re-run on
+    already-paired PCs: uses local pre-compiled binaries when present (or builds from source),
+    preserves C:\ProgramData\PhoneMon config, certs, keys, and database, locks ACLs to SYSTEM
+    and Administrators, updates PhoneMonService, and starts it when already configured.
 #>
 [CmdletBinding()]
 param(

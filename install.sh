@@ -2,8 +2,8 @@
 set -euo pipefail
 CDPATH=""
 
-# Install the PhoneMon Go server binary.
-# Check prerequisites, run Go tests, and build one self-contained binary.
+# Idempotent installer for the PhoneMon Go server binary.
+# Safe to re-run for upgrades: runs Go tests and replaces the binary atomically.
 
 ROOT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_DIR="${PHONEMON_INSTALL_DIR-$HOME/.local/bin}"
