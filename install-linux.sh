@@ -48,7 +48,10 @@ STAGE_DIR="$(mktemp -d "$INSTALL_BIN_DIR/.phonemon-stage.XXXXXX")"
 cleanup() {
   rm -rf -- "$STAGE_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 if [[ "$USE_PREBUILT" -eq 1 ]]; then
   echo "Using pre-compiled phonemon-agentd and phonemonctl from $ROOT_DIR..."
@@ -83,6 +86,7 @@ else
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" -o "$STAGE_DIR/phonemonctl" ./cmd/phonemonctl
   )
 fi
+chown root:root -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
 chmod 0755 -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
 
 mv -fT -- "$STAGE_DIR/phonemon-agentd" "$INSTALL_BIN_DIR/phonemon-agentd"
@@ -98,12 +102,20 @@ systemctl daemon-reload
 if systemctl is-active --quiet phonemon-agentd.service; then
   echo "Restarting running phonemon-agentd.service..."
   systemctl restart phonemon-agentd.service
+elif [[ -f /etc/phonemon/config.json ]]; then
+  echo "Existing /etc/phonemon/config.json detected; enabling and starting phonemon-agentd.service..."
+  systemctl enable --now phonemon-agentd.service
 fi
 
 echo ""
 echo "PhoneMon Linux binaries and desktop bridges are installed."
-echo "Next steps:"
-echo "  1. Pair each monitored child account as root (never add parent/admin accounts):"
-echo "     sudo phonemonctl pair -user <child> -device-id <host-child> -label '<Device Name>' -url 'https://<host>/ingest/v1' -token '<manual-token>' -cert-pem /etc/phonemon/client.crt -key-pem /etc/phonemon/client.key"
-echo "  2. Enable and start the daemon:"
-echo "     sudo systemctl enable --now phonemon-agentd.service"
+if [[ -f /etc/phonemon/config.json ]]; then
+  echo "Existing pairing configuration preserved (/etc/phonemon/config.json)."
+  echo "Check status with: sudo systemctl status phonemon-agentd.service"
+else
+  echo "Next steps:"
+  echo "  1. Pair each monitored child account as root (never add parent/admin accounts):"
+  echo "     sudo phonemonctl pair -user <child> -device-id <host-child> -label '<Device Name>' -url 'https://<host>/ingest/v1' -token '<manual-token>' -cert-pem /etc/phonemon/client.crt -key-pem /etc/phonemon/client.key"
+  echo "  2. Enable and start the daemon:"
+  echo "     sudo systemctl enable --now phonemon-agentd.service"
+fi

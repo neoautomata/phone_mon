@@ -417,6 +417,7 @@ Build prerequisites (when building from source): Go 1.26 or newer.
      1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. It detects `phonemon-winservice.exe` in its directory, locks `C:\ProgramData\PhoneMon`, copies the binary, and registers `PhoneMonService`. It also sets 5-second restart recovery and enables `sc.exe failureflag PhoneMonService 1` for auto-update restarts:
 
         ```powershell
+        Unblock-File -Path .\phonemon-windows-*.zip
         Expand-Archive -Path .\phonemon-windows-*.zip -DestinationPath .\phonemon-win -Force
         cd .\phonemon-win
         .\install-windows.ps1

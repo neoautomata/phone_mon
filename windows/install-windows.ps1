@@ -90,7 +90,16 @@ function Copy-BinaryIfDifferent {
     if ($srcFull.Equals($dstFull, [System.StringComparison]::OrdinalIgnoreCase)) {
         return
     }
-    Copy-Item -Force -LiteralPath $SourcePath -Destination $DestPath
+    for ($attempt = 1; $attempt -le 5; $attempt++) {
+        try {
+            Copy-Item -Force -LiteralPath $SourcePath -Destination $DestPath
+            Unblock-File -LiteralPath $DestPath -ErrorAction SilentlyContinue
+            return
+        } catch {
+            if ($attempt -eq 5) { throw }
+            Start-Sleep -Seconds 1
+        }
+    }
 }
 
 if ($usePrebuilt) {
@@ -134,26 +143,36 @@ $binPath = "`"$InstallDir\phonemon-winservice.exe`" -config `"$DataDir\config.js
 if (-not $existing) {
     New-Service -Name "PhoneMonService" -BinaryPathName $binPath -DisplayName "PhoneMon Desktop Monitoring Service" -StartupType Automatic | Out-Null
 } else {
-    $escapedBinPath = $binPath.Replace('"', '\"')
-    & sc.exe config PhoneMonService binPath= $escapedBinPath start= auto | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "sc.exe config failed with exit code $LASTEXITCODE" }
+    $res = Invoke-CimMethod -Query "SELECT * FROM Win32_Service WHERE Name='PhoneMonService'" -MethodName Change -Arguments @{
+        PathName  = $binPath
+        StartMode = "Automatic"
+    }
+    if ($res.ReturnValue -ne 0) {
+        throw "Win32_Service.Change failed with return code $($res.ReturnValue)"
+    }
 }
 
-# Configure automatic restart after 5 seconds on every failure.
+# Configure automatic restart after 5 seconds on every failure (including non-crash exits).
 & sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed with exit code $LASTEXITCODE" }
 & sc.exe failureflag PhoneMonService 1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag failed with exit code $LASTEXITCODE" }
 
-if ($wasRunning) {
-    Write-Host "Restarting PhoneMonService..."
+$configExists = Test-Path -LiteralPath (Join-Path $DataDir "config.json") -PathType Leaf
+if ($wasRunning -or $configExists) {
+    Write-Host "Starting PhoneMonService..."
     Start-Service -Name "PhoneMonService"
 }
 
 Write-Host ""
 Write-Host "PhoneMon Windows service ($Arch) is installed."
-Write-Host "Next steps:"
-Write-Host "  1. Pair each monitored standard-user account from Administrator PowerShell (never add parent/admin accounts):"
-Write-Host "     & `"$InstallDir\phonemon-winservice.exe`" pair -user <child> -device-id <pc-child> -label `"<Device Name>`" -url `"https://<host>/ingest/v1`" -token `"<manual-token>`" -cert-pem `"$DataDir\client.crt`" -key-pem `"$DataDir\client.key`""
-Write-Host "  2. Start the service:"
-Write-Host "     Start-Service PhoneMonService"
+if ($configExists) {
+    Write-Host "Existing pairing configuration preserved ($DataDir\config.json)."
+    Write-Host "Check status with: Get-Service PhoneMonService"
+} else {
+    Write-Host "Next steps:"
+    Write-Host "  1. Pair each monitored standard-user account from Administrator PowerShell (never add parent/admin accounts):"
+    Write-Host "     & `"$InstallDir\phonemon-winservice.exe`" pair -user <child> -device-id <pc-child> -label `"<Device Name>`" -url `"https://<host>/ingest/v1`" -token `"<manual-token>`" -cert-pem `"$DataDir\client.crt`" -key-pem `"$DataDir\client.key`""
+    Write-Host "  2. Start the service:"
+    Write-Host "     Start-Service PhoneMonService"
+}
