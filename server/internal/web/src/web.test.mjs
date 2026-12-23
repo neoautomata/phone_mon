@@ -858,12 +858,7 @@ test("parseDashboardSelection, serializeDashboardSelection, and buildTimelineQue
 	);
 
 	assert.equal(
-		H.buildTimelineQueryParams(
-			{ kind: "profile", id: "alex" },
-			1000,
-			2000,
-			5,
-		),
+		H.buildTimelineQueryParams({ kind: "profile", id: "alex" }, 1000, 2000, 5),
 		"profile_id=alex&start_ms=1000&end_ms=2000&bucket_minutes=5",
 	);
 	assert.equal(

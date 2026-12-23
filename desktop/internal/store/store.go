@@ -75,16 +75,20 @@ type Store struct {
 // File-backed databases reject symlinks and enforce mode 0600 on the database and WAL sidecars.
 func Open(dsn string) (*Store, error) {
 	filePath := regularFilePath(dsn)
+	openDSN := dsn
 	if filePath != "" {
-		if err := ensureNotSymlink(filePath); err != nil {
-			return nil, err
+		for _, p := range []string{filePath, filePath + "-wal", filePath + "-shm"} {
+			if err := ensureNotSymlink(p); err != nil {
+				return nil, err
+			}
 		}
 		if err := os.MkdirAll(filepath.Dir(filePath), 0o700); err != nil {
 			return nil, fmt.Errorf("create store directory: %w", err)
 		}
+		openDSN = withSQLitePragmas(dsn)
 	}
 
-	db, err := sql.Open("sqlite", dsn)
+	db, err := sql.Open("sqlite", openDSN)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
@@ -692,6 +696,14 @@ func resealTx(ctx context.Context, tx *sql.Tx, deviceID string, signer crypto.Si
 		return fmt.Errorf("update seal state: %w", err)
 	}
 	return nil
+}
+
+func withSQLitePragmas(dsn string) string {
+	const pragmas = "_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=journal_mode(WAL)"
+	if strings.Contains(dsn, "?") {
+		return dsn + "&" + pragmas
+	}
+	return dsn + "?" + pragmas
 }
 
 func regularFilePath(dsn string) string {

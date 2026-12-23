@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"runtime"
 	"strings"
 	"syscall"
 	"time"
@@ -65,6 +66,23 @@ type lastInputInfo struct {
 	Size uint32
 	Time uint32
 }
+
+type uwpChildEnumState struct {
+	hostPID  uint32
+	foundPID uint32
+}
+
+type pipWindowEnumState struct {
+	fgHwnd   uintptr
+	pipPkg   string
+	pipLabel string
+}
+
+var (
+	// Allocate Win32 enumeration callbacks once at init to avoid leaking callback slots.
+	uwpChildEnumCB  = syscall.NewCallback(enumUWPChildProc)
+	pipWindowEnumCB = syscall.NewCallback(enumPiPWindowProc)
+)
 
 // Run polls the interactive Windows session for foreground application and PiP window changes
 // and writes newline-delimited JSON Event records to w until ctx is canceled.
@@ -128,6 +146,7 @@ func sampleSession(nowMs int64) Event {
 		return ev
 	}
 
+	// Win32 GetForegroundWindow returns 0 when no foreground window exists.
 	hwnd, _, _ := procGetForegroundWindow.Call()
 	if hwnd != 0 {
 		pid := windowProcessID(hwnd)
@@ -159,6 +178,7 @@ func sampleSession(nowMs int64) Event {
 
 func windowProcessID(hwnd uintptr) uint32 {
 	var pid uint32
+	// Win32 GetWindowThreadProcessId writes pid via out-parameter; return value is thread ID.
 	_, _, _ = procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	return pid
 }
@@ -169,6 +189,7 @@ func processImagePath(pid uint32) string {
 		return ""
 	}
 	defer func() {
+		// Ignore handle close errors after reading the process path.
 		_ = windows.CloseHandle(h)
 	}()
 
@@ -180,114 +201,133 @@ func processImagePath(pid uint32) string {
 	return windows.UTF16ToString(buf[:size])
 }
 
+func enumUWPChildProc(childHwnd, lParam uintptr) uintptr {
+	//nolint:govet // Win32 EnumChildWindows passes the caller state pointer through lParam synchronously.
+	state := (*uwpChildEnumState)(unsafe.Pointer(lParam))
+	cpid := windowProcessID(childHwnd)
+	if cpid != 0 && cpid != state.hostPID {
+		state.foundPID = cpid
+		return 0 // Stop enumeration.
+	}
+	return 1 // Continue enumeration.
+}
+
 func findUWPChildPID(parentHwnd uintptr, hostPID uint32) uint32 {
-	var foundPID uint32
-	cb := syscall.NewCallback(func(childHwnd uintptr, _ uintptr) uintptr {
-		cpid := windowProcessID(childHwnd)
-		if cpid != 0 && cpid != hostPID {
-			foundPID = cpid
-			return 0 // stop enumeration
+	state := uwpChildEnumState{hostPID: hostPID}
+	// Win32 EnumChildWindows returns 0 when stopped early by callback; result is in state.foundPID.
+	_, _, _ = procEnumChildWindows.Call(parentHwnd, uwpChildEnumCB, uintptr(unsafe.Pointer(&state)))
+	runtime.KeepAlive(&state)
+	return state.foundPID
+}
+
+func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
+	//nolint:govet // Win32 EnumWindows passes the caller state pointer through lParam synchronously.
+	state := (*pipWindowEnumState)(unsafe.Pointer(lParam))
+	if hwnd == 0 || hwnd == state.fgHwnd {
+		return 1
+	}
+	// Win32 IsWindowVisible returns 0 for hidden windows.
+	vis, _, _ := procIsWindowVisible.Call(hwnd)
+	if vis == 0 {
+		return 1
+	}
+	// Win32 IsIconic returns non-zero for minimized windows.
+	iconic, _, _ := procIsIconic.Call(hwnd)
+	if iconic != 0 {
+		return 1
+	}
+	idx := int32(gwlExStyle)
+	// Win32 GetWindowLongW returns 0 on failure; topmost check below skips it.
+	exStyle, _, _ := procGetWindowLongW.Call(hwnd, uintptr(idx))
+	topmost := (exStyle & wsExTopmost) != 0
+	if !topmost {
+		return 1
+	}
+	noActivate := (exStyle & wsExNoActivate) != 0
+	if noActivate {
+		return 1
+	}
+
+	var cloaked uint32
+	if procDwmGetWindowAttribute.Find() == nil {
+		// Win32 DwmGetWindowAttribute returns HRESULT in hr; non-zero skips cloak check.
+		hr, _, _ := procDwmGetWindowAttribute.Call(
+			hwnd,
+			dwmwaCloaked,
+			uintptr(unsafe.Pointer(&cloaked)),
+			unsafe.Sizeof(cloaked),
+		)
+		if hr == 0 && cloaked != 0 {
+			return 1
 		}
-		return 1 // continue
-	})
-	_, _, _ = procEnumChildWindows.Call(parentHwnd, cb, 0)
-	return foundPID
+	}
+
+	var rc winRect
+	// Win32 GetWindowRect returns 0 on failure; caller skips the window.
+	okRect, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
+	if okRect == 0 {
+		return 1
+	}
+	width := int(rc.Right - rc.Left)
+	height := int(rc.Bottom - rc.Top)
+
+	monitorArea := 0
+	// Win32 MonitorFromWindow returns 0 when no monitor matches.
+	hmon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultNearest)
+	if hmon != 0 {
+		var mi monitorInfo
+		mi.Size = uint32(unsafe.Sizeof(mi))
+		// Win32 GetMonitorInfoW returns 0 on failure; monitorArea stays 0.
+		okMon, _, _ := procGetMonitorInfoW.Call(hmon, uintptr(unsafe.Pointer(&mi)))
+		if okMon != 0 {
+			mw := int(mi.Monitor.Right - mi.Monitor.Left)
+			mh := int(mi.Monitor.Bottom - mi.Monitor.Top)
+			if mw > 0 && mh > 0 {
+				monitorArea = mw * mh
+			}
+		}
+	}
+
+	pid := windowProcessID(hwnd)
+	if pid == 0 {
+		return 1
+	}
+	exePath := processImagePath(pid)
+	if exePath == "" {
+		return 1
+	}
+
+	title := windowTitle(hwnd)
+	info := classify.WindowInfo{
+		ProcessName: exePath,
+		Title:       title,
+		Visible:     true,
+		Minimized:   false,
+		Cloaked:     false,
+		Topmost:     true,
+		NoActivate:  false,
+		Width:       width,
+		Height:      height,
+		MonitorArea: monitorArea,
+	}
+	if classify.IsPiPWindow(info) {
+		state.pipPkg, state.pipLabel = NormalizeApp(exePath)
+		return 0 // Stop enumeration.
+	}
+	return 1
 }
 
 func findPiPWindow(fgHwnd uintptr) (pipPkg, pipLabel string) {
-	cb := syscall.NewCallback(func(hwnd uintptr, _ uintptr) uintptr {
-		if hwnd == 0 || hwnd == fgHwnd {
-			return 1
-		}
-		vis, _, _ := procIsWindowVisible.Call(hwnd)
-		if vis == 0 {
-			return 1
-		}
-		iconic, _, _ := procIsIconic.Call(hwnd)
-		if iconic != 0 {
-			return 1
-		}
-		idx := int32(gwlExStyle)
-		exStyle, _, _ := procGetWindowLongW.Call(hwnd, uintptr(idx))
-		topmost := (exStyle & wsExTopmost) != 0
-		if !topmost {
-			return 1
-		}
-		noActivate := (exStyle & wsExNoActivate) != 0
-		if noActivate {
-			return 1
-		}
-
-		var cloaked uint32
-		if procDwmGetWindowAttribute.Find() == nil {
-			hr, _, _ := procDwmGetWindowAttribute.Call(
-				hwnd,
-				dwmwaCloaked,
-				uintptr(unsafe.Pointer(&cloaked)),
-				unsafe.Sizeof(cloaked),
-			)
-			if hr == 0 && cloaked != 0 {
-				return 1
-			}
-		}
-
-		var rc winRect
-		okRect, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
-		if okRect == 0 {
-			return 1
-		}
-		width := int(rc.Right - rc.Left)
-		height := int(rc.Bottom - rc.Top)
-
-		monitorArea := 0
-		hmon, _, _ := procMonitorFromWindow.Call(hwnd, monitorDefaultNearest)
-		if hmon != 0 {
-			var mi monitorInfo
-			mi.Size = uint32(unsafe.Sizeof(mi))
-			okMon, _, _ := procGetMonitorInfoW.Call(hmon, uintptr(unsafe.Pointer(&mi)))
-			if okMon != 0 {
-				mw := int(mi.Monitor.Right - mi.Monitor.Left)
-				mh := int(mi.Monitor.Bottom - mi.Monitor.Top)
-				if mw > 0 && mh > 0 {
-					monitorArea = mw * mh
-				}
-			}
-		}
-
-		pid := windowProcessID(hwnd)
-		if pid == 0 {
-			return 1
-		}
-		exePath := processImagePath(pid)
-		if exePath == "" {
-			return 1
-		}
-
-		title := windowTitle(hwnd)
-		info := classify.WindowInfo{
-			ProcessName: exePath,
-			Title:       title,
-			Visible:     true,
-			Minimized:   false,
-			Cloaked:     false,
-			Topmost:     true,
-			NoActivate:  false,
-			Width:       width,
-			Height:      height,
-			MonitorArea: monitorArea,
-		}
-		if classify.IsPiPWindow(info) {
-			pipPkg, pipLabel = NormalizeApp(exePath)
-			return 0 // stop enumeration
-		}
-		return 1
-	})
-	_, _, _ = procEnumWindows.Call(cb, 0)
-	return pipPkg, pipLabel
+	state := pipWindowEnumState{fgHwnd: fgHwnd}
+	// Win32 EnumWindows returns 0 when stopped early by callback; result is in state.
+	_, _, _ = procEnumWindows.Call(pipWindowEnumCB, uintptr(unsafe.Pointer(&state)))
+	runtime.KeepAlive(&state)
+	return state.pipPkg, state.pipLabel
 }
 
 func windowTitle(hwnd uintptr) string {
 	buf := make([]uint16, 256)
+	// Win32 GetWindowTextW returns 0 when the window has no title or lookup fails.
 	n, _, _ := procGetWindowTextW.Call(hwnd, uintptr(unsafe.Pointer(&buf[0])), uintptr(len(buf)))
 	if n == 0 {
 		return ""
@@ -298,10 +338,12 @@ func windowTitle(hwnd uintptr) string {
 func sessionIdleMs() int64 {
 	var lii lastInputInfo
 	lii.Size = uint32(unsafe.Sizeof(lii))
+	// Win32 GetLastInputInfo returns 0 on failure; fallback treats session as active.
 	ok, _, _ := procGetLastInputInfo.Call(uintptr(unsafe.Pointer(&lii)))
 	if ok == 0 {
 		return 0
 	}
+	// Win32 GetTickCount never fails.
 	nowTick, _, _ := procGetTickCount.Call()
 	// Unsigned 32-bit subtraction handles the 49.7-day GetTickCount wraparound safely.
 	return int64(uint32(nowTick) - lii.Time)

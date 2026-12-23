@@ -245,6 +245,7 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 		return 0, "", fmt.Errorf("open apk file: %w", err)
 	}
 	defer func() {
+		// Ignore close error on this read-only file handle because the hash read already completed.
 		_ = f.Close()
 	}()
 

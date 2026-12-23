@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -61,6 +62,7 @@ type helperHandle struct {
 	mediaOK     bool
 	killCount   int
 	cancel      context.CancelFunc
+	done        chan struct{}
 }
 
 // Run starts the root Linux PhoneMon daemon and blocks until ctx ends or a termination signal arrives.
@@ -199,7 +201,9 @@ func Run(ctx context.Context, cfgPath string) error {
 	if err := sdNotify("READY=1\n"); err != nil {
 		log.Printf("systemd ready notify failed: %v", err)
 	}
-	startWatchdog(runCtx)
+	var mainLoopHeartbeat atomic.Int64
+	mainLoopHeartbeat.Store(time.Now().UnixNano())
+	startWatchdog(runCtx, &mainLoopHeartbeat)
 
 	if !cfg.AutoUpdateDisabled {
 		go runAutoUpdateLoop(runCtx, stop, cfg, st, client, signers)
@@ -229,8 +233,15 @@ func Run(ctx context.Context, cfgPath string) error {
 			return nil
 
 		case <-pollTicker.C:
+			mainLoopHeartbeat.Store(time.Now().UnixNano())
 			nowMs := clk.WallNowMs()
-			sessions := queryLogindSessions()
+			sessions, sessErr := queryLogindSessions(runCtx)
+			if sessErr != nil {
+				if runCtx.Err() == nil {
+					log.Printf("query logind sessions failed: %v", sessErr)
+				}
+				continue
+			}
 			dpmsOn := isAnyDisplayOn()
 			netSnap := netwatch.ScanSysfs("/sys/class/net")
 
@@ -284,9 +295,6 @@ func Run(ctx context.Context, cfgPath string) error {
 					delete(idleByUID, uid)
 					delete(screenActiveByUID, uid)
 					screenActiveMu.Unlock()
-					screenActiveMu.Lock()
-					delete(screenActiveByUID, uid)
-					screenActiveMu.Unlock()
 					if u, ok := cfg.FindByAccountID(uid); ok {
 						health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
 						stopHelper(&helpersMu, helpers, uid)
@@ -297,8 +305,10 @@ func Run(ctx context.Context, cfgPath string) error {
 				}
 			}
 			activeByUID = seenActive
+			mainLoopHeartbeat.Store(time.Now().UnixNano())
 
 		case <-reportTicker.C:
+			mainLoopHeartbeat.Store(time.Now().UnixNano())
 			for _, u := range cfg.MonitoredUsers {
 				if !activeByUID[u.AccountID] {
 					// Skip periodic heartbeats while the user stays logged out.
@@ -311,9 +321,13 @@ func Run(ctx context.Context, cfgPath string) error {
 					log.Printf("flush %s failed: %v", u.DeviceID, err)
 					continue
 				}
-				if err := coord.SyncUser(runCtx, u); err != nil {
-					log.Printf("sync %s failed: %v", u.DeviceID, err)
+				syncCtx, syncCancel := context.WithTimeout(runCtx, 30*time.Second)
+				syncErr := coord.SyncUser(syncCtx, u)
+				syncCancel()
+				if syncErr != nil {
+					log.Printf("sync %s failed: %v", u.DeviceID, syncErr)
 				}
+				mainLoopHeartbeat.Store(time.Now().UnixNano())
 			}
 		}
 	}
@@ -345,6 +359,7 @@ func ensureHelperRunning(
 	addAlert func(deviceID, alert string),
 	clk sysclock.Clock,
 ) {
+	var prevDone chan struct{}
 	mu.Lock()
 	if existing, ok := helpers[u.AccountID]; ok {
 		existing.mu.Lock()
@@ -357,9 +372,20 @@ func ensureHelperRunning(
 		// The helper stalled (possible SIGSTOP freeze). Record a tamper alert and respawn it.
 		addAlert(u.DeviceID, "linux_helper_stalled:uid="+u.AccountID)
 		existing.cancel()
+		prevDone = existing.done
 		delete(helpers, u.AccountID)
 	}
 	mu.Unlock()
+
+	if prevDone != nil {
+		select {
+		case <-prevDone:
+		case <-ctx.Done():
+			return
+		case <-time.After(5 * time.Second):
+			log.Printf("timed out waiting for previous helper exit for uid %s", u.AccountID)
+		}
+	}
 
 	uidNum, err := strconv.ParseUint(u.AccountID, 10, 32)
 	if err != nil {
@@ -429,12 +455,14 @@ func ensureHelperRunning(
 		windowOK:    false,
 		mediaOK:     true,
 		cancel:      hCancel,
+		done:        make(chan struct{}),
 	}
 	mu.Lock()
 	helpers[u.AccountID] = hh
 	mu.Unlock()
 
 	go func() {
+		defer close(hh.done)
 		defer func() {
 			// Close the parent socketpair end on helper exit.
 			_ = parentFile.Close()
@@ -567,10 +595,12 @@ func resolvePIDInRoot(pid int, appID, wmClass string) procmeta.AppIdentity {
 	return procmeta.ResolveAppIdentity(exePath, cgroup, env, fallback)
 }
 
-func queryLogindSessions() []activeSession {
-	out, err := exec.Command("loginctl", "list-sessions", "--no-legend", "--no-pager").Output()
+func queryLogindSessions(ctx context.Context) ([]activeSession, error) {
+	listCtx, listCancel := context.WithTimeout(ctx, 10*time.Second)
+	defer listCancel()
+	out, err := exec.CommandContext(listCtx, "loginctl", "list-sessions", "--no-legend", "--no-pager").Output()
 	if err != nil {
-		return nil
+		return nil, fmt.Errorf("list logind sessions: %w", err)
 	}
 	var sessions []activeSession
 	for _, line := range strings.Split(strings.TrimSpace(string(out)), "\n") {
@@ -579,8 +609,13 @@ func queryLogindSessions() []activeSession {
 			continue
 		}
 		sessID, uid, uname := fields[0], fields[1], fields[2]
-		propsOut, err := exec.Command("loginctl", "show-session", sessID, "-p", "Active", "-p", "LockedHint", "-p", "Type", "-p", "Leader").Output()
+		propCtx, propCancel := context.WithTimeout(ctx, 5*time.Second)
+		propsOut, err := exec.CommandContext(propCtx, "loginctl", "show-session", sessID, "-p", "Active", "-p", "LockedHint", "-p", "Type", "-p", "Leader").Output()
+		propCancel()
 		if err != nil {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
 			continue
 		}
 		s := activeSession{SessionID: sessID, UID: uid, Username: uname}
@@ -604,7 +639,7 @@ func queryLogindSessions() []activeSession {
 		}
 		sessions = append(sessions, s)
 	}
-	return sessions
+	return sessions, nil
 }
 
 func isAnyDisplayOn() bool {

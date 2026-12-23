@@ -586,8 +586,8 @@ func TestQueuedHeartbeatsAndLiveCheckinsOnTimeline(t *testing.T) {
 	if err := json.Unmarshal(tlRec.Body.Bytes(), &tl); err != nil {
 		t.Fatalf("decode timeline: %v", err)
 	}
-	if tl.TotalHeartbeats != 2 || tl.TotalServerCheckins != 1 {
-		t.Fatalf("expected 2 local heartbeats and 1 live ping checkin, got hbs=%d checkins=%d",
+	if tl.TotalHeartbeats != 2 || tl.TotalServerCheckins != 2 {
+		t.Fatalf("expected 2 local heartbeats and 2 server checkins (1 report + 1 ping), got hbs=%d checkins=%d",
 			tl.TotalHeartbeats, tl.TotalServerCheckins)
 	}
 	if tl.Buckets[0].Status != "alive" || tl.Buckets[5].Status != "missing" || tl.Buckets[10].Status != "degraded" {
@@ -1986,5 +1986,111 @@ func TestMultiDeviceTimelineEndpoint(t *testing.T) {
 	))
 	if tooManyRec.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 for >64 device_ids, got %d", tooManyRec.Code)
+	}
+}
+
+func TestSharedCertCNUnsignedPrePairingPing(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "shared_cn.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	nowMs := int64(1700000000000)
+	ctx := context.Background()
+
+	// Pair Device A under shared-cn.
+	if err := store.CreatePairingToken(ctx, "tok-shared-a", "dev-a", nowMs, nowMs+60000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-shared-a", "dev-a", "Device A", "shared-cn", []byte("spki-a"), "fp-a", true, "", nowMs); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+
+	// Register unpaired Device B under the same shared-cn.
+	if _, err := store.SaveBatch(ctx, model.ReportBatch{
+		BatchID:   "batch-dev-b",
+		DeviceID:  "dev-b",
+		SentAtMs:  nowMs + 1000,
+		Heartbeat: &model.Heartbeat{TimestampMs: nowMs + 1000},
+	}, "shared-cn", nowMs+1000); err != nil {
+		t.Fatalf("SaveBatch dev-b: %v", err)
+	}
+
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs + 2000) },
+	})
+
+	// Device B sends unsigned pre-pairing /ping both with explicit device_id and without device_id.
+	for _, target := range []string{"/ingest/v1/ping?device_id=dev-b", "/ingest/v1/ping"} {
+		req := httptest.NewRequest(http.MethodGet, target, nil)
+		req.Header.Set("X-Client-Cert-CN", "shared-cn")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unsigned pre-pairing ping %s: got %d (%s), want 200", target, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Device A must have zero ping_unsigned tamper alerts from Device B's pings.
+	events, err := store.ListTamperEventsFiltered(ctx, "dev-a", "ping_unsigned", 10)
+	if err != nil {
+		t.Fatalf("ListTamperEventsFiltered: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 ping_unsigned events on dev-a, got %+v", events)
+	}
+
+	// Unsigned ping explicitly targeting paired Device A must still return 401 and record ping_unsigned.
+	reqA := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=dev-a", nil)
+	reqA.Header.Set("X-Client-Cert-CN", "shared-cn")
+	recA := httptest.NewRecorder()
+	h.ServeHTTP(recA, reqA)
+	if recA.Code != http.StatusUnauthorized {
+		t.Fatalf("unsigned ping for paired dev-a: got %d, want 401", recA.Code)
+	}
+	events, err = store.ListTamperEventsFiltered(ctx, "dev-a", "ping_unsigned", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected 1 ping_unsigned event on dev-a, got %+v err=%v", events, err)
+	}
+}
+
+func TestHealthzHead(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "healthz_head.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	h := httpapi.NewHandler(httpapi.Config{Store: store})
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, httptest.NewRequest(http.MethodHead, "/healthz", nil))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("HEAD /healthz: got %d, want 200", rec.Code)
+	}
+	if rec.Body.Len() != 0 {
+		t.Fatalf("HEAD /healthz body length = %d, want 0", rec.Body.Len())
+	}
+
+	nilH := httpapi.NewHandler(httpapi.Config{Store: nil})
+	nilRec := httptest.NewRecorder()
+	nilH.ServeHTTP(nilRec, httptest.NewRequest(http.MethodHead, "/healthz", nil))
+	if nilRec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("HEAD /healthz (nil store): got %d, want 503", nilRec.Code)
+	}
+	if nilRec.Body.Len() != 0 {
+		t.Fatalf("HEAD /healthz (nil store) body length = %d, want 0", nilRec.Body.Len())
 	}
 }

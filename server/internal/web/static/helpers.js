@@ -33,8 +33,7 @@
                 if (ch >= "0" && ch <= "9") {
                     inner += `<span class="tok-digit">${escaped}</span>`;
                 }
-                else if ((ch >= "A" && ch <= "Z") ||
-                    (ch >= "a" && ch <= "z")) {
+                else if ((ch >= "A" && ch <= "Z") || (ch >= "a" && ch <= "z")) {
                     inner += `<span class="tok-letter">${escaped}</span>`;
                 }
                 else {
@@ -473,11 +472,16 @@
         if (intervals.length === 0)
             return 0;
         intervals.sort((a, b) => a.start - b.start || a.end - b.end);
+        const first = intervals[0];
+        if (!first)
+            return 0;
         let total = 0;
-        let curStart = intervals[0].start;
-        let curEnd = intervals[0].end;
+        let curStart = first.start;
+        let curEnd = first.end;
         for (let i = 1; i < intervals.length; i++) {
             const iv = intervals[i];
+            if (!iv)
+                continue;
             if (iv.start <= curEnd) {
                 if (iv.end > curEnd)
                     curEnd = iv.end;
@@ -517,10 +521,12 @@
         for (const s of sessions) {
             if (s.screen_state === "locked") {
                 const pkg = s.package_name || "";
-                if (!lockedByPkg[pkg]) {
-                    lockedByPkg[pkg] = [];
+                let pkgList = lockedByPkg[pkg];
+                if (!pkgList) {
+                    pkgList = [];
+                    lockedByPkg[pkg] = pkgList;
                 }
-                lockedByPkg[pkg].push(s);
+                pkgList.push(s);
             }
             else {
                 unlocked.push(s);
@@ -529,7 +535,12 @@
         const groupsByPkg = Object.create(null);
         const allGroups = [];
         for (const pkg of Object.keys(lockedByPkg)) {
-            const list = lockedByPkg[pkg].slice().sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+            const rawList = lockedByPkg[pkg];
+            if (!rawList)
+                continue;
+            const list = rawList
+                .slice()
+                .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
             const pkgGroups = [];
             for (const s of list) {
                 const prev = pkgGroups[pkgGroups.length - 1];
@@ -640,10 +651,11 @@
                     ids.push(id);
                 }
             }
-            if (ids.length === 0)
+            const firstId = ids[0];
+            if (firstId === undefined)
                 return null;
             if (ids.length === 1)
-                return { kind: "device", id: ids[0] };
+                return { kind: "device", id: firstId };
             return { kind: "devices", ids };
         }
         return null;
@@ -655,10 +667,11 @@
             return `profile:${sel.id}`;
         if (sel.kind === "device")
             return `device:${sel.id}`;
-        if (sel.ids.length === 0)
+        const firstId = sel.ids[0];
+        if (firstId === undefined)
             return "";
         if (sel.ids.length === 1)
-            return `device:${sel.ids[0]}`;
+            return `device:${firstId}`;
         return `devices:${sel.ids.join(",")}`;
     }
     function buildTimelineQueryParams(sel, startMs, endMs, bucketMinutes) {

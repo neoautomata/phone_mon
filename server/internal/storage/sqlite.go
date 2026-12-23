@@ -24,6 +24,9 @@ var ErrDeviceOwnerMismatch = errors.New("client certificate does not own device_
 // ErrNotFound indicates that a requested device or profile does not exist.
 var ErrNotFound = errors.New("record does not exist")
 
+// ErrAmbiguousDevice indicates that more than one device shares the same client certificate CN.
+var ErrAmbiguousDevice = errors.New("multiple devices share client certificate CN")
+
 // ErrAlreadyPaired indicates that a device already has an active hardware key binding.
 var ErrAlreadyPaired = errors.New("device is already paired")
 
@@ -711,6 +714,9 @@ func (s *SQLiteStore) saveBatchInternal(
 		batch.DeviceID, batch.BatchID,
 	).Scan(&existingBatch)
 	if dupErr == nil {
+		if err := insertServerCheckinTx(ctx, tx, batch.DeviceID, "report", clientCertCN, receivedAtMs); err != nil {
+			return false, err
+		}
 		if err := tx.Commit(); err != nil {
 			return false, fmt.Errorf("commit duplicate tx: %w", err)
 		}
@@ -797,6 +803,10 @@ func (s *SQLiteStore) saveBatchInternal(
 		); err != nil {
 			return false, fmt.Errorf("insert backdated start alert: %w", err)
 		}
+	}
+
+	if err := insertServerCheckinTx(ctx, tx, batch.DeviceID, "report", clientCertCN, receivedAtMs); err != nil {
+		return false, err
 	}
 
 	if err := tx.Commit(); err != nil {
@@ -2252,17 +2262,36 @@ func (s *SQLiteStore) RecordServerCheckin(
 			return ErrDeviceOwnerMismatch
 		}
 	} else if clientCertCN != "" {
-		err := tx.QueryRowContext(
+		rows, err := tx.QueryContext(
 			ctx,
-			`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
+			`SELECT device_id FROM devices WHERE client_cert_cn = ? LIMIT 2`,
 			clientCertCN,
-		).Scan(&targetID)
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil
-		}
+		)
 		if err != nil {
 			return fmt.Errorf("resolve device by cert cn: %w", err)
 		}
+		var ids []string
+		for rows.Next() {
+			var id string
+			if err := rows.Scan(&id); err != nil {
+				// Ignore close error because rows.Scan already failed.
+				_ = rows.Close()
+				return fmt.Errorf("scan device by cert cn: %w", err)
+			}
+			ids = append(ids, id)
+		}
+		if err := rows.Err(); err != nil {
+			// Ignore close error because row iteration already failed.
+			_ = rows.Close()
+			return fmt.Errorf("iterate devices by cert cn: %w", err)
+		}
+		if err := rows.Close(); err != nil {
+			return fmt.Errorf("close device rows: %w", err)
+		}
+		if len(ids) != 1 {
+			return nil
+		}
+		targetID = ids[0]
 	}
 	if targetID == "" {
 		return nil
@@ -2845,24 +2874,45 @@ func (s *SQLiteStore) GetDeviceCertCN(ctx context.Context, deviceID string) (str
 	return cn, nil
 }
 
-// ResolveDeviceByCertCN returns the most recently seen device_id bound to clientCertCN, or ErrNotFound.
+// ResolveDeviceByCertCN returns the unique device_id bound to clientCertCN.
+// It returns ErrNotFound when no device matches and ErrAmbiguousDevice when multiple devices share clientCertCN.
 func (s *SQLiteStore) ResolveDeviceByCertCN(ctx context.Context, clientCertCN string) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	var deviceID string
-	err := s.db.QueryRowContext(
+	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT device_id FROM devices WHERE client_cert_cn = ? ORDER BY last_seen_ms DESC LIMIT 1`,
+		`SELECT device_id FROM devices WHERE client_cert_cn = ? LIMIT 2`,
 		clientCertCN,
-	).Scan(&deviceID)
-	if errors.Is(err, sql.ErrNoRows) {
-		return "", ErrNotFound
-	}
+	)
 	if err != nil {
 		return "", fmt.Errorf("resolve device by cert cn: %w", err)
 	}
-	return deviceID, nil
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			// Ignore close error because rows.Scan already failed.
+			_ = rows.Close()
+			return "", fmt.Errorf("scan device by cert cn: %w", err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		// Ignore close error because row iteration already failed.
+		_ = rows.Close()
+		return "", fmt.Errorf("iterate devices by cert cn: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return "", fmt.Errorf("close device rows: %w", err)
+	}
+	if len(ids) == 0 {
+		return "", ErrNotFound
+	}
+	if len(ids) > 1 {
+		return "", ErrAmbiguousDevice
+	}
+	return ids[0], nil
 }
 
 // GetDeviceLastReportedPoint returns the highest telemetry timestamp accepted for deviceID, or 0 if none exists.

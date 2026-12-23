@@ -63,6 +63,8 @@ func ServeActivitySocket(ctx context.Context, sockPath string, provider Activity
 	return ServeActivityListener(ctx, ln, provider)
 }
 
+const maxConcurrentActivityConns = 8
+
 // ServeActivityListener accepts Unix socket connections on ln and serves 7-day activity summaries.
 func ServeActivityListener(ctx context.Context, ln net.Listener, provider ActivityProvider) error {
 	go func() {
@@ -71,15 +73,33 @@ func ServeActivityListener(ctx context.Context, ln net.Listener, provider Activi
 		_ = ln.Close()
 	}()
 
+	sem := make(chan struct{}, maxConcurrentActivityConns)
 	for {
 		conn, err := ln.Accept()
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil
 			}
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
 			continue
 		}
-		go handleActivityConn(ctx, conn, provider)
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			// Ignore close error because the server is shutting down.
+			_ = conn.Close()
+			return nil
+		}
+		go func(c net.Conn) {
+			defer func() { <-sem }()
+			handleActivityConn(ctx, c, provider)
+		}(conn)
 	}
 }
 

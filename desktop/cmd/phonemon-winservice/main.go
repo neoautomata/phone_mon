@@ -280,11 +280,12 @@ func runUpdate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("load signer: %w", err)
 		}
-		st, err := store.Open(filepath.Join(cfg.StateDir, "agent.db"))
+		st, err := store.Open(filepath.Join(cfg.StateDir, "phonemon-agent.db"))
 		if err != nil {
 			return fmt.Errorf("open store: %w", err)
 		}
 		defer func() {
+			// Ignore store close error after update completes.
 			_ = st.Close()
 		}()
 		auth = updater.Auth{

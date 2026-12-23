@@ -663,8 +663,8 @@ function handleMultiDeviceCheckboxChange(): void {
 
 	if (checked.length >= 2) {
 		currentSelection = { kind: "devices", ids: checked };
-	} else if (checked.length === 1) {
-		currentSelection = { kind: "device", id: checked[0]! };
+	} else if (checked.length === 1 && checked[0] !== undefined) {
+		currentSelection = { kind: "device", id: checked[0] };
 	} else {
 		currentSelection = null;
 	}
@@ -784,8 +784,8 @@ async function loadDirectory(): Promise<void> {
 				const surviving = parsedPrev.ids.filter((id) => validDeviceIds.has(id));
 				if (surviving.length >= 2) {
 					currentSelection = { kind: "devices", ids: surviving };
-				} else if (surviving.length === 1) {
-					currentSelection = { kind: "device", id: surviving[0]! };
+				} else if (surviving.length === 1 && surviving[0] !== undefined) {
+					currentSelection = { kind: "device", id: surviving[0] };
 				} else {
 					currentSelection = parseSelection(deviceSelect.value);
 				}
@@ -898,7 +898,10 @@ function renderCombinedHealthBar(
 	const toggleBtn = document.createElement("button");
 	toggleBtn.type = "button";
 	toggleBtn.className = "health-details-toggle";
-	toggleBtn.setAttribute("aria-expanded", healthDetailsExpanded ? "true" : "false");
+	toggleBtn.setAttribute(
+		"aria-expanded",
+		healthDetailsExpanded ? "true" : "false",
+	);
 	toggleBtn.textContent = healthDetailsExpanded
 		? `Hide devices (${sortedDevs.length}) ▴`
 		: `Show devices (${sortedDevs.length}) ▾`;
@@ -1082,7 +1085,10 @@ function renderProfileManager(): void {
 
 		const tdMode = document.createElement("td");
 		const modeSel = document.createElement("select");
-		modeSel.setAttribute("aria-label", `Check-in expectation for ${d.device_id}`);
+		modeSel.setAttribute(
+			"aria-label",
+			`Check-in expectation for ${d.device_id}`,
+		);
 		const regOpt = document.createElement("option");
 		regOpt.value = "regular";
 		regOpt.textContent = "Regular (default)";
@@ -1092,7 +1098,10 @@ function renderProfileManager(): void {
 		modeSel.append(regOpt, irrOpt);
 		modeSel.value = d.irregular_checkins ? "irregular" : "regular";
 		modeSel.addEventListener("change", () => {
-			void setDeviceIrregularCheckins(d.device_id, modeSel.value === "irregular");
+			void setDeviceIrregularCheckins(
+				d.device_id,
+				modeSel.value === "irregular",
+			);
 		});
 		tdMode.appendChild(modeSel);
 
@@ -1303,7 +1312,9 @@ async function generatePairingToken(): Promise<void> {
 			`<button type="button" class="btn-copy-token" id="copyPairingTokenBtn">Copy token</button>` +
 			`</div>` +
 			`</div>`;
-		const copyBtn = document.getElementById("copyPairingTokenBtn") as HTMLButtonElement | null;
+		const copyBtn = document.getElementById(
+			"copyPairingTokenBtn",
+		) as HTMLButtonElement | null;
 		if (copyBtn) {
 			copyBtn.addEventListener("click", () => {
 				void copyTextToClipboard(data.pairing_token, copyBtn);
@@ -1322,7 +1333,10 @@ async function copyTextToClipboard(
 	const origLabel = btn.dataset.origLabel || btn.textContent || "Copy token";
 	btn.dataset.origLabel = origLabel;
 	let copied = false;
-	if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+	if (
+		navigator.clipboard &&
+		typeof navigator.clipboard.writeText === "function"
+	) {
 		try {
 			await navigator.clipboard.writeText(text);
 			copied = true;
@@ -2264,8 +2278,7 @@ function renderSummary(data: TimelineSummary): void {
 			desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || "Home"} (${s.source})`,
 		})),
 		...mergedLockedMedia.map((s) => {
-			const trackLabel =
-				s.tracks.length > 0 ? `: ${s.tracks.join(" · ")}` : "";
+			const trackLabel = s.tracks.length > 0 ? `: ${s.tracks.join(" · ")}` : "";
 			const outputText = s.audio_outputs.join(", ");
 			const outputSuffix = outputText ? ` (${outputText})` : "";
 			return {
@@ -2510,7 +2523,10 @@ deviceSelect.addEventListener("change", () => {
 	pendingPeriodNav = null;
 	setMultiDeviceMenuOpen(false);
 	currentSelection = parseSelection(deviceSelect.value);
-	writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
+	writePref(
+		PREF_SELECTED_TARGET,
+		serializeDashboardSelection(currentSelection),
+	);
 	syncDeviceSelectCustomOption();
 	renderMultiDevicePicker();
 	void loadTimeline();

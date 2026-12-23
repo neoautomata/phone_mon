@@ -8,7 +8,7 @@ import (
 
 func TestParse4616XML(t *testing.T) {
 	raw := `<Event xmlns="http://schemas.microsoft.com/win/2004/08/events/event">
-  <System><EventID>4616</EventID></System>
+  <System><EventID>4616</EventID><EventRecordID>42019</EventRecordID></System>
   <EventData>
     <Data Name="SubjectUserSid">S-1-5-21-1001</Data>
     <Data Name="ProcessName">C:\Windows\System32\timedate.cpl</Data>
@@ -17,9 +17,12 @@ func TestParse4616XML(t *testing.T) {
   </EventData>
 </Event>`
 
-	ev, ok := Parse4616XML(raw)
+	ev, recordID, ok := Parse4616XML(raw)
 	if !ok {
 		t.Fatalf("Parse4616XML returned ok=false")
+	}
+	if recordID != 42019 {
+		t.Fatalf("recordID = %d, want 42019", recordID)
 	}
 	if ev.SubjectUserSID != "S-1-5-21-1001" {
 		t.Fatalf("SubjectUserSID = %q, want S-1-5-21-1001", ev.SubjectUserSID)
@@ -29,7 +32,7 @@ func TestParse4616XML(t *testing.T) {
 		t.Fatalf("EvaluateEvent4616 = (%q, %v), want (win_event_4616_clock_change:900s, true)", alert, flagged)
 	}
 
-	if _, ok := Parse4616XML("<Event><EventData></EventData></Event>"); ok {
+	if _, _, ok := Parse4616XML("<Event><EventData></EventData></Event>"); ok {
 		t.Fatalf("expected missing timestamps to return ok=false")
 	}
 }

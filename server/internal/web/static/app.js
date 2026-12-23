@@ -401,7 +401,7 @@ function handleMultiDeviceCheckboxChange() {
     if (checked.length >= 2) {
         currentSelection = { kind: "devices", ids: checked };
     }
-    else if (checked.length === 1) {
+    else if (checked.length === 1 && checked[0] !== undefined) {
         currentSelection = { kind: "device", id: checked[0] };
     }
     else {
@@ -516,7 +516,7 @@ async function loadDirectory() {
                 if (surviving.length >= 2) {
                     currentSelection = { kind: "devices", ids: surviving };
                 }
-                else if (surviving.length === 1) {
+                else if (surviving.length === 1 && surviving[0] !== undefined) {
                     currentSelection = { kind: "device", id: surviving[0] };
                 }
                 else {
@@ -1006,7 +1006,8 @@ async function copyTextToClipboard(text, btn) {
     const origLabel = btn.dataset.origLabel || btn.textContent || "Copy token";
     btn.dataset.origLabel = origLabel;
     let copied = false;
-    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+    if (navigator.clipboard &&
+        typeof navigator.clipboard.writeText === "function") {
         try {
             await navigator.clipboard.writeText(text);
             copied = true;

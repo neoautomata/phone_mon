@@ -58,7 +58,7 @@ func LoadOrCreateSigner(stateDir, deviceID string) (crypto.Signer, error) {
 	if hw, err := openOrCreateCNGSigner("PhoneMon-" + deviceID); err == nil {
 		return hw, nil
 	} else {
-		log.Printf("PhoneMon Windows TPM unavailable for %s (%v); falling back to software key", deviceID, err)
+		log.Printf("PhoneMon Windows TPM unavailable for %s (%v): fallback to software key", deviceID, err)
 	}
 
 	signer, err := crypto.LoadOrCreateSoftwareSigner(keyPath)
@@ -93,7 +93,9 @@ func (s *cngSigner) SignPayload(payload []byte) ([]byte, error) {
 		return nil, fmt.Errorf("open CNG TPM key: %w", err)
 	}
 	defer func() {
+		// Ignore free errors on CNG key handle after signing completes.
 		_, _, _ = procNCryptFreeObject.Call(hKey)
+		// Ignore free errors on CNG provider handle after signing completes.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 	}()
 
@@ -124,19 +126,23 @@ func openOrCreateCNGSigner(keyName string) (*cngSigner, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer func() {
-		_, _, _ = procNCryptFreeObject.Call(hKey)
-		_, _, _ = procNCryptFreeObject.Call(hProv)
-	}()
-
 	spkiDER, err := exportCNGPublicKeySPKI(hKey)
+	// Ignore free errors on CNG key handle after exporting the public key.
+	_, _, _ = procNCryptFreeObject.Call(hKey)
+	// Ignore free errors on CNG provider handle after exporting the public key.
+	_, _, _ = procNCryptFreeObject.Call(hProv)
 	if err != nil {
 		return nil, err
 	}
-	return &cngSigner{
+	s := &cngSigner{
 		keyName: keyName,
 		spkiDER: spkiDER,
-	}, nil
+	}
+	// Smoke-test signing before returning so broken CNG/TPM hardware falls back to a software key.
+	if _, err := s.SignPayload([]byte("phonemon-tpm-selftest")); err != nil {
+		return nil, fmt.Errorf("verify CNG TPM key: %w", err)
+	}
+	return s, nil
 }
 
 func openCNGKey(keyName string, allowCreate bool) (uintptr, uintptr, error) {
@@ -156,6 +162,7 @@ func openCNGKey(keyName string, allowCreate bool) (uintptr, uintptr, error) {
 
 	keyPtr, err := windows.UTF16PtrFromString(keyName)
 	if err != nil {
+		// Ignore free error because the UTF16 conversion error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 		return 0, 0, err
 	}
@@ -172,12 +179,14 @@ func openCNGKey(keyName string, allowCreate bool) (uintptr, uintptr, error) {
 		return hProv, hKey, nil
 	}
 	if !allowCreate {
+		// Ignore free error because the NCryptOpenKey error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 		return 0, 0, fmt.Errorf("NCryptOpenKey failed: 0x%x", uint32(status))
 	}
 
 	algPtr, err := windows.UTF16PtrFromString("ECDSA_P256")
 	if err != nil {
+		// Ignore free error because the UTF16 conversion error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 		return 0, 0, err
 	}
@@ -190,13 +199,16 @@ func openCNGKey(keyName string, allowCreate bool) (uintptr, uintptr, error) {
 		ncryptMachineKeyFlag,
 	)
 	if status != 0 {
+		// Ignore free error because the NCryptCreatePersistedKey error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 		return 0, 0, fmt.Errorf("NCryptCreatePersistedKey failed: 0x%x", uint32(status))
 	}
 
 	status, _, _ = procNCryptFinalizeKey.Call(hKey, 0)
 	if status != 0 {
+		// Ignore free errors because the NCryptFinalizeKey error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hKey)
+		// Ignore free error on provider handle because the NCryptFinalizeKey error takes precedence.
 		_, _, _ = procNCryptFreeObject.Call(hProv)
 		return 0, 0, fmt.Errorf("NCryptFinalizeKey failed: 0x%x", uint32(status))
 	}

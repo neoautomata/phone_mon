@@ -265,45 +265,60 @@ func (e *Engine) FlushAndChunk(deviceID string, nowMs int64) Snapshot {
 		return Snapshot{}
 	}
 
-	if u.screenOn != nil && nowMs-*u.screenOn >= MinSessionMs {
-		start := *u.screenOn
-		u.completed.AppSessions = append(u.completed.AppSessions, wire.AppSession{
-			ID:          u.nextID("scr", start),
-			PackageName: "system.screen_on",
-			AppLabel:    "Screen On",
-			StartMs:     start,
-			EndMs:       nowMs,
-			Category:    "screen_on",
-		})
-		t := nowMs
-		u.screenOn = &t
+	if u.screenOn != nil {
+		if nowMs < *u.screenOn {
+			t := nowMs
+			u.screenOn = &t
+		} else if nowMs-*u.screenOn >= MinSessionMs {
+			start := *u.screenOn
+			u.completed.AppSessions = append(u.completed.AppSessions, wire.AppSession{
+				ID:          u.nextID("scr", start),
+				PackageName: "system.screen_on",
+				AppLabel:    "Screen On",
+				StartMs:     start,
+				EndMs:       nowMs,
+				Category:    "screen_on",
+			})
+			t := nowMs
+			u.screenOn = &t
+		}
 	}
-	if u.foreground != nil && nowMs-u.foreground.startMs >= MinSessionMs {
-		u.completed.AppSessions = append(u.completed.AppSessions, wire.AppSession{
-			ID:          u.nextID("fg", u.foreground.startMs),
-			PackageName: u.foreground.packageName,
-			AppLabel:    u.foreground.appLabel,
-			StartMs:     u.foreground.startMs,
-			EndMs:       nowMs,
-			Category:    "foreground",
-		})
-		u.foreground.startMs = nowMs
+	if u.foreground != nil {
+		if nowMs < u.foreground.startMs {
+			u.foreground.startMs = nowMs
+		} else if nowMs-u.foreground.startMs >= MinSessionMs {
+			u.completed.AppSessions = append(u.completed.AppSessions, wire.AppSession{
+				ID:          u.nextID("fg", u.foreground.startMs),
+				PackageName: u.foreground.packageName,
+				AppLabel:    u.foreground.appLabel,
+				StartMs:     u.foreground.startMs,
+				EndMs:       nowMs,
+				Category:    "foreground",
+			})
+			u.foreground.startMs = nowMs
+		}
 	}
-	if u.pip != nil && nowMs-u.pip.startMs >= MinSessionMs {
-		u.completed.PipSessions = append(u.completed.PipSessions, wire.PipSession{
-			ID:            u.nextID("pip", u.pip.startMs),
-			PipPackage:    u.pip.pipPackage,
-			PipAppLabel:   u.pip.pipAppLabel,
-			UnderPackage:  u.pip.underPackage,
-			UnderAppLabel: u.pip.underAppLabel,
-			StartMs:       u.pip.startMs,
-			EndMs:         nowMs,
-			Source:        u.pip.source,
-		})
-		u.pip.startMs = nowMs
+	if u.pip != nil {
+		if nowMs < u.pip.startMs {
+			u.pip.startMs = nowMs
+		} else if nowMs-u.pip.startMs >= MinSessionMs {
+			u.completed.PipSessions = append(u.completed.PipSessions, wire.PipSession{
+				ID:            u.nextID("pip", u.pip.startMs),
+				PipPackage:    u.pip.pipPackage,
+				PipAppLabel:   u.pip.pipAppLabel,
+				UnderPackage:  u.pip.underPackage,
+				UnderAppLabel: u.pip.underAppLabel,
+				StartMs:       u.pip.startMs,
+				EndMs:         nowMs,
+				Source:        u.pip.source,
+			})
+			u.pip.startMs = nowMs
+		}
 	}
 	for _, m := range u.media {
-		if nowMs-m.startMs >= MinSessionMs {
+		if nowMs < m.startMs {
+			m.startMs = nowMs
+		} else if nowMs-m.startMs >= MinSessionMs {
 			u.completed.MediaSessions = append(u.completed.MediaSessions, wire.MediaSession{
 				ID:          u.nextID("med", m.startMs),
 				PackageName: m.key.PackageName,
@@ -318,14 +333,18 @@ func (e *Engine) FlushAndChunk(deviceID string, nowMs int64) Snapshot {
 			m.startMs = nowMs
 		}
 	}
-	if u.hotspot != nil && nowMs-u.hotspot.startMs >= MinSessionMs {
-		u.completed.HotspotSessions = append(u.completed.HotspotSessions, wire.HotspotSession{
-			ID:      u.nextID("hs", u.hotspot.startMs),
-			StartMs: u.hotspot.startMs,
-			EndMs:   nowMs,
-			Source:  u.hotspot.source,
-		})
-		u.hotspot.startMs = nowMs
+	if u.hotspot != nil {
+		if nowMs < u.hotspot.startMs {
+			u.hotspot.startMs = nowMs
+		} else if nowMs-u.hotspot.startMs >= MinSessionMs {
+			u.completed.HotspotSessions = append(u.completed.HotspotSessions, wire.HotspotSession{
+				ID:      u.nextID("hs", u.hotspot.startMs),
+				StartMs: u.hotspot.startMs,
+				EndMs:   nowMs,
+				Source:  u.hotspot.source,
+			})
+			u.hotspot.startMs = nowMs
+		}
 	}
 
 	out := u.completed

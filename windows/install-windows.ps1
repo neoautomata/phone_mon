@@ -142,6 +142,8 @@ if (-not $existing) {
 # Configure automatic restart after 5 seconds on every failure.
 & sc.exe failure PhoneMonService reset= 86400 actions= restart/5000/restart/5000/restart/5000 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed with exit code $LASTEXITCODE" }
+& sc.exe failureflag PhoneMonService 1 | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag failed with exit code $LASTEXITCODE" }
 
 if ($wasRunning) {
     Write-Host "Restarting PhoneMonService..."

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"strings"
 	"sync"
 	"time"
 	"unsafe"
@@ -39,10 +40,12 @@ type wtsSessionInfoW struct {
 	State          uint32
 }
 
-// enumerateActiveSessions returns all currently active WTS session IDs (excluding Session 0).
-func enumerateActiveSessions() []uint32 {
+// enumerateActiveSessions returns all currently active WTS session IDs (excluding Session 0)
+// and reports whether the WTS query succeeded.
+func enumerateActiveSessions() ([]uint32, bool) {
 	var pSessionInfo uintptr
 	var count uint32
+	// Win32 WTSEnumerateSessionsW returns 0 on failure; caller checks the bool result.
 	r1, _, _ := procWTSEnumerateSessionsW.Call(
 		wtsCurrentServerHandle,
 		0,
@@ -50,10 +53,14 @@ func enumerateActiveSessions() []uint32 {
 		uintptr(unsafe.Pointer(&pSessionInfo)),
 		uintptr(unsafe.Pointer(&count)),
 	)
-	if r1 == 0 || pSessionInfo == 0 || count == 0 {
-		return nil
+	if r1 == 0 {
+		return nil, false
+	}
+	if pSessionInfo == 0 || count == 0 {
+		return nil, true
 	}
 	defer func() {
+		// WTSFreeMemory has no error return value.
 		_, _, _ = procWTSFreeMemory.Call(pSessionInfo)
 	}()
 
@@ -67,7 +74,7 @@ func enumerateActiveSessions() []uint32 {
 			out = append(out, entry.SessionID)
 		}
 	}
-	return out
+	return out, true
 }
 
 type managedHelper struct {
@@ -176,6 +183,33 @@ func (s *sessionSupervisor) SetSessionLocked(accountID string, locked bool) {
 	s.mu.Unlock()
 }
 
+func (s *sessionSupervisor) IsSessionLocked(accountID string) bool {
+	s.mu.Lock()
+	locked := s.lockedSessions[accountID]
+	s.mu.Unlock()
+	return locked
+}
+
+func createKillOnCloseJob() (windows.Handle, error) {
+	job, err := windows.CreateJobObject(nil, nil)
+	if err != nil {
+		return 0, fmt.Errorf("create job object: %w", err)
+	}
+	var info windows.JOBOBJECT_EXTENDED_LIMIT_INFORMATION
+	info.BasicLimitInformation.LimitFlags = windows.JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+	if _, err := windows.SetInformationJobObject(
+		job,
+		windows.JobObjectExtendedLimitInformation,
+		uintptr(unsafe.Pointer(&info)),
+		uint32(unsafe.Sizeof(info)),
+	); err != nil {
+		// Ignore handle close error after job configuration fails.
+		_ = windows.CloseHandle(job)
+		return 0, fmt.Errorf("configure job object: %w", err)
+	}
+	return job, nil
+}
+
 func (s *sessionSupervisor) RecordAlert(deviceID, alert string) {
 	s.recordAlert(deviceID, alert)
 }
@@ -233,6 +267,7 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 		return fmt.Errorf("open service token: %w", err)
 	}
 	defer func() {
+		// Ignore service token close error after process startup.
 		_ = sysToken.Close()
 	}()
 
@@ -248,6 +283,7 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 		return fmt.Errorf("duplicate service token: %w", err)
 	}
 	defer func() {
+		// Ignore session token close error after process startup.
 		_ = sessToken.Close()
 	}()
 
@@ -270,26 +306,34 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 	}
 	// Do not inherit the read end into the child process.
 	if err := windows.SetHandleInformation(readPipe, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return fmt.Errorf("clear inherit on read pipe: %w", err)
 	}
 
 	exePtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
 	cmdLinePtr, err := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" ui-helper`, exePath))
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
 	desktopPtr, err := windows.UTF16PtrFromString(`winsta0\default`)
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
@@ -309,27 +353,61 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 		nil,
 		nil,
 		true,
-		windows.CREATE_NO_WINDOW,
+		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED,
 		nil,
 		nil,
 		&si,
 		&pi,
 	)
-	// Close the parent's copy of writePipe so EOF arrives when the child exits.
+	// Close the parent copy of writePipe so EOF arrives when the child exits.
 	_ = windows.CloseHandle(writePipe)
 	if err != nil {
+		// Ignore read pipe close error after process creation fails.
 		_ = windows.CloseHandle(readPipe)
 		return fmt.Errorf("CreateProcessAsUser session %d: %w", sessionID, err)
 	}
-	_ = windows.CloseHandle(pi.Thread)
-	defer func() {
+
+	job, jobErr := createKillOnCloseJob()
+	if jobErr != nil {
+		log.Printf("PhoneMonService ui-helper session %d (%s) job setup failed: %v", sessionID, deviceID, jobErr)
+	} else if assignErr := windows.AssignProcessToJobObject(job, pi.Process); assignErr != nil {
+		log.Printf("PhoneMonService ui-helper session %d (%s) job assign failed: %v", sessionID, deviceID, assignErr)
+		// Ignore close error on unused job handle.
+		_ = windows.CloseHandle(job)
+		job = 0
+	}
+
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		// Ignore thread handle close error after resume fails.
+		_ = windows.CloseHandle(pi.Thread)
+		if job != 0 {
+			// Ignore job termination error during startup rollback.
+			_ = windows.TerminateJobObject(job, 1)
+			// Ignore job handle close error during startup rollback.
+			_ = windows.CloseHandle(job)
+		}
+		// Ignore process termination error during startup rollback.
+		_ = windows.TerminateProcess(pi.Process, 1)
+		// Ignore process handle close error during startup rollback.
 		_ = windows.CloseHandle(pi.Process)
-	}()
+		// Ignore read pipe close error during startup rollback.
+		_ = windows.CloseHandle(readPipe)
+		return fmt.Errorf("resume ui-helper thread session %d: %w", sessionID, resumeErr)
+	}
+	// Close the initial thread handle because the service only tracks the process handle.
+	_ = windows.CloseHandle(pi.Thread)
 
 	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
+			if job != 0 {
+				// Ignore termination error if the helper job already exited.
+				_ = windows.TerminateJobObject(job, 0)
+			}
+			// Ignore termination error if the helper process already exited.
 			_ = windows.TerminateProcess(pi.Process, 0)
 		case <-doneCh:
 		}
@@ -338,28 +416,69 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 	pipeFile := os.NewFile(uintptr(readPipe), "ui-helper-stdout")
 	defer func() {
 		close(doneCh)
+		<-cancelDone
+		// Ignore pipe close error during helper teardown.
 		_ = pipeFile.Close()
+		if job != 0 {
+			// Closing the job handle terminates any remaining child processes.
+			_ = windows.CloseHandle(job)
+		}
+		// Ignore process handle close error during helper teardown.
+		_ = windows.CloseHandle(pi.Process)
 	}()
+
+	var lastNonJSONLog time.Time
+	var suppressedNonJSON int
+	var lastNonJSONLine string
 
 	scanner := bufio.NewScanner(pipeFile)
 	scanner.Buffer(make([]byte, 0, 16*1024), 64*1024)
 	for scanner.Scan() {
 		var ev uihelper.Event
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			line := strings.TrimSpace(scanner.Text())
+			if line != "" {
+				now := time.Now()
+				if lastNonJSONLog.IsZero() || now.Sub(lastNonJSONLog) >= 10*time.Second {
+					log.Printf("PhoneMonService ui-helper session %d (%s) output: %s", sessionID, deviceID, line)
+					lastNonJSONLog = now
+					suppressedNonJSON = 0
+					lastNonJSONLine = ""
+				} else {
+					suppressedNonJSON++
+					lastNonJSONLine = line
+				}
+			}
 			continue
 		}
 		nowMs := s.clk.WallNowMs()
 		s.mu.Lock()
 		s.lastEventMs[accountID] = nowMs
+		locked := s.lockedSessions[accountID]
 		s.mu.Unlock()
+		if locked {
+			continue
+		}
 		if alert := uihelper.ApplyEvent(accountID, ev, s.eng, nowMs); alert != "" {
 			s.recordAlert(deviceID, alert)
 		}
 	}
+	if suppressedNonJSON > 0 {
+		log.Printf("PhoneMonService ui-helper session %d (%s) output (%d suppressed, last): %s",
+			sessionID, deviceID, suppressedNonJSON, lastNonJSONLine)
+	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("read ui-helper output: %w", err)
 	}
-	_, _ = windows.WaitForSingleObject(pi.Process, 2000)
+	waitRes, waitErr := windows.WaitForSingleObject(pi.Process, 2000)
+	if waitErr != nil || waitRes == uint32(windows.WAIT_TIMEOUT) {
+		if job != 0 {
+			// Terminate the helper job tree after wait timeout.
+			_ = windows.TerminateJobObject(job, 1)
+		}
+		// Terminate the helper process after wait timeout.
+		_ = windows.TerminateProcess(pi.Process, 1)
+	}
 	return nil
 }
 
@@ -390,6 +509,7 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		return fmt.Errorf("WTSQueryUserToken session %d: %w", sessionID, err)
 	}
 	defer func() {
+		// Ignore user token close error after process startup.
 		_ = userToken.Close()
 	}()
 
@@ -405,6 +525,7 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		return fmt.Errorf("duplicate user token: %w", err)
 	}
 	defer func() {
+		// Ignore primary token close error after process startup.
 		_ = primaryToken.Close()
 	}()
 
@@ -417,26 +538,34 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		return fmt.Errorf("create media stdout pipe: %w", err)
 	}
 	if err := windows.SetHandleInformation(readPipe, windows.HANDLE_FLAG_INHERIT, 0); err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return fmt.Errorf("clear inherit on media read pipe: %w", err)
 	}
 
 	exePtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
 	cmdLinePtr, err := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" media-helper`, exePath))
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
 	desktopPtr, err := windows.UTF16PtrFromString(`winsta0\default`)
 	if err != nil {
+		// Ignore read pipe close error during setup rollback.
 		_ = windows.CloseHandle(readPipe)
+		// Ignore write pipe close error during setup rollback.
 		_ = windows.CloseHandle(writePipe)
 		return err
 	}
@@ -456,26 +585,61 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		nil,
 		nil,
 		true,
-		windows.CREATE_NO_WINDOW,
+		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED,
 		nil,
 		nil,
 		&si,
 		&pi,
 	)
+	// Close the parent copy of writePipe so EOF arrives when the child exits.
 	_ = windows.CloseHandle(writePipe)
 	if err != nil {
+		// Ignore read pipe close error after process creation fails.
 		_ = windows.CloseHandle(readPipe)
 		return fmt.Errorf("CreateProcessAsUser media session %d: %w", sessionID, err)
 	}
-	_ = windows.CloseHandle(pi.Thread)
-	defer func() {
+
+	job, jobErr := createKillOnCloseJob()
+	if jobErr != nil {
+		log.Printf("PhoneMonService media-helper session %d (%s) job setup failed: %v", sessionID, deviceID, jobErr)
+	} else if assignErr := windows.AssignProcessToJobObject(job, pi.Process); assignErr != nil {
+		log.Printf("PhoneMonService media-helper session %d (%s) job assign failed: %v", sessionID, deviceID, assignErr)
+		// Ignore close error on unused job handle.
+		_ = windows.CloseHandle(job)
+		job = 0
+	}
+
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		// Ignore thread handle close error after resume fails.
+		_ = windows.CloseHandle(pi.Thread)
+		if job != 0 {
+			// Ignore job termination error during startup rollback.
+			_ = windows.TerminateJobObject(job, 1)
+			// Ignore job handle close error during startup rollback.
+			_ = windows.CloseHandle(job)
+		}
+		// Ignore process termination error during startup rollback.
+		_ = windows.TerminateProcess(pi.Process, 1)
+		// Ignore process handle close error during startup rollback.
 		_ = windows.CloseHandle(pi.Process)
-	}()
+		// Ignore read pipe close error during startup rollback.
+		_ = windows.CloseHandle(readPipe)
+		return fmt.Errorf("resume media-helper thread session %d: %w", sessionID, resumeErr)
+	}
+	// Close the initial thread handle because the service only tracks the process handle.
+	_ = windows.CloseHandle(pi.Thread)
 
 	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
 	go func() {
+		defer close(cancelDone)
 		select {
 		case <-ctx.Done():
+			if job != 0 {
+				// Ignore termination error if the helper job already exited.
+				_ = windows.TerminateJobObject(job, 0)
+			}
+			// Ignore termination error if the helper process already exited.
 			_ = windows.TerminateProcess(pi.Process, 0)
 		case <-doneCh:
 		}
@@ -484,14 +648,39 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 	pipeFile := os.NewFile(uintptr(readPipe), "media-helper-stdout")
 	defer func() {
 		close(doneCh)
+		<-cancelDone
+		// Ignore pipe close error during helper teardown.
 		_ = pipeFile.Close()
+		if job != 0 {
+			// Closing the job handle terminates any remaining child processes such as powershell.exe.
+			_ = windows.CloseHandle(job)
+		}
+		// Ignore process handle close error during helper teardown.
+		_ = windows.CloseHandle(pi.Process)
 	}()
+
+	var lastNonJSONLog time.Time
+	var suppressedNonJSON int
+	var lastNonJSONLine string
 
 	scanner := bufio.NewScanner(pipeFile)
 	scanner.Buffer(make([]byte, 0, 16*1024), 64*1024)
 	for scanner.Scan() {
 		var ev mediahelper.Event
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
+			line := strings.TrimSpace(scanner.Text())
+			if line != "" {
+				now := time.Now()
+				if lastNonJSONLog.IsZero() || now.Sub(lastNonJSONLog) >= 10*time.Second {
+					log.Printf("PhoneMonService media-helper session %d (%s) output: %s", sessionID, deviceID, line)
+					lastNonJSONLog = now
+					suppressedNonJSON = 0
+					lastNonJSONLine = ""
+				} else {
+					suppressedNonJSON++
+					lastNonJSONLine = line
+				}
+			}
 			continue
 		}
 		nowMs := s.clk.WallNowMs()
@@ -506,9 +695,21 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		s.activeMediaPkg[accountID] = nextPkg
 		s.mu.Unlock()
 	}
+	if suppressedNonJSON > 0 {
+		log.Printf("PhoneMonService media-helper session %d (%s) output (%d suppressed, last): %s",
+			sessionID, deviceID, suppressedNonJSON, lastNonJSONLine)
+	}
 	if err := scanner.Err(); err != nil && ctx.Err() == nil {
 		return fmt.Errorf("read media-helper output: %w", err)
 	}
-	_, _ = windows.WaitForSingleObject(pi.Process, 2000)
+	waitRes, waitErr := windows.WaitForSingleObject(pi.Process, 2000)
+	if waitErr != nil || waitRes == uint32(windows.WAIT_TIMEOUT) {
+		if job != 0 {
+			// Terminate the helper job tree after wait timeout.
+			_ = windows.TerminateJobObject(job, 1)
+		}
+		// Terminate the helper process after wait timeout.
+		_ = windows.TerminateProcess(pi.Process, 1)
+	}
 	return nil
 }

@@ -307,11 +307,12 @@ func runUpdate(args []string) error {
 		if err != nil {
 			return fmt.Errorf("load signer: %w", err)
 		}
-		st, err = store.Open(filepath.Join(cfg.StateDir, "agent.db"))
+		st, err = store.Open(filepath.Join(cfg.StateDir, "phonemon-agent.db"))
 		if err != nil {
 			return fmt.Errorf("open store: %w", err)
 		}
 		defer func() {
+			// Ignore store close error after update completes.
 			_ = st.Close()
 		}()
 		auth = updater.Auth{
@@ -344,9 +345,30 @@ func runUpdate(args []string) error {
 	if err := bridges.InstallAll("/"); err != nil {
 		return fmt.Errorf("install updated bridges: %w", err)
 	}
+	if _, err := exec.LookPath("dconf"); err == nil {
+		if out, err := exec.Command("dconf", "update").CombinedOutput(); err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				return fmt.Errorf("run dconf update: %w: %s", err, detail)
+			}
+			return fmt.Errorf("run dconf update: %w", err)
+		}
+	}
 	if _, err := exec.LookPath("systemctl"); err == nil {
-		_ = exec.Command("systemctl", "daemon-reload").Run()
-		_ = exec.Command("systemctl", "restart", "phonemon-agentd.service").Run()
+		if out, err := exec.Command("systemctl", "daemon-reload").CombinedOutput(); err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				return fmt.Errorf("reload systemd units: %w: %s", err, detail)
+			}
+			return fmt.Errorf("reload systemd units: %w", err)
+		}
+		if out, err := exec.Command("systemctl", "restart", "phonemon-agentd.service").CombinedOutput(); err != nil {
+			detail := strings.TrimSpace(string(out))
+			if detail != "" {
+				return fmt.Errorf("restart phonemon-agentd.service: %w: %s", err, detail)
+			}
+			return fmt.Errorf("restart phonemon-agentd.service: %w", err)
+		}
 	}
 	fmt.Printf("Updated PhoneMon Linux client to %s.\n", manifest.Version)
 	return nil

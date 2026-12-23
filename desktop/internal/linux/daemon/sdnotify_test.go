@@ -6,6 +6,7 @@ import (
 	"context"
 	"net"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -66,9 +67,12 @@ func TestStartWatchdogSendsPeriodicPing(t *testing.T) {
 	t.Setenv("NOTIFY_SOCKET", sockPath)
 	t.Setenv("WATCHDOG_USEC", "200000")
 
+	var heartbeat atomic.Int64
+	heartbeat.Store(time.Now().UnixNano())
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	startWatchdog(ctx)
+	startWatchdog(ctx, &heartbeat)
 
 	if err := conn.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
 		t.Fatalf("set read deadline: %v", err)
@@ -80,5 +84,38 @@ func TestStartWatchdogSendsPeriodicPing(t *testing.T) {
 	}
 	if got := string(buf[:n]); got != "WATCHDOG=1\n" {
 		t.Fatalf("got %q, want %q", got, "WATCHDOG=1\n")
+	}
+}
+
+func TestStartWatchdogSkipsPingWhenHeartbeatStale(t *testing.T) {
+	sockPath := filepath.Join(t.TempDir(), "watchdog-stale.sock")
+	conn, err := net.ListenUnixgram("unixgram", &net.UnixAddr{
+		Name: sockPath,
+		Net:  "unixgram",
+	})
+	if err != nil {
+		t.Fatalf("listen unixgram: %v", err)
+	}
+	defer func() {
+		// Ignore close error during test teardown.
+		_ = conn.Close()
+	}()
+
+	t.Setenv("NOTIFY_SOCKET", sockPath)
+	t.Setenv("WATCHDOG_USEC", "200000")
+
+	var heartbeat atomic.Int64
+	heartbeat.Store(time.Now().Add(-60 * time.Second).UnixNano())
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	startWatchdog(ctx, &heartbeat)
+
+	if err := conn.SetReadDeadline(time.Now().Add(300 * time.Millisecond)); err != nil {
+		t.Fatalf("set read deadline: %v", err)
+	}
+	buf := make([]byte, 64)
+	if n, err := conn.Read(buf); err == nil {
+		t.Fatalf("expected no watchdog ping for stale heartbeat, got %q", string(buf[:n]))
 	}
 }

@@ -10,6 +10,9 @@ import (
 )
 
 type xmlEvent struct {
+	System struct {
+		EventRecordID uint64 `xml:"EventRecordID"`
+	} `xml:"System"`
 	EventData struct {
 		Data []struct {
 			Name  string `xml:"Name,attr"`
@@ -18,11 +21,11 @@ type xmlEvent struct {
 	} `xml:"EventData"`
 }
 
-// Parse4616XML extracts a classify.Event4616 record from a rendered Windows Event XML string.
-func Parse4616XML(rawXML string) (classify.Event4616, bool) {
+// Parse4616XML extracts a classify.Event4616 record and its EventRecordID from Windows Event XML.
+func Parse4616XML(rawXML string) (classify.Event4616, uint64, bool) {
 	var parsed xmlEvent
 	if err := xml.Unmarshal([]byte(rawXML), &parsed); err != nil {
-		return classify.Event4616{}, false
+		return classify.Event4616{}, 0, false
 	}
 	var ev classify.Event4616
 	var prevStr, newStr string
@@ -41,11 +44,19 @@ func Parse4616XML(rawXML string) (classify.Event4616, bool) {
 	prevTime, ok1 := parseWinTime(prevStr)
 	newTime, ok2 := parseWinTime(newStr)
 	if !ok1 || !ok2 {
-		return classify.Event4616{}, false
+		return classify.Event4616{}, 0, false
 	}
 	ev.PreviousTimeMs = prevTime.UnixMilli()
 	ev.NewTimeMs = newTime.UnixMilli()
-	return ev, true
+	return ev, parsed.System.EventRecordID, true
+}
+
+func parseRecordID(rawXML string) uint64 {
+	var parsed xmlEvent
+	if err := xml.Unmarshal([]byte(rawXML), &parsed); err != nil {
+		return 0
+	}
+	return parsed.System.EventRecordID
 }
 
 func parseWinTime(s string) (time.Time, bool) {

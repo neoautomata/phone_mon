@@ -75,8 +75,8 @@ func TestSeparatePingsAndReportTimeIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query health: %v", err)
 	}
-	if len(checkins) != 0 {
-		t.Fatalf("expected 0 server checkins from report alone, got %d", len(checkins))
+	if len(checkins) != 1 || checkins[0].Endpoint != "report" || checkins[0].ReceivedAtMs != nowMs {
+		t.Fatalf("expected 1 report checkin at server time %d, got %+v", nowMs, checkins)
 	}
 
 	// 2. Duplicate retry of b-1 still succeeds as duplicate without false backdate rejection.
@@ -112,8 +112,24 @@ func TestSeparatePingsAndReportTimeIntegrity(t *testing.T) {
 	if err != nil {
 		t.Fatalf("query health after ping: %v", err)
 	}
-	if len(checkins) != 1 || checkins[0].ReceivedAtMs != nowMs || checkins[0].Endpoint != "ping" {
-		t.Fatalf("expected 1 ping checkin at server time %d, got %+v", nowMs, checkins)
+	if len(checkins) != 2 {
+		t.Fatalf("expected 2 checkins (report + ping) at server time %d, got %+v", nowMs, checkins)
+	}
+	hasPing := false
+	hasReport := false
+	for _, ck := range checkins {
+		if ck.ReceivedAtMs != nowMs {
+			t.Fatalf("expected checkin at server time %d, got %+v", nowMs, ck)
+		}
+		if ck.Endpoint == "ping" {
+			hasPing = true
+		}
+		if ck.Endpoint == "report" {
+			hasReport = true
+		}
+	}
+	if !hasPing || !hasReport {
+		t.Fatalf("expected both report and ping checkins, got %+v", checkins)
 	}
 
 	// 4. Report with sent_at_ms drifted > 5 min is rejected (409) and logs report_clock_drift.

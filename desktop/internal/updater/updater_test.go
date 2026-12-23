@@ -44,10 +44,14 @@ func TestCheckAndApplyUpdate(t *testing.T) {
 		switch r.URL.Path {
 		case "/ingest/v1/client/linux-amd64/latest":
 			w.Header().Set("Content-Type", "application/json")
-			_, _ = w.Write([]byte(`{"version":"2026.12.21_1000-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemonctl","filename":"phonemonctl","size_bytes":` + strconv.Itoa(len(binPayload)) + `,"sha256":"` + hashHex + `"}]}`))
+			if _, err := w.Write([]byte(`{"version":"2026.12.21_1000-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemonctl","filename":"phonemonctl","size_bytes":` + strconv.Itoa(len(binPayload)) + `,"sha256":"` + hashHex + `"}]}`)); err != nil {
+				t.Errorf("write manifest: %v", err)
+			}
 		case "/ingest/v1/client/linux-amd64/download/phonemonctl":
 			w.Header().Set(headerArtifactHash, hashHex)
-			_, _ = w.Write(binPayload)
+			if _, err := w.Write(binPayload); err != nil {
+				t.Errorf("write binary: %v", err)
+			}
 		default:
 			http.NotFound(w, r)
 		}

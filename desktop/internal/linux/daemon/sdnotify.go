@@ -10,8 +10,11 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const watchdogHeartbeatStale = 45 * time.Second
 
 // sdNotify sends a systemd notification payload over NOTIFY_SOCKET using AF_UNIX SOCK_DGRAM.
 // It returns nil when NOTIFY_SOCKET is unset.
@@ -51,8 +54,9 @@ func sdNotifyTo(sock, state string) error {
 	return nil
 }
 
-// startWatchdog sends WATCHDOG=1 notifications at half of WATCHDOG_USEC while ctx remains active.
-func startWatchdog(ctx context.Context) {
+// startWatchdog sends WATCHDOG=1 notifications at half of WATCHDOG_USEC while ctx remains active
+// and heartbeatNano updates within 45 seconds.
+func startWatchdog(ctx context.Context, heartbeatNano *atomic.Int64) {
 	if os.Getenv("NOTIFY_SOCKET") == "" {
 		return
 	}
@@ -76,6 +80,12 @@ func startWatchdog(ctx context.Context) {
 			case <-ctx.Done():
 				return
 			case <-ticker.C:
+				if heartbeatNano != nil {
+					last := heartbeatNano.Load()
+					if last <= 0 || time.Since(time.Unix(0, last)) > watchdogHeartbeatStale {
+						continue
+					}
+				}
 				if err := sdNotify("WATCHDOG=1\n"); err != nil {
 					log.Printf("systemd watchdog notify failed: %v", err)
 				}

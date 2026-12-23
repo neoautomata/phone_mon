@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sync"
 	"time"
 
 	"phone_mon/desktop/internal/clock"
@@ -56,6 +57,9 @@ type Coordinator struct {
 	store    *store.Store
 	client   Transport
 	signers  map[string]crypto.Signer // deviceID -> Signer
+
+	mu       sync.Mutex
+	deviceMu map[string]*sync.Mutex
 }
 
 // New creates a Coordinator with explicit injected dependencies.
@@ -76,7 +80,22 @@ func New(
 		store:    st,
 		client:   client,
 		signers:  signers,
+		deviceMu: make(map[string]*sync.Mutex),
 	}
+}
+
+func (c *Coordinator) deviceLock(deviceID string) *sync.Mutex {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.deviceMu == nil {
+		c.deviceMu = make(map[string]*sync.Mutex)
+	}
+	m, ok := c.deviceMu[deviceID]
+	if !ok {
+		m = &sync.Mutex{}
+		c.deviceMu[deviceID] = m
+	}
+	return m
 }
 
 // FlushAndRecord serializes clock jump checks, session chunking, and sealed SQLite storage.
@@ -87,7 +106,23 @@ func (c *Coordinator) FlushAndRecord(
 	health HealthStatus,
 	extraAlerts []string,
 ) error {
+	devMu := c.deviceLock(user.DeviceID)
+	devMu.Lock()
+	defer devMu.Unlock()
+	return c.flushAndRecordLocked(ctx, user, source, health, extraAlerts)
+}
+
+func (c *Coordinator) flushAndRecordLocked(
+	ctx context.Context,
+	user config.MonitoredUser,
+	source string,
+	health HealthStatus,
+	extraAlerts []string,
+) error {
 	signer := c.signers[user.DeviceID]
+	if signer == nil {
+		return fmt.Errorf("no signer configured for device %s", user.DeviceID)
+	}
 	nowWall := c.sysClock.WallNowMs()
 	nowBoot := c.sysClock.BootNowMs()
 	bootID := c.sysClock.BootID()
@@ -101,9 +136,6 @@ func (c *Coordinator) FlushAndRecord(
 	}
 	res := clock.CheckJump(prevBL, nowWall, nowBoot, bootID, clock.DefaultThresholdMs)
 	alerts = append(alerts, res.Alerts...)
-	if err := c.store.SaveClockBaseline(ctx, user.DeviceID, res.UpdatedBaseline); err != nil {
-		return fmt.Errorf("save clock baseline: %w", err)
-	}
 
 	snap := c.engine.FlushAndChunk(user.DeviceID, nowWall)
 	hb := &wire.Heartbeat{
@@ -122,11 +154,24 @@ func (c *Coordinator) FlushAndRecord(
 		Platform:                  c.platform.Platform,
 		OSVersion:                 c.platform.OSVersion,
 	}
-	return c.store.AppendTelemetry(ctx, user.DeviceID, snap, hb, alerts, signer, nowWall)
+	if err := c.store.AppendTelemetry(ctx, user.DeviceID, snap, hb, alerts, signer, nowWall); err != nil {
+		return err
+	}
+	if err := c.store.SaveClockBaseline(ctx, user.DeviceID, res.UpdatedBaseline); err != nil {
+		return fmt.Errorf("save clock baseline: %w", err)
+	}
+	return nil
 }
 
 // SyncUser pings phonemon-server (auditing BIOS/RTC drift) and uploads any pending sealed batch.
 func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) error {
+	devMu := c.deviceLock(user.DeviceID)
+	devMu.Lock()
+	defer devMu.Unlock()
+	return c.syncUserLocked(ctx, user)
+}
+
+func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredUser) error {
 	signer := c.signers[user.DeviceID]
 	if signer == nil {
 		return fmt.Errorf("no signer configured for device %s", user.DeviceID)
@@ -163,7 +208,7 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 	if err != nil {
 		return err
 	}
-	if maxRowID == 0 {
+	if maxRowID == 0 && !pending.SealViolated {
 		return nil
 	}
 
@@ -201,8 +246,13 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 				httpErr.StatusCode == http.StatusBadRequest ||
 				httpErr.StatusCode == http.StatusUnprocessableEntity) {
 			// Quarantine rejected batch rows so future reports never enter a retry loop.
-			if ackErr := c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer); ackErr != nil {
-				return fmt.Errorf("quarantine rejected batch (HTTP %d): %w", httpErr.StatusCode, ackErr)
+			if maxRowID > 0 {
+				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				ackErr := c.store.AckPendingUpTo(ackCtx, user.DeviceID, maxRowID, signer)
+				cancel()
+				if ackErr != nil {
+					return fmt.Errorf("quarantine rejected batch (HTTP %d): %w", httpErr.StatusCode, ackErr)
+				}
 			}
 			// Ignore store errors on this best-effort quarantine alert because err takes precedence.
 			_ = c.store.AppendTelemetry(
@@ -213,7 +263,12 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 		}
 		return err
 	}
-	return c.store.AckPendingUpTo(ctx, user.DeviceID, maxRowID, signer)
+	if maxRowID == 0 {
+		return nil
+	}
+	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return c.store.AckPendingUpTo(ackCtx, user.DeviceID, maxRowID, signer)
 }
 
 // HandleLifecycleTransition closes open user intervals, writes a clean lifecycle heartbeat
@@ -224,14 +279,18 @@ func (c *Coordinator) HandleLifecycleTransition(
 	source string,
 	health HealthStatus,
 ) error {
+	devMu := c.deviceLock(user.DeviceID)
+	devMu.Lock()
+	defer devMu.Unlock()
+
 	nowWall := c.sysClock.WallNowMs()
 	c.engine.CloseUserSession(user.AccountID, nowWall)
-	if err := c.FlushAndRecord(ctx, user, source, health, nil); err != nil {
+	if err := c.flushAndRecordLocked(ctx, user, source, health, nil); err != nil {
 		return err
 	}
 	syncCtx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
-	return c.SyncUser(syncCtx, user)
+	return c.syncUserLocked(syncCtx, user)
 }
 
 func trimAlerts(in []string, maxCount int) []string {

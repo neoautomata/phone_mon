@@ -106,3 +106,57 @@ func TestEngineSetPipAndCloseAll(t *testing.T) {
 		t.Fatalf("unexpected hotspot end time: %+v", snap2.HotspotSessions[0])
 	}
 }
+
+func TestFlushAndChunkClampsBackwardClockJump(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60_000
+
+	eng := NewEngine(map[string]string{
+		"1001": "dev-clock",
+	})
+
+	eng.SetScreenActive("1001", true, base)
+	eng.SetForeground("1001", "org.mozilla.firefox", "Firefox", base)
+	eng.SetPip("1001", "vlc", "VLC", "org.mozilla.firefox", "Firefox", "overlay", base)
+	eng.SetMedia("1001", MediaKey{
+		PackageName: "com.spotify.Client",
+		AppLabel:    "Spotify",
+		ScreenState: "screen_on",
+		AudioOutput: "speaker",
+	}, true, base)
+	eng.SetHotspot("1001", true, "ics", base)
+
+	// Simulate a 60-minute backward clock jump.
+	jumped := base - 60*minMs
+	snapJump := eng.FlushAndChunk("dev-clock", jumped)
+	if len(snapJump.AppSessions) != 0 ||
+		len(snapJump.PipSessions) != 0 ||
+		len(snapJump.MediaSessions) != 0 ||
+		len(snapJump.HotspotSessions) != 0 {
+		t.Fatalf("expected empty snapshot on backward jump, got %+v", snapJump)
+	}
+
+	// Next periodic flush 15 minutes later must emit all 5 clamped intervals.
+	nextFlush := jumped + 15*minMs
+	snapNext := eng.FlushAndChunk("dev-clock", nextFlush)
+	if len(snapNext.AppSessions) != 2 ||
+		len(snapNext.PipSessions) != 1 ||
+		len(snapNext.MediaSessions) != 1 ||
+		len(snapNext.HotspotSessions) != 1 {
+		t.Fatalf("expected all 5 intervals after clamp, got %+v", snapNext)
+	}
+	for _, s := range snapNext.AppSessions {
+		if s.StartMs != jumped || s.EndMs != nextFlush {
+			t.Fatalf("app session bounds = [%d, %d], want [%d, %d]", s.StartMs, s.EndMs, jumped, nextFlush)
+		}
+	}
+	if snapNext.PipSessions[0].StartMs != jumped || snapNext.PipSessions[0].EndMs != nextFlush {
+		t.Fatalf("pip session bounds = [%d, %d], want [%d, %d]", snapNext.PipSessions[0].StartMs, snapNext.PipSessions[0].EndMs, jumped, nextFlush)
+	}
+	if snapNext.MediaSessions[0].StartMs != jumped || snapNext.MediaSessions[0].EndMs != nextFlush {
+		t.Fatalf("media session bounds = [%d, %d], want [%d, %d]", snapNext.MediaSessions[0].StartMs, snapNext.MediaSessions[0].EndMs, jumped, nextFlush)
+	}
+	if snapNext.HotspotSessions[0].StartMs != jumped || snapNext.HotspotSessions[0].EndMs != nextFlush {
+		t.Fatalf("hotspot session bounds = [%d, %d], want [%d, %d]", snapNext.HotspotSessions[0].StartMs, snapNext.HotspotSessions[0].EndMs, jumped, nextFlush)
+	}
+}

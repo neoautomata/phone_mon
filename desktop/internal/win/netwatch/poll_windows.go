@@ -25,6 +25,7 @@ func isServiceRunning(name string) bool {
 		return false
 	}
 	defer func() {
+		// Ignore SCM disconnect errors after reading service state.
 		_ = m.Disconnect()
 	}()
 	s, err := m.OpenService(name)
@@ -32,6 +33,7 @@ func isServiceRunning(name string) bool {
 		return false
 	}
 	defer func() {
+		// Ignore service handle close errors after reading service state.
 		_ = s.Close()
 	}()
 	st, err := s.Query()
@@ -45,17 +47,19 @@ func listAdapters() []AdapterInfo {
 	const flags = windows.GAA_FLAG_SKIP_ANYCAST | windows.GAA_FLAG_SKIP_MULTICAST | windows.GAA_FLAG_SKIP_DNS_SERVER
 	size := uint32(16 * 1024)
 	var buf []byte
+	ok := false
 	for i := 0; i < 3; i++ {
 		buf = make([]byte, size)
 		err := windows.GetAdaptersAddresses(windows.AF_INET, flags, 0, (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])), &size)
 		if err == nil {
+			ok = true
 			break
 		}
 		if err != syscall.ERROR_BUFFER_OVERFLOW {
 			return nil
 		}
 	}
-	if len(buf) == 0 {
+	if !ok || len(buf) == 0 {
 		return nil
 	}
 

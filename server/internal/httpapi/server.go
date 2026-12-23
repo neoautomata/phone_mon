@@ -275,11 +275,14 @@ func streamFileDownload(w http.ResponseWriter, filePath, contentType, filename s
 		return
 	}
 	defer func() {
+		// Ignore close error on this read-only file handle because streaming already completed.
 		_ = f.Close()
 	}()
 
 	rc := http.NewResponseController(w)
-	_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
+	if err := rc.SetWriteDeadline(time.Now().Add(2 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		log.Printf("set download write deadline failed: %v", err)
+	}
 
 	w.Header().Set("Content-Type", contentType)
 	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
@@ -296,19 +299,34 @@ func streamFileDownload(w http.ResponseWriter, filePath, contentType, filename s
 
 func handleHealthz(store storage.Store) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET or HEAD method")
 			return
 		}
 		if store == nil {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
 			return
 		}
 		ctx, cancel := context.WithTimeout(r.Context(), 2*time.Second)
 		defer cancel()
 		if err := store.Ping(ctx); err != nil {
+			if r.Method == http.MethodHead {
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.WriteHeader(http.StatusServiceUnavailable)
+				return
+			}
 			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "error"})
+			return
+		}
+		if r.Method == http.MethodHead {
+			w.Header().Set("Content-Type", "application/json; charset=utf-8")
+			w.WriteHeader(http.StatusOK)
 			return
 		}
 		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
@@ -405,7 +423,7 @@ func handleIngestPing(
 			foundID, err := store.ResolveDeviceByCertCN(r.Context(), cn)
 			if err == nil {
 				resolvedDeviceID = foundID
-			} else if !errors.Is(err, storage.ErrNotFound) {
+			} else if !errors.Is(err, storage.ErrNotFound) && !errors.Is(err, storage.ErrAmbiguousDevice) {
 				writeJSONError(w, http.StatusInternalServerError, "server failed to resolve device")
 				return
 			}
@@ -565,30 +583,10 @@ func handleIngestAppDownload(
 			return
 		}
 
-		f, err := os.Open(rel.Path)
-		if err != nil {
-			log.Printf("open android update failed: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "server failed to open android update")
-			return
-		}
-		defer func() {
-			_ = f.Close()
-		}()
-
-		// Extend the write deadline for APK streaming without relaxing other API routes.
-		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
-
-		w.Header().Set("Content-Type", "application/vnd.android.package-archive")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+rel.Filename+`"`)
-		w.Header().Set("Content-Length", strconv.FormatInt(rel.SizeBytes, 10))
-		w.Header().Set("X-PhoneMon-APK-Version", rel.Version)
-		w.Header().Set("X-PhoneMon-APK-SHA256", rel.SHA256)
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.Copy(w, io.LimitReader(f, rel.SizeBytes)); err != nil {
-			log.Printf("stream android update failed: %v", err)
-		}
+		streamFileDownload(w, rel.Path, "application/vnd.android.package-archive", rel.Filename, rel.SizeBytes, map[string]string{
+			"X-PhoneMon-APK-Version": rel.Version,
+			"X-PhoneMon-APK-SHA256":  rel.SHA256,
+		})
 	}
 }
 
@@ -662,29 +660,10 @@ func handleIngestClientDownload(
 			return
 		}
 
-		f, err := os.Open(art.Path)
-		if err != nil {
-			log.Printf("open client artifact failed: %v", err)
-			writeJSONError(w, http.StatusInternalServerError, "server failed to open client artifact")
-			return
-		}
-		defer func() {
-			_ = f.Close()
-		}()
-
-		rc := http.NewResponseController(w)
-		_ = rc.SetWriteDeadline(time.Now().Add(2 * time.Minute))
-
-		w.Header().Set("Content-Type", "application/octet-stream")
-		w.Header().Set("Content-Disposition", `attachment; filename="`+art.Filename+`"`)
-		w.Header().Set("Content-Length", strconv.FormatInt(art.SizeBytes, 10))
-		w.Header().Set("X-PhoneMon-Client-Version", rel.Version)
-		w.Header().Set("X-PhoneMon-Artifact-SHA256", art.SHA256)
-		w.Header().Set("Cache-Control", "no-store")
-		w.WriteHeader(http.StatusOK)
-		if _, err := io.Copy(w, io.LimitReader(f, art.SizeBytes)); err != nil {
-			log.Printf("stream client artifact failed: %v", err)
-		}
+		streamFileDownload(w, art.Path, "application/octet-stream", art.Filename, art.SizeBytes, map[string]string{
+			"X-PhoneMon-Client-Version":  rel.Version,
+			"X-PhoneMon-Artifact-SHA256": art.SHA256,
+		})
 	}
 }
 
@@ -732,7 +711,7 @@ func authenticateIngestAppRequest(
 		foundID, err := store.ResolveDeviceByCertCN(r.Context(), cn)
 		if err == nil {
 			resolvedDeviceID = foundID
-		} else if !errors.Is(err, storage.ErrNotFound) {
+		} else if !errors.Is(err, storage.ErrNotFound) && !errors.Is(err, storage.ErrAmbiguousDevice) {
 			writeJSONError(w, http.StatusInternalServerError, "server failed to resolve device")
 			return false
 		}

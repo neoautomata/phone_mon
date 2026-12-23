@@ -840,9 +840,9 @@ func TestRecordServerCheckinOwnershipAndResolution(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth kid-1: %v", err)
 	}
-	// Expect 2 valid pings in server_checkins. The spoofed ping must not exist.
-	if len(checkins) != 2 {
-		t.Fatalf("expected 2 checkins, got %d: %+v", len(checkins), checkins)
+	// Expect 1 report checkin + 2 valid pings in server_checkins. The spoofed ping must not exist.
+	if len(checkins) != 3 {
+		t.Fatalf("expected 3 checkins (1 report + 2 pings), got %d: %+v", len(checkins), checkins)
 	}
 	for _, ck := range checkins {
 		if ck.ClientCertCN == "cn-attacker" {
@@ -881,22 +881,22 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 		t.Fatalf("AssignDeviceProfile kid-b: %v", err)
 	}
 
-	// Normal device health query.
+	// Normal device health query (1 report checkin + 1 ping checkin for kid-a).
 	hbs, checkins, err := store.QueryHealth(ctx, "kid-a", base, base+20000)
 	if err != nil {
 		t.Fatalf("QueryHealth: %v", err)
 	}
-	if len(hbs) != 1 || len(checkins) != 1 {
-		t.Fatalf("QueryHealth got hbs=%d checkins=%d, want 1 and 1", len(hbs), len(checkins))
+	if len(hbs) != 1 || len(checkins) != 2 {
+		t.Fatalf("QueryHealth got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
 	}
 
-	// Normal profile health query aggregates both devices.
+	// Normal profile health query aggregates both devices (2 report checkins + 1 ping checkin).
 	phbs, pcheckins, err := store.QueryProfileHealth(ctx, "family", base, base+20000)
 	if err != nil {
 		t.Fatalf("QueryProfileHealth: %v", err)
 	}
-	if len(phbs) != 2 || len(pcheckins) != 1 {
-		t.Fatalf("QueryProfileHealth got hbs=%d checkins=%d, want 2 and 1", len(phbs), len(pcheckins))
+	if len(phbs) != 2 || len(pcheckins) != 3 {
+		t.Fatalf("QueryProfileHealth got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
 	}
 
 	// Boundary clamping: startMs=0 and endMs=math.MaxInt64 must not overflow int64.
@@ -904,16 +904,16 @@ func TestQueryHealthAndProfileHealthAndWindowClamping(t *testing.T) {
 	if err != nil {
 		t.Fatalf("QueryHealth MaxInt64: %v", err)
 	}
-	if len(hbs) != 1 || len(checkins) != 1 {
-		t.Fatalf("QueryHealth MaxInt64 got hbs=%d checkins=%d, want 1 and 1", len(hbs), len(checkins))
+	if len(hbs) != 1 || len(checkins) != 2 {
+		t.Fatalf("QueryHealth MaxInt64 got hbs=%d checkins=%d, want 1 and 2", len(hbs), len(checkins))
 	}
 
 	phbs, pcheckins, err = store.QueryProfileHealth(ctx, "family", 0, math.MaxInt64)
 	if err != nil {
 		t.Fatalf("QueryProfileHealth MaxInt64: %v", err)
 	}
-	if len(phbs) != 2 || len(pcheckins) != 1 {
-		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 1", len(phbs), len(pcheckins))
+	if len(phbs) != 2 || len(pcheckins) != 3 {
+		t.Fatalf("QueryProfileHealth MaxInt64 got hbs=%d checkins=%d, want 2 and 3", len(phbs), len(pcheckins))
 	}
 }
 
@@ -1564,8 +1564,8 @@ func TestQueryHealthIncludesPriorCheckinAndHeartbeatDeviceID(t *testing.T) {
 	if len(hbs) != 1 || hbs[0].DeviceID != "dev-p1" {
 		t.Fatalf("expected heartbeat with DeviceID=dev-p1, got %+v", hbs)
 	}
-	if len(checkins) != 2 || checkins[0].ReceivedAtMs != base-15*minMs || checkins[1].ReceivedAtMs != base+10*minMs {
-		t.Fatalf("expected [prior, in-window] checkins, got %+v", checkins)
+	if len(checkins) != 3 || checkins[0].ReceivedAtMs != base-15*minMs || checkins[1].ReceivedAtMs != base || checkins[2].ReceivedAtMs != base+10*minMs {
+		t.Fatalf("expected [prior, report, in-window ping] checkins, got %+v", checkins)
 	}
 
 	phbs, pcheckins, err := store.QueryProfileHealth(ctx, "p-prior", base, base+60*minMs)
@@ -1575,9 +1575,9 @@ func TestQueryHealthIncludesPriorCheckinAndHeartbeatDeviceID(t *testing.T) {
 	if len(phbs) != 2 || phbs[0].DeviceID == "" || phbs[1].DeviceID == "" {
 		t.Fatalf("expected 2 profile heartbeats with DeviceID populated, got %+v", phbs)
 	}
-	// Expect 2 priors (dev-p2 at -20m, dev-p1 at -15m) + 1 in-window (dev-p1 at +10m).
-	if len(pcheckins) != 3 {
-		t.Fatalf("expected 3 profile checkins (2 prior + 1 in-window), got %+v", pcheckins)
+	// Expect 2 priors (dev-p2 at -20m, dev-p1 at -15m) + 2 reports at base + 1 in-window ping (dev-p1 at +10m).
+	if len(pcheckins) != 5 {
+		t.Fatalf("expected 5 profile checkins (2 prior + 2 reports + 1 in-window), got %+v", pcheckins)
 	}
 }
 
@@ -1797,5 +1797,99 @@ func TestQueryDevicesTimelineDataCombinesSelectedDevicesOnly(t *testing.T) {
 	}
 	if len(emptyTD.DeviceIDs) != 0 || len(emptyTD.AppSessions) != 0 {
 		t.Fatalf("expected empty TimelineData, got %+v", emptyTD)
+	}
+}
+
+func TestSaveBatchRecordsReportCheckin(t *testing.T) {
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "report_checkin.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	// Unsigned SaveBatch records a "report" check-in for both new batches and duplicate retries.
+	b1 := sampleBatch("dev-unsigned", "batch-u1", base)
+	inserted, err := store.SaveBatch(ctx, b1, "cn-u", base+1000)
+	if err != nil || !inserted {
+		t.Fatalf("SaveBatch initial: inserted=%v err=%v", inserted, err)
+	}
+	inserted, err = store.SaveBatch(ctx, b1, "cn-u", base+2000)
+	if err != nil || inserted {
+		t.Fatalf("SaveBatch duplicate: inserted=%v err=%v", inserted, err)
+	}
+	_, checkins, err := store.QueryHealth(ctx, "dev-unsigned", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryHealth unsigned: %v", err)
+	}
+	if len(checkins) != 2 {
+		t.Fatalf("unsigned checkins = %+v, want 2 rows", checkins)
+	}
+	if checkins[0].Endpoint != "report" || checkins[0].ReceivedAtMs != base+1000 ||
+		checkins[1].Endpoint != "report" || checkins[1].ReceivedAtMs != base+2000 {
+		t.Fatalf("unexpected unsigned checkins: %+v", checkins)
+	}
+
+	// Signed SaveSignedBatch records a "report" check-in for both new batches and duplicate retries.
+	if err := store.CreatePairingToken(ctx, "tok-hash-rpt", "dev-signed", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-hash-rpt", "dev-signed", "Signed Phone", "cn-s", []byte("spki"), "fp", true, "", base); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+	b2 := sampleBatch("dev-signed", "batch-s1", base)
+	inserted, err = store.SaveSignedBatch(ctx, b2, "cn-s", base+3000, 1)
+	if err != nil || !inserted {
+		t.Fatalf("SaveSignedBatch initial: inserted=%v err=%v", inserted, err)
+	}
+	inserted, err = store.SaveSignedBatch(ctx, b2, "cn-s", base+4000, 2)
+	if err != nil || inserted {
+		t.Fatalf("SaveSignedBatch duplicate: inserted=%v err=%v", inserted, err)
+	}
+	_, signedCheckins, err := store.QueryHealth(ctx, "dev-signed", base, base+10000)
+	if err != nil {
+		t.Fatalf("QueryHealth signed: %v", err)
+	}
+	if len(signedCheckins) != 2 {
+		t.Fatalf("signed checkins = %+v, want 2 rows", signedCheckins)
+	}
+	if signedCheckins[0].Endpoint != "report" || signedCheckins[0].ReceivedAtMs != base+3000 ||
+		signedCheckins[1].Endpoint != "report" || signedCheckins[1].ReceivedAtMs != base+4000 {
+		t.Fatalf("unexpected signed checkins: %+v", signedCheckins)
+	}
+}
+
+func TestResolveDeviceByCertCNAmbiguous(t *testing.T) {
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "ambiguous_cn.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	base := int64(1700000000000)
+	if _, err := store.SaveBatch(ctx, sampleBatch("dev-a", "b-a", base), "shared-cn", base+1000); err != nil {
+		t.Fatalf("SaveBatch dev-a: %v", err)
+	}
+	resolved, err := store.ResolveDeviceByCertCN(ctx, "shared-cn")
+	if err != nil || resolved != "dev-a" {
+		t.Fatalf("ResolveDeviceByCertCN single: resolved=%q err=%v", resolved, err)
+	}
+
+	if _, err := store.SaveBatch(ctx, sampleBatch("dev-b", "b-b", base), "shared-cn", base+2000); err != nil {
+		t.Fatalf("SaveBatch dev-b: %v", err)
+	}
+	if _, err := store.ResolveDeviceByCertCN(ctx, "shared-cn"); !errors.Is(err, ErrAmbiguousDevice) {
+		t.Fatalf("ResolveDeviceByCertCN ambiguous: got %v, want ErrAmbiguousDevice", err)
 	}
 }

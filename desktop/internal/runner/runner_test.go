@@ -2,8 +2,13 @@ package runner
 
 import (
 	"context"
+	"database/sql"
 	"net/http"
+	"path/filepath"
+	"slices"
 	"testing"
+
+	_ "modernc.org/sqlite"
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/crypto"
@@ -151,5 +156,93 @@ func TestFlushAndRecordPropagatesStoreErrors(t *testing.T) {
 	})
 	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{}, nil); err == nil {
 		t.Fatalf("expected FlushAndRecord to propagate LoadClockBaseline error on closed store")
+	}
+}
+
+func TestFlushAndRecordRejectsNilSigner(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	coord := New(config.Config{ReportIntervalMinutes: 15}, PlatformInfo{}, clk, eng, st, &fakeTransport{}, map[string]crypto.Signer{})
+
+	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{}, nil); err == nil {
+		t.Fatalf("expected FlushAndRecord to reject nil signer")
+	}
+}
+
+func TestSyncUserUploadsSealViolationWhenPendingEmpty(t *testing.T) {
+	ctx := context.Background()
+	dbPath := filepath.Join(t.TempDir(), "agent.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	tr := &fakeTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: clk.wallMs, PairedVerified: true},
+	}
+	coord := New(config.Config{ReportIntervalMinutes: 15}, PlatformInfo{}, clk, eng, st, tr, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+
+	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{}, nil); err != nil {
+		t.Fatalf("FlushAndRecord: %v", err)
+	}
+
+	// Simulate an attacker deleting all pending rows offline so maxRowID == 0 while the seal breaks.
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open rawDB: %v", err)
+	}
+	defer func() {
+		if err := rawDB.Close(); err != nil {
+			t.Errorf("rawDB.Close: %v", err)
+		}
+	}()
+	if _, err := rawDB.ExecContext(ctx, `DELETE FROM pending_rows WHERE device_id = ?`, user.DeviceID); err != nil {
+		t.Fatalf("delete pending_rows: %v", err)
+	}
+
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser: %v", err)
+	}
+	if tr.uploadCnt != 1 {
+		t.Fatalf("uploadCnt = %d, want 1", tr.uploadCnt)
+	}
+	if !slices.Contains(tr.lastBatch.IntegrityAlerts, "db_integrity_seal_mismatch") {
+		t.Fatalf("expected db_integrity_seal_mismatch alert, got %v", tr.lastBatch.IntegrityAlerts)
 	}
 }

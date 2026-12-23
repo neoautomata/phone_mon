@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"sort"
 	"strings"
 
 	"phone_mon/desktop/internal/crypto"
@@ -182,6 +183,7 @@ func Apply(
 	staged := make([]stagedFile, 0, len(manifest.Artifacts))
 	cleanupStaged := func() {
 		for _, s := range staged {
+			// Ignore remove error because temp files may already be moved or absent.
 			_ = os.Remove(s.tmpPath)
 		}
 	}
@@ -206,6 +208,16 @@ func Apply(
 		})
 	}
 
+	var selfBase string
+	if exePath, exeErr := os.Executable(); exeErr == nil {
+		selfBase = filepath.Base(exePath)
+	}
+	sort.SliceStable(staged, func(i, j int) bool {
+		iSelf := selfBase != "" && strings.EqualFold(staged[i].artifact.Name, selfBase)
+		jSelf := selfBase != "" && strings.EqualFold(staged[j].artifact.Name, selfBase)
+		return !iSelf && jSelf
+	})
+
 	// Replace secondary tools first and the running daemon/service binary last.
 	for _, s := range staged {
 		if err := installFile(s.tmpPath, s.dstPath, renameSwap); err != nil {
@@ -225,6 +237,7 @@ func CleanupOldBinaries(installDir string) {
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasSuffix(name, ".exe.old") {
+			// Ignore remove error because an active process may still hold the old binary.
 			_ = os.Remove(filepath.Join(installDir, name))
 		}
 	}
@@ -252,6 +265,7 @@ func downloadAndVerify(
 		return "", fmt.Errorf("download %s: %w", art.Name, err)
 	}
 	defer func() {
+		// Ignore close error after reading or aborting the download stream.
 		_ = body.Close()
 	}()
 
@@ -267,6 +281,7 @@ func downloadAndVerify(
 	keep := false
 	defer func() {
 		if !keep {
+			// Ignore remove error because the temp file may already be deleted.
 			_ = os.Remove(tmpPath)
 		}
 	}()
@@ -304,6 +319,7 @@ func installFile(tmpPath, dstPath string, renameSwap bool) error {
 	}
 
 	oldPath := dstPath + ".old"
+	// Ignore remove error because no previous backup file may exist.
 	_ = os.Remove(oldPath)
 	movedOld := false
 	if _, err := os.Lstat(dstPath); err == nil {
@@ -314,6 +330,7 @@ func installFile(tmpPath, dstPath string, renameSwap bool) error {
 	}
 	if err := os.Rename(tmpPath, dstPath); err != nil {
 		if movedOld {
+			// Ignore rollback error because the primary rename error takes precedence.
 			_ = os.Rename(oldPath, dstPath)
 		}
 		return fmt.Errorf("move updated binary into place: %w", err)

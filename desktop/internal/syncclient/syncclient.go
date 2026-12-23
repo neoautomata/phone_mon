@@ -12,6 +12,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"os"
@@ -74,14 +75,19 @@ func New(opts Options) (*Client, error) {
 		if err != nil {
 			return nil, err
 		}
+		transport := http.DefaultTransport.(*http.Transport).Clone()
+		transport.DialContext = (&net.Dialer{
+			Timeout:   10 * time.Second,
+			KeepAlive: 30 * time.Second,
+		}).DialContext
+		transport.TLSClientConfig = tlsCfg
+		transport.TLSHandshakeTimeout = 10 * time.Second
+		transport.ResponseHeaderTimeout = 15 * time.Second
+		transport.DisableKeepAlives = true
+
 		httpClient = &http.Client{
-			Timeout: 30 * time.Second,
-			Transport: &http.Transport{
-				TLSClientConfig:       tlsCfg,
-				TLSHandshakeTimeout:   10 * time.Second,
-				ResponseHeaderTimeout: 15 * time.Second,
-				IdleConnTimeout:       90 * time.Second,
-			},
+			Timeout:   30 * time.Second,
+			Transport: transport,
 			CheckRedirect: func(*http.Request, []*http.Request) error {
 				return http.ErrUseLastResponse
 			},
@@ -99,11 +105,12 @@ func buildTLSConfig(certPEMPath, keyPEMPath, customCAPEMPath string) (*tls.Confi
 	if err != nil {
 		return nil, fmt.Errorf("load client cert/key PEM: %w", err)
 	}
-	pool, err := x509.SystemCertPool()
-	if err != nil || pool == nil {
-		pool = x509.NewCertPool()
-	}
+	var pool *x509.CertPool
 	if strings.TrimSpace(customCAPEMPath) != "" {
+		pool, err = x509.SystemCertPool()
+		if err != nil || pool == nil {
+			pool = x509.NewCertPool()
+		}
 		caPEM, err := os.ReadFile(customCAPEMPath)
 		if err != nil {
 			return nil, fmt.Errorf("read custom CA PEM: %w", err)
@@ -242,7 +249,9 @@ func (c *Client) DownloadSigned(ctx context.Context, relPath, deviceID string, s
 		return nil, nil, err
 	}
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		// Ignore body read error because the non-2xx HTTP status error takes precedence.
 		body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		// Ignore close error because the non-2xx HTTP status error takes precedence.
 		_ = resp.Body.Close()
 		return nil, nil, &HTTPError{
 			StatusCode: resp.StatusCode,

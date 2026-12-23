@@ -35,11 +35,18 @@ compute_build_version() {
 }
 
 BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
+if [[ ! "$BUILD_VERSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+  echo "Error: BUILD_VERSION must match ^[a-zA-Z0-9._-]+$." >&2
+  exit 1
+fi
 WORK_DIR="$(mktemp -d)"
 cleanup() {
   rm -rf -- "$WORK_DIR"
 }
-trap cleanup EXIT INT TERM HUP
+trap cleanup EXIT
+trap 'exit 130' INT
+trap 'exit 143' TERM
+trap 'exit 129' HUP
 
 file_sha256() {
   sha256sum "$1" | awk '{print $1}'

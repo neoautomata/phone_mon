@@ -1393,7 +1393,10 @@ func TestIngestAppUpdateSignedEnforcement(t *testing.T) {
 	})
 
 	// Pair a device.
-	rawStart, _ := json.Marshal(map[string]string{"device_id": "kid-upd"})
+	rawStart, err := json.Marshal(map[string]string{"device_id": "kid-upd"})
+	if err != nil {
+		t.Fatalf("marshal start pairing: %v", err)
+	}
 	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader(rawStart))
 	startReq.Header.Set("Content-Type", "application/json")
 	startRec := httptest.NewRecorder()
@@ -1422,7 +1425,7 @@ func TestIngestAppUpdateSignedEnforcement(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sign pair: %v", err)
 	}
-	pairBody, _ := json.Marshal(map[string]any{
+	pairBody, err := json.Marshal(map[string]any{
 		"device_id":           "kid-upd",
 		"device_label":        "Kid Phone",
 		"pairing_token":       startResp.PairingToken,
@@ -1431,6 +1434,9 @@ func TestIngestAppUpdateSignedEnforcement(t *testing.T) {
 		"signature_b64":       base64.StdEncoding.EncodeToString(pairSig),
 		"hardware_backed":     true,
 	})
+	if err != nil {
+		t.Fatalf("marshal pair request: %v", err)
+	}
 	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
 	pairReq.Header.Set("Content-Type", "application/json")
 	pairReq.Header.Set("X-Client-Cert-CN", "kid-upd-cert")
