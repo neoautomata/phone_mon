@@ -686,6 +686,79 @@
             `&start_ms=${startMs}&end_ms=${endMs}` +
             `&bucket_minutes=${encodeURIComponent(String(bucketMinutes))}`);
     }
+    function sumMergedIntervals(intervals) {
+        if (intervals.length === 0) {
+            return 0;
+        }
+        intervals.sort((a, b) => a[0] - b[0] || a[1] - b[1]);
+        let total = 0;
+        const first = intervals[0];
+        if (!first) {
+            return 0;
+        }
+        let curStart = first[0];
+        let curEnd = first[1];
+        for (let i = 1; i < intervals.length; i++) {
+            const next = intervals[i];
+            if (!next)
+                continue;
+            if (next[0] <= curEnd) {
+                if (next[1] > curEnd) {
+                    curEnd = next[1];
+                }
+            }
+            else {
+                total += curEnd - curStart;
+                curStart = next[0];
+                curEnd = next[1];
+            }
+        }
+        total += curEnd - curStart;
+        return total;
+    }
+    function summarizeMediaSessionTotals(sessions, windowStartMs, windowEndMs) {
+        if (!sessions || sessions.length === 0) {
+            return { combinedMs: 0, lockedMs: 0, unlockedMs: 0 };
+        }
+        const hasBounds = typeof windowStartMs === "number" &&
+            typeof windowEndMs === "number" &&
+            Number.isFinite(windowStartMs) &&
+            Number.isFinite(windowEndMs) &&
+            windowEndMs > windowStartMs;
+        const allIntervals = [];
+        const lockedIntervals = [];
+        const unlockedIntervals = [];
+        for (const s of sessions) {
+            if (!s ||
+                !Number.isFinite(s.start_ms) ||
+                !Number.isFinite(s.end_ms) ||
+                s.end_ms <= s.start_ms) {
+                continue;
+            }
+            let start = s.start_ms;
+            let end = s.end_ms;
+            if (hasBounds) {
+                if (start < windowStartMs)
+                    start = windowStartMs;
+                if (end > windowEndMs)
+                    end = windowEndMs;
+                if (end <= start)
+                    continue;
+            }
+            allIntervals.push([start, end]);
+            if (s.screen_state === "locked") {
+                lockedIntervals.push([start, end]);
+            }
+            else {
+                unlockedIntervals.push([start, end]);
+            }
+        }
+        return {
+            combinedMs: sumMergedIntervals(allIntervals),
+            lockedMs: sumMergedIntervals(lockedIntervals),
+            unlockedMs: sumMergedIntervals(unlockedIntervals),
+        };
+    }
     global.PhoneMonHelpers = {
         classifyReportFreshness,
         formatLastSeenText,
@@ -707,6 +780,7 @@
         validateAutoRefreshMinutes,
         shouldPersistPairIngestUrl,
         mergeMediaSessionsForDisplay,
+        summarizeMediaSessionTotals,
         parseDashboardSelection,
         serializeDashboardSelection,
         buildTimelineQueryParams,

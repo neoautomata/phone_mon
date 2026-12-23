@@ -505,6 +505,13 @@ main {
   color: var(--color-muted-fg);
 }
 
+.summary-badge-group {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
 .summary-badge {
   display: inline-flex;
   align-items: center;

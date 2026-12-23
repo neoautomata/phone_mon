@@ -46,7 +46,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, } = H;
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -1339,6 +1339,9 @@ function clearSummary() {
     requireElement("foregroundListTotal").textContent = "--";
     requireElement("metricPip").textContent = "--";
     requireElement("metricLocked").textContent = "--";
+    requireElement("mediaTotalCombined").textContent = "--";
+    requireElement("mediaTotalLocked").textContent = "--";
+    requireElement("mediaTotalUnlocked").textContent = "--";
     requireElement("metricHotspot").textContent = "--";
     requireElement("metricHealth").textContent = "--";
     requireElement("timeline").innerHTML = "";
@@ -1816,6 +1819,11 @@ function renderSummary(data) {
         escapeHtml(r.desc),
         fmtDuration(r.durationMs),
     ]);
+    const rawMedia = data.media_sessions ?? data.locked_media_sessions ?? [];
+    const mediaTotals = summarizeMediaSessionTotals(rawMedia, data.window_start_ms, data.window_end_ms);
+    requireElement("mediaTotalCombined").textContent = fmtDuration(mediaTotals.combinedMs);
+    requireElement("mediaTotalLocked").textContent = fmtDuration(mediaTotals.lockedMs);
+    requireElement("mediaTotalUnlocked").textContent = fmtDuration(mediaTotals.unlockedMs);
     const allMedia = displayMedia.slice(0, 60);
     renderTable("mediaSessionsWrap", allMedia, ["Time", "App", "Title / Artist", "State / Output", "Duration"], (s) => {
         const trackText = s.tracks.length > 0

@@ -116,6 +116,8 @@ interface HotspotSession {
 }
 
 interface TimelineSummary {
+	window_start_ms?: number;
+	window_end_ms?: number;
 	bucket_minutes: number;
 	total_screen_on_ms: number;
 	total_foreground_ms: number;
@@ -260,6 +262,7 @@ const {
 	validateAutoRefreshMinutes,
 	shouldPersistPairIngestUrl,
 	mergeMediaSessionsForDisplay,
+	summarizeMediaSessionTotals,
 	parseDashboardSelection,
 	serializeDashboardSelection,
 	buildTimelineQueryParams,
@@ -1726,6 +1729,9 @@ function clearSummary(): void {
 	requireElement<HTMLElement>("foregroundListTotal").textContent = "--";
 	requireElement<HTMLElement>("metricPip").textContent = "--";
 	requireElement<HTMLElement>("metricLocked").textContent = "--";
+	requireElement<HTMLElement>("mediaTotalCombined").textContent = "--";
+	requireElement<HTMLElement>("mediaTotalLocked").textContent = "--";
+	requireElement<HTMLElement>("mediaTotalUnlocked").textContent = "--";
 	requireElement<HTMLElement>("metricHotspot").textContent = "--";
 	requireElement<HTMLElement>("metricHealth").textContent = "--";
 	requireElement<HTMLElement>("timeline").innerHTML = "";
@@ -2309,6 +2315,22 @@ function renderSummary(data: TimelineSummary): void {
 			escapeHtml(r.desc),
 			fmtDuration(r.durationMs),
 		],
+	);
+
+	const rawMedia = data.media_sessions ?? data.locked_media_sessions ?? [];
+	const mediaTotals = summarizeMediaSessionTotals(
+		rawMedia,
+		data.window_start_ms,
+		data.window_end_ms,
+	);
+	requireElement<HTMLElement>("mediaTotalCombined").textContent = fmtDuration(
+		mediaTotals.combinedMs,
+	);
+	requireElement<HTMLElement>("mediaTotalLocked").textContent = fmtDuration(
+		mediaTotals.lockedMs,
+	);
+	requireElement<HTMLElement>("mediaTotalUnlocked").textContent = fmtDuration(
+		mediaTotals.unlockedMs,
 	);
 
 	const allMedia = displayMedia.slice(0, 60);

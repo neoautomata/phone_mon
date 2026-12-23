@@ -805,6 +805,57 @@ test("formatPairingTokenHtml chunks by 4 without spaces and classifies letters, 
 	assert.ok(H.formatPairingTokenHtml("<&>").includes("&lt;"));
 });
 
+test("summarizeMediaSessionTotals computes merged combined, locked, and unlocked durations with window clipping", () => {
+	const t0 = 1_700_000_000_000;
+	const min = 60_000;
+
+	assert.deepEqual(
+		{ ...H.summarizeMediaSessionTotals([]) },
+		{
+			combinedMs: 0,
+			lockedMs: 0,
+			unlockedMs: 0,
+		},
+	);
+
+	const sessions = [
+		// Locked: [0m..10m), overlaps with unlocked [5m..15m) -> combined is [0m..15m) = 15m.
+		{
+			id: "m1",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: t0,
+			end_ms: t0 + 10 * min,
+			screen_state: "locked",
+			audio_output: "earphones_bt",
+		},
+		{
+			id: "m2",
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			start_ms: t0 + 5 * min,
+			end_ms: t0 + 15 * min,
+			screen_state: "screen_on",
+			audio_output: "speaker",
+		},
+		// Separate unlocked session extending past window end [20m..35m), clipped to 30m.
+		{
+			id: "m3",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: t0 + 20 * min,
+			end_ms: t0 + 35 * min,
+			screen_state: "screen_on",
+			audio_output: "speaker",
+		},
+	];
+
+	const got = H.summarizeMediaSessionTotals(sessions, t0, t0 + 30 * min);
+	assert.equal(got.lockedMs, 10 * min);
+	assert.equal(got.unlockedMs, 20 * min);
+	assert.equal(got.combinedMs, 25 * min);
+});
+
 test("parseDashboardSelection, serializeDashboardSelection, and buildTimelineQueryParams handle profiles, single devices, and multi-device selections", () => {
 	assert.equal(H.parseDashboardSelection(""), null);
 	assert.equal(H.parseDashboardSelection("unknown:foo"), null);
