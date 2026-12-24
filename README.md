@@ -294,6 +294,21 @@ Apply the device-specific steps below after setup.
 1. If you run a firewall (such as AFWall+ or NetGuard), allow PhoneMon on Wi-Fi.
 1. Also allow PhoneMon on mobile data when you turn off **Upload on unmetered networks only**.
 
+### Onyx Boox
+
+Boox Auto-Freeze disables third-party apps 30 seconds after you leave them, even when a foreground service runs.
+This stops periodic reports and removes Accessibility access unless you exempt PhoneMon:
+
+1. **Exempt from Auto-Freeze**: Open **Apps**, tap the **menu icon** (three lines, top-right), and open **App Management** > **Freeze Settings**.
+   Disable **Freeze** (or enable **Stay active in background**) for **PhoneMon**.
+   You can also long-press **PhoneMon** in **Apps** and select **Unfreeze** or **Optimize**.
+1. **Set battery to Unrestricted**: Open **Apps** > menu > **App Management** > **Settings** > **Open** to launch native Android Settings.
+   Open **Apps** > **PhoneMon** > **App battery usage** and select **Unrestricted**.
+1. **Enable USB debugging (for ADB setup)**: Open **Apps** > menu > **App Management** and enable **USB Debug Mode**.
+   Or open native Android Settings > **About tablet**, tap **Build number** 7 times, and enable **System** > **Developer options** > **USB debugging**.
+1. **Handle sleep and power-off gaps**: Boox disconnects Wi-Fi on sleep and powers off when idle.
+   Enable **Irregular check-ins** for the device in the PhoneMon dashboard so sleep gaps show as inactive instead of missing.
+
 ### Samsung (One UI)
 
 Samsung One UI stops background services and delays periodic reports unless you set the options below:
@@ -318,6 +333,128 @@ Xiaomi devices stop background services and revoke Accessibility services unless
 1. **Lock app in Recents**: Open PhoneMon, open **Recents**, long-press the PhoneMon card, and tap **Lock**.
 1. **Disable hibernation**: Open **Settings** > **Apps** > **Manage apps** > **PhoneMon** and turn `Remove permissions if app isn't used` **Off**.
 1. **Prevent Accessibility revocation**: Open **Settings** > **Battery** > **Additional features** (gear icon) and set `Clear cache when device is locked` to **Never**.
+
+### Configure permissions and reliability over ADB
+
+A human operator or automated agent can apply most Android permissions and battery settings over ADB.
+The steps below use PhoneMon's full component names because `applicationId` (`com.neoautomata.phonemon.app`) differs from the code namespace (`com.phonemon.app`).
+Do not use shorthand `/.service.*` component names.
+
+#### Prerequisites
+
+1. Enable **USB debugging** (or **Wireless debugging**) on the Android device.
+1. On Google Family Link supervised devices, temporarily enable **Developer options** in the parent Family Link app.
+1. Connect the device and accept the USB debugging prompt on the device screen.
+1. Check the device serial with `adb devices -l`.
+
+#### Step 1: Inspect the device and capture the baseline
+
+Set `SERIAL` to the target device serial from `adb devices -l`, then inspect the OS, UID, and existing Accessibility services:
+
+```bash
+SERIAL="<device-serial>"
+PKG="com.neoautomata.phonemon.app"
+A11Y="$PKG/com.phonemon.app.service.PipAccessibilityService"
+NLS="$PKG/com.phonemon.app.service.MediaMonitorService"
+
+# Identify Android version and OEM skin
+adb -s "$SERIAL" shell getprop ro.build.version.release
+adb -s "$SERIAL" shell getprop ro.lineage.version
+adb -s "$SERIAL" shell getprop ro.build.version.oneui
+adb -s "$SERIAL" shell getprop ro.miui.ui.version.name
+
+# Read PhoneMon UID (needed for Data Saver whitelist)
+UID=$(adb -s "$SERIAL" shell pm list packages -U "$PKG" | sed -n 's/.*uid:\([0-9]*\).*/\1/p' | tr -d '\r')
+echo "UID=$UID"
+
+# Read existing Accessibility services before modifying them
+adb -s "$SERIAL" shell settings get secure enabled_accessibility_services
+```
+
+#### Step 2: Apply universal AOSP settings
+
+Run the commands below to grant permissions, disable hibernation, and exempt PhoneMon from Doze and Data Saver restrictions.
+Always append `$A11Y` to the existing `enabled_accessibility_services` list so you do not disable other services (such as Boox NaviBall):
+
+```bash
+# 1. Allow Android 13+ Restricted Settings
+adb -s "$SERIAL" shell cmd appops set "$PKG" ACCESS_RESTRICTED_SETTINGS allow
+
+# 2. Grant Usage Access
+adb -s "$SERIAL" shell cmd appops set "$PKG" GET_USAGE_STATS allow
+
+# 3. Grant Notification Access (preserves existing listeners)
+adb -s "$SERIAL" shell cmd notification allow_listener "$NLS"
+
+# 4. Enable Accessibility Service (skips cleanly if already present; fails on Xiaomi HyperOS)
+EXISTING=$(adb -s "$SERIAL" shell settings get secure enabled_accessibility_services | tr -d '\r')
+if [ -z "$EXISTING" ] || [ "$EXISTING" = "null" ]; then
+  adb -s "$SERIAL" shell settings put secure enabled_accessibility_services "$A11Y"
+elif ! printf '%s\n' "$EXISTING" | grep -Fq "$A11Y"; then
+  adb -s "$SERIAL" shell settings put secure enabled_accessibility_services "$EXISTING:$A11Y"
+fi
+adb -s "$SERIAL" shell settings put secure accessibility_enabled 1
+
+# 5. Exempt from Doze / battery optimization and background limits
+adb -s "$SERIAL" shell dumpsys deviceidle whitelist +"$PKG"
+adb -s "$SERIAL" shell cmd appops set "$PKG" RUN_IN_BACKGROUND allow
+adb -s "$SERIAL" shell cmd appops set "$PKG" RUN_ANY_IN_BACKGROUND allow
+adb -s "$SERIAL" shell am set-standby-bucket "$PKG" active
+
+# 6. Disable app hibernation ("Pause app activity if unused" / permission auto-revoke)
+adb -s "$SERIAL" shell cmd appops set "$PKG" AUTO_REVOKE_PERMISSIONS_IF_UNUSED ignore
+
+# 7. Allow background mobile data under Data Saver
+adb -s "$SERIAL" shell cmd netpolicy add restrict-background-whitelist "$UID"
+```
+
+#### Step 3: Apply OS-specific commands and manual UI steps
+
+The table below summarizes ADB coverage across OS families.
+Tested models include OnePlus 7T (LineageOS), Samsung Galaxy Tab A11+ (One UI), Xiaomi 17T (HyperOS), and Onyx Boox Go Color 7 Gen 2:
+
+| OS / device family                                 | Extra ADB commands                                                                                                                   | Manual UI steps still required                                                                                                                                                                                                                                                                                                                |
+| -------------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| **Google Pixel (stock Android)**                   | None. All Step 2 commands apply cleanly.                                                                                             | Check that **Adaptive Battery** does not restrict PhoneMon.                                                                                                                                                                                                                                                                                   |
+| **LineageOS** (tested on OnePlus 7T)               | None. All Step 2 commands apply cleanly.                                                                                             | Allow PhoneMon in any third-party firewall (AFWall+, NetGuard).                                                                                                                                                                                                                                                                               |
+| **Onyx Boox** (tested on Go Color 7 Gen 2)         | If Boox already froze PhoneMon, run `adb -s "$SERIAL" shell pm enable "$PKG"` after unfreezing in the UI, then re-run Step 2 item 4. | Exempt **PhoneMon** in **App Management** > **Freeze Settings** first. Otherwise Boox disables the package again after 30 seconds.                                                                                                                                                                                                            |
+| **Samsung One UI** (tested on Galaxy Tab A11+)     | None. Adding PhoneMon to `deviceidle whitelist` also excludes it from Samsung MARs `mMARsTargetPackages` on One UI 8.                | Check **Never auto sleeping apps**, **Keep open in Recents**, and **Power saving** settings in the UI.                                                                                                                                                                                                                                        |
+| **Xiaomi MIUI and HyperOS** (tested on Xiaomi 17T) | Enable Background Autostart with `adb -s "$SERIAL" shell cmd appops set "$PKG" 10008 allow`.                                         | HyperOS rejects `settings put secure` with `SecurityException: WRITE_SECURE_SETTINGS`, even with **USB debugging (Security settings)** enabled. Toggle **PhoneMon PiP Detector** in Accessibility settings manually, and check **Battery saver -> No restrictions**, **Lock in Recents**, and **Clear cache when device is locked -> Never**. |
+
+#### Step 4: Check active state via ADB
+
+Run the read-only checks below and check every pass condition:
+
+```bash
+# Check Accessibility service is Bound and not in Crashed services
+adb -s "$SERIAL" shell dumpsys accessibility
+
+# Check Notification listener includes MediaMonitorService
+adb -s "$SERIAL" shell settings get secure enabled_notification_listeners
+
+# Check Usage Access, background, hibernation, restricted settings (and MIUIOP(10008) on Xiaomi)
+adb -s "$SERIAL" shell appops get "$PKG"
+
+# Check Doze whitelist includes user,com.neoautomata.phonemon.app,<UID>
+adb -s "$SERIAL" shell dumpsys deviceidle whitelist
+
+# Check Data Saver whitelist includes <UID>
+adb -s "$SERIAL" shell cmd netpolicy list restrict-background-whitelist
+
+# Onyx Boox only: check PhoneMon is not in the disabled packages list
+adb -s "$SERIAL" shell pm list packages -d
+
+# Samsung One UI only: check PhoneMon is absent from mMARsTargetPackages
+adb -s "$SERIAL" shell dumpsys activity mars
+```
+
+Pass criteria:
+
+- `dumpsys accessibility` lists `PhoneMon PiP Detector` under `Bound services` and shows `Crashed services:{}`.
+  If a service appears in `Crashed services` on Xiaomi HyperOS, check `MIUIOP(10008): allow` first, then toggle **PhoneMon PiP Detector** off and on in the Accessibility UI.
+- `appops get` shows `GET_USAGE_STATS: allow`, `RUN_ANY_IN_BACKGROUND: allow`, `AUTO_REVOKE_PERMISSIONS_IF_UNUSED: ignore`, and `ACCESS_RESTRICTED_SETTINGS: allow`.
+- On Boox, wait more than 30 seconds and run `pm list packages -d` again to check that Auto-Freeze does not disable PhoneMon.
+- After all checks pass, disable **USB debugging** and **Developer options**, and restore the Family Link Developer options restriction on supervised devices.
 
 ## Desktop agents (Linux and Windows)
 
