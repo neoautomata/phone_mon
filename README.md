@@ -294,6 +294,21 @@ Apply the device-specific steps below after setup.
 1. If you run a firewall (such as AFWall+ or NetGuard), allow PhoneMon on Wi-Fi.
 1. Also allow PhoneMon on mobile data when you turn off **Upload on unmetered networks only**.
 
+### Samsung (One UI)
+
+Samsung One UI stops background services and delays periodic reports unless you set the options below:
+
+1. **Set battery to Unrestricted**: Open **Settings** > **Apps** > **PhoneMon** > **Battery** and select **Unrestricted**.
+1. **Exclude from sleeping apps**: Open **Settings** > **Battery** (or **Battery and device care** > **Battery**) > **Background usage limits**.
+   Tap **Never auto sleeping apps** (or **Never sleeping apps**), tap **+**, and add **PhoneMon**.
+   Remove **PhoneMon** from **Sleeping apps** and **Deep sleeping apps** if listed.
+1. **Keep app open in Recents**: Open PhoneMon, open **Recents**, tap the PhoneMon icon above the card, and tap **Keep open**.
+1. **Disable hibernation**: Open **Settings** > **Apps** > **PhoneMon** and disable **Remove permissions if app is unused** (or **Pause app activity if unused**).
+1. **Allow background mobile data**: When **Upload on unmetered networks only** is off, open **Settings** > **Apps** > **PhoneMon** > **Mobile data**.
+   Enable **Allow background data usage** and **Allow data usage while Data saver is on**.
+1. **Check battery restrictions**: Open **Settings** > **Battery** > **More battery settings** and disable **Adaptive battery** if reports still lag.
+   Do not enable **Limit apps and Home screen** in **Power saving** mode.
+
 ### Xiaomi (MIUI and HyperOS)
 
 Xiaomi devices stop background services and revoke Accessibility services unless you set all five options below:
