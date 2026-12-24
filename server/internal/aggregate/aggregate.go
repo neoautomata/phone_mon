@@ -698,8 +698,8 @@ func AttachHealthWithOptions(
 
 	for _, hb := range sortedHBs {
 		intervalMin := hb.ReportIntervalMinutes
-		if intervalMin < 15 {
-			intervalMin = 15
+		if intervalMin <= 0 {
+			intervalMin = model.DefaultReportIntervalMinutes
 		}
 		covStart := hb.TimestampMs - int64(intervalMin)*msPerMinute
 		covEnd := hb.TimestampMs + heartbeatGraceMs
@@ -1014,12 +1014,12 @@ func AttachMissedCheckinsWithOptions(
 }
 
 func resolveExpectedIntervalMs(sortedHBs []model.Heartbeat, atMs int64) int64 {
-	expectedMin := 15
+	expectedMin := model.DefaultReportIntervalMinutes
 	for _, hb := range sortedHBs {
 		if hb.TimestampMs > atMs {
 			break
 		}
-		if hb.ReportIntervalMinutes >= 15 {
+		if hb.ReportIntervalMinutes >= 1 {
 			expectedMin = hb.ReportIntervalMinutes
 		}
 	}

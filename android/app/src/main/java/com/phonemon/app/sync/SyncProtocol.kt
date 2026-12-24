@@ -97,4 +97,53 @@ object SyncProtocol {
         if (maxChars <= 3) return singleLine.take(maxChars)
         return singleLine.take(maxChars - 3) + "..."
     }
+
+    /**
+     * Extracts a valid server-configured report interval in minutes from a JSON response body.
+     * Returns null when the field is absent, malformed, or outside the Android bounds (5 to 1440).
+     */
+    fun parseServerReportIntervalMinutes(body: String): Int? {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return null
+        return try {
+            val json = JSONObject(trimmed)
+            if (!json.has("report_interval_minutes") || json.isNull("report_interval_minutes")) {
+                return null
+            }
+            val parsed = json.optInt("report_interval_minutes", -1)
+            if (parsed in com.phonemon.app.storage.ConfigValidator.MIN_REPORT_INTERVAL_MIN..com.phonemon.app.storage.ConfigValidator.MAX_REPORT_INTERVAL_MIN) {
+                parsed
+            } else {
+                null
+            }
+        } catch (_: JSONException) {
+            null
+        }
+    }
+
+    /**
+     * Reports whether regaining an allowed network should enqueue an immediate sync.
+     */
+    fun shouldTriggerNetworkRegainSync(
+        nowMs: Long,
+        lastSyncMs: Long,
+        intervalMinutes: Int,
+        hasPendingData: Boolean,
+        minCooldownMs: Long = 60_000L
+    ): Boolean {
+        if (nowMs <= 0L) return false
+        val sinceLastSync = if (lastSyncMs > 0L) nowMs - lastSyncMs else Long.MAX_VALUE
+        if (sinceLastSync in 0L until minCooldownMs) {
+            return false
+        }
+        if (hasPendingData) {
+            return true
+        }
+        val safeIntervalMin = intervalMinutes.coerceIn(
+            com.phonemon.app.storage.ConfigValidator.MIN_REPORT_INTERVAL_MIN,
+            com.phonemon.app.storage.ConfigValidator.MAX_REPORT_INTERVAL_MIN
+        )
+        val intervalMs = safeIntervalMin.toLong() * 60_000L
+        return sinceLastSync >= intervalMs
+    }
 }

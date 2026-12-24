@@ -97,7 +97,7 @@
         const safeInterval = Number.isFinite(reportIntervalMin) && reportIntervalMin > 0
             ? reportIntervalMin
             : 15;
-        const intervalMin = Math.max(15, safeInterval);
+        const intervalMin = Math.max(1, safeInterval);
         const intervalMs = intervalMin * 60 * 1000;
         const ageMs = nowMs - lastSeenMs;
         if (ageMs < -LEEWAY_MS) {
@@ -140,6 +140,94 @@
         return (hb.source === "shutdown" ||
             hb.source === "sleep" ||
             hb.source === "user_logout");
+    }
+    function minReportIntervalForDevice(device) {
+        const platform = (device?.platform ||
+            device?.latest_heartbeat?.platform ||
+            "").toLowerCase();
+        const deviceClass = (device?.device_class ||
+            device?.latest_heartbeat?.device_class ||
+            "").toLowerCase();
+        if (deviceClass === "desktop" ||
+            platform === "linux" ||
+            platform === "windows") {
+            return 1;
+        }
+        return 5;
+    }
+    const BUILD_VERSION_RE = /^(\d{4}\.\d{2}\.\d{2}_\d{4})(?:-([0-9a-fA-F]+))?$/;
+    const SEMVER_RE = /^(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/;
+    function resolveDeviceVersion(device) {
+        const direct = (device?.app_version ?? "").trim();
+        if (direct)
+            return direct;
+        return (device?.latest_heartbeat?.app_version ?? "").trim();
+    }
+    function normalizeVersionToken(raw) {
+        const trimmed = (raw ?? "").trim();
+        return trimmed.replace(/^[vV](?=\d)/, "");
+    }
+    function classifyDeviceVersion(deviceVersion, serverVersion) {
+        const dev = normalizeVersionToken(deviceVersion);
+        const srv = normalizeVersionToken(serverVersion);
+        if (!dev || !srv) {
+            return "unknown";
+        }
+        if (dev.toLowerCase() === srv.toLowerCase()) {
+            return "current";
+        }
+        const devBuild = BUILD_VERSION_RE.exec(dev);
+        const srvBuild = BUILD_VERSION_RE.exec(srv);
+        if (devBuild && srvBuild) {
+            const devTs = devBuild[1] ?? "";
+            const srvTs = srvBuild[1] ?? "";
+            const devHash = (devBuild[2] ?? "").toLowerCase();
+            const srvHash = (srvBuild[2] ?? "").toLowerCase();
+            // Treat builds from the same commit hash as current even when built minutes apart.
+            if (devHash && srvHash && devHash === srvHash) {
+                return "current";
+            }
+            if (devTs < srvTs) {
+                return "behind";
+            }
+            if (devTs > srvTs) {
+                return "current";
+            }
+            if (devHash && srvHash && devHash !== srvHash) {
+                return "behind";
+            }
+            return "current";
+        }
+        if (srvBuild && !devBuild) {
+            return "behind";
+        }
+        if (devBuild && !srvBuild) {
+            return "current";
+        }
+        const devSem = SEMVER_RE.exec(dev);
+        const srvSem = SEMVER_RE.exec(srv);
+        if (devSem && srvSem) {
+            const devParts = [
+                parseInt(devSem[1] ?? "0", 10),
+                parseInt(devSem[2] ?? "0", 10),
+                parseInt(devSem[3] ?? "0", 10),
+            ];
+            const srvParts = [
+                parseInt(srvSem[1] ?? "0", 10),
+                parseInt(srvSem[2] ?? "0", 10),
+                parseInt(srvSem[3] ?? "0", 10),
+            ];
+            for (let i = 0; i < 3; i++) {
+                const dPart = devParts[i] ?? 0;
+                const sPart = srvParts[i] ?? 0;
+                if (dPart < sPart)
+                    return "behind";
+                if (dPart > sPart)
+                    return "current";
+            }
+            return "current";
+        }
+        return "unknown";
     }
     function aggregateProfileFreshness(devices, nowMs = Date.now()) {
         if (devices.length === 0) {
@@ -197,7 +285,7 @@
         }
         return 0;
     }
-    function buildCombinedHealthRollup(devices, nowMs = Date.now()) {
+    function buildCombinedHealthRollup(devices, nowMs = Date.now(), serverVersion = "") {
         const sorted = devices.slice().sort(compareDeviceNames);
         const issues = [];
         let healthyCount = 0;
@@ -235,6 +323,16 @@
                     device_name: name,
                     severity: "warn",
                     label: "unpaired",
+                });
+            }
+            if (serverVersion &&
+                classifyDeviceVersion(resolveDeviceVersion(d), serverVersion) ===
+                    "behind") {
+                devIssues.push({
+                    device_id: d.device_id,
+                    device_name: name,
+                    severity: "stale",
+                    label: "version behind server",
                 });
             }
             if (hb) {
@@ -811,6 +909,9 @@
         classifyReportFreshness,
         formatLastSeenText,
         isDesktopInactiveHeartbeat,
+        minReportIntervalForDevice,
+        resolveDeviceVersion,
+        classifyDeviceVersion,
         aggregateProfileFreshness,
         buildCombinedHealthRollup,
         isEmptyFutureBucket,

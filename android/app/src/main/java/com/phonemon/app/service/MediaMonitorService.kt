@@ -26,6 +26,7 @@ import com.phonemon.app.core.HotspotTracker
 import com.phonemon.app.core.MediaSessionRecord
 import com.phonemon.app.core.MediaSessionTracker
 import com.phonemon.app.sync.SyncRunner
+import com.phonemon.app.sync.SyncScheduler
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -62,7 +63,9 @@ class MediaMonitorService : NotificationListenerService() {
                 try {
                     dbExecutor.execute {
                         try {
-                            SyncRunner.checkWallClockJump(appCtx)
+                            if (SyncRunner.checkWallClockJump(appCtx)) {
+                                SyncScheduler.triggerImmediateSync(appCtx, recordHeartbeat = true, source = "sync")
+                            }
                         } catch (e: Exception) {
                             Log.e(TAG, "Cannot check wall-clock jump.", e)
                         }
@@ -176,6 +179,7 @@ class MediaMonitorService : NotificationListenerService() {
 
     override fun onListenerDisconnected() {
         cleanup()
+        SyncScheduler.triggerImmediateSync(applicationContext, recordHeartbeat = true, source = "sync")
         super.onListenerDisconnected()
     }
 

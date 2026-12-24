@@ -441,6 +441,10 @@ main {
   color: var(--color-muted-fg);
 }
 
+.pill.mono {
+  font-size: 0.76rem;
+}
+
 .health-metric-row {
   display: flex;
   align-items: baseline;
@@ -1090,6 +1094,40 @@ tr:last-child td {
   font-size: 0.72rem;
   color: var(--color-muted-fg);
   margin-top: 2px;
+}
+
+#deviceAssignWrap table {
+  table-layout: auto;
+}
+
+.interval-control {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.interval-input {
+  width: 78px;
+  min-height: 34px;
+  padding: 4px 8px;
+  font-variant-numeric: tabular-nums;
+}
+
+.interval-unit {
+  font-size: 0.78rem;
+  color: var(--color-muted-fg);
+}
+
+.btn-interval-save {
+  min-height: 34px;
+  padding: 4px 10px;
+  font-size: 0.8rem;
+}
+
+.interval-meta {
+  font-size: 0.72rem;
+  color: var(--color-muted-fg);
+  margin-top: 3px;
 }
 
 @media (max-width: 640px) {

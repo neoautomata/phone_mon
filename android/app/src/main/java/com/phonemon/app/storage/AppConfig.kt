@@ -104,6 +104,10 @@ class AppConfig(context: Context) {
         get() = prefs.getLong(KEY_LAST_SYNC_MS, 0L)
         set(value) = prefs.edit().putLong(KEY_LAST_SYNC_MS, value).apply()
 
+    var lastPeriodicTickMs: Long
+        get() = prefs.getLong(KEY_LAST_PERIODIC_TICK_MS, 0L)
+        set(value) = prefs.edit().putLong(KEY_LAST_PERIODIC_TICK_MS, value).apply()
+
     var lastSyncStatus: String
         get() = prefs.getString(KEY_LAST_SYNC_STATUS, "Never synced") ?: "Never synced"
         set(value) = prefs.edit().putString(KEY_LAST_SYNC_STATUS, value).apply()
@@ -557,6 +561,7 @@ class AppConfig(context: Context) {
         private const val KEY_LAST_USAGE_QUERY_MS = "last_usage_query_ms"
         private const val KEY_USAGE_CARRY_OVER_STATE = "usage_carry_over_state"
         private const val KEY_LAST_SYNC_MS = "last_sync_ms"
+        private const val KEY_LAST_PERIODIC_TICK_MS = "last_periodic_tick_ms"
         private const val KEY_LAST_SYNC_STATUS = "last_sync_status"
         private const val KEY_IS_PAIRED = "is_paired"
         private const val KEY_PAIRED_FP = "paired_key_fingerprint"

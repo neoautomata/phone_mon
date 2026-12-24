@@ -167,6 +167,10 @@ class SyncProtocolTest {
 
     @Test
     fun validatesReportIntervalMinutes() {
+        val valid5 = ConfigValidator.validateReportIntervalMinutes("5")
+        assertTrue(valid5 is ConfigValidator.ValidationResult.Valid)
+        assertEquals("5", (valid5 as ConfigValidator.ValidationResult.Valid).normalized)
+
         val valid15 = ConfigValidator.validateReportIntervalMinutes("15")
         assertTrue(valid15 is ConfigValidator.ValidationResult.Valid)
         assertEquals("15", (valid15 as ConfigValidator.ValidationResult.Valid).normalized)
@@ -178,9 +182,38 @@ class SyncProtocolTest {
         val validMax = ConfigValidator.validateReportIntervalMinutes("1440")
         assertTrue(validMax is ConfigValidator.ValidationResult.Valid)
 
-        for (bad in listOf("", "0", "14", "1441", "-5", "abc")) {
+        for (bad in listOf("", "0", "4", "1441", "-5", "abc")) {
             val res = ConfigValidator.validateReportIntervalMinutes(bad)
             assertTrue("Expected invalid for '$bad'", res is ConfigValidator.ValidationResult.Invalid)
         }
+    }
+
+    @Test
+    fun parsesServerReportIntervalMinutes() {
+        assertEquals(5, SyncProtocol.parseServerReportIntervalMinutes("""{"status":"accepted","report_interval_minutes":5}"""))
+        assertEquals(30, SyncProtocol.parseServerReportIntervalMinutes("""{"status":"ok","report_interval_minutes":30}"""))
+        assertEquals(1440, SyncProtocol.parseServerReportIntervalMinutes("""{"report_interval_minutes":1440}"""))
+        assertEquals(null, SyncProtocol.parseServerReportIntervalMinutes("""{"status":"accepted"}"""))
+        assertEquals(null, SyncProtocol.parseServerReportIntervalMinutes("""{"report_interval_minutes":4}"""))
+        assertEquals(null, SyncProtocol.parseServerReportIntervalMinutes("""{"report_interval_minutes":1441}"""))
+        assertEquals(null, SyncProtocol.parseServerReportIntervalMinutes("""{"report_interval_minutes":0}"""))
+        assertEquals(null, SyncProtocol.parseServerReportIntervalMinutes("not json"))
+    }
+
+    @Test
+    fun evaluatesNetworkRegainSyncTrigger() {
+        val now = 1_700_000_000_000L
+        val min = 60_000L
+
+        // Respects cooldown even with pending data.
+        assertFalse(SyncProtocol.shouldTriggerNetworkRegainSync(now, now - 30_000L, 5, hasPendingData = true))
+        // Triggers past cooldown when pending data exists.
+        assertTrue(SyncProtocol.shouldTriggerNetworkRegainSync(now, now - 60_000L, 15, hasPendingData = true))
+        // Skips when no pending data and within interval.
+        assertFalse(SyncProtocol.shouldTriggerNetworkRegainSync(now, now - 4 * min, 5, hasPendingData = false))
+        // Triggers when no pending data but sync interval has elapsed.
+        assertTrue(SyncProtocol.shouldTriggerNetworkRegainSync(now, now - 5 * min, 5, hasPendingData = false))
+        // Triggers on first sync (lastSyncMs = 0).
+        assertTrue(SyncProtocol.shouldTriggerNetworkRegainSync(now, 0L, 15, hasPendingData = false))
     }
 }

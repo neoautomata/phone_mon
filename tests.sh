@@ -144,7 +144,8 @@ REPORT_PAYLOAD=$(cat <<EOF
   "sent_at_ms":${NOW_MS},
   "app_sessions":[{"id":"a1","package_name":"com.whatsapp","app_label":"WhatsApp","start_ms":${BASE_MS},"end_ms":${NOW_MS},"category":"foreground"}],
   "pip_sessions":[{"id":"p1","pip_package":"com.netflix.mediaclient","pip_app_label":"Netflix","under_package":"com.whatsapp","under_app_label":"WhatsApp","start_ms":${PIP_START_MS},"end_ms":${PIP_END_MS},"source":"accessibility"}],
-  "media_sessions":[{"id":"m1","package_name":"com.spotify.music","app_label":"Spotify","start_ms":${BASE_MS},"end_ms":${NOW_MS},"screen_state":"locked","audio_output":"earphones_bt"}]
+  "media_sessions":[{"id":"m1","package_name":"com.spotify.music","app_label":"Spotify","start_ms":${BASE_MS},"end_ms":${NOW_MS},"screen_state":"locked","audio_output":"earphones_bt"}],
+  "heartbeat":{"timestamp_ms":${NOW_MS},"usage_access_granted":true,"notification_access_granted":true,"accessibility_enabled":true,"battery_opt_ignored":true,"app_version":"2026.12.24_1400-smoke01","android_sdk":35,"device_model":"Pixel 9","report_interval_minutes":15,"source":"periodic","device_class":"mobile","platform":"android"}
 }
 EOF
 )
@@ -153,6 +154,16 @@ REPORT_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
   -H 'X-Client-Cert-CN: smoke-phone' \
   -d "$REPORT_PAYLOAD")"
 grep -q '"accepted"' <<<"$REPORT_RESP"
+
+# Configure per-device report interval and confirm devices endpoint exposes version and interval.
+INTERVAL_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/report-interval \
+  -H 'Content-Type: application/json' \
+  -d '{"device_id":"smoke-dev","report_interval_minutes":5}')"
+grep -q '"report_interval_minutes":5' <<<"$INTERVAL_RESP"
+
+DEVICES_RESP="$(curl -fsS http://127.0.0.1:18991/api/v1/devices)"
+grep -q '"app_version":"2026.12.24_1400-smoke01"' <<<"$DEVICES_RESP"
+grep -q '"report_interval_minutes":5' <<<"$DEVICES_RESP"
 
 # Reject cross-device spoof from a different client certificate (403).
 SPOOF_PAYLOAD=$(cat <<EOF

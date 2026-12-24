@@ -45,7 +45,7 @@ type SystemClock interface {
 // Transport abstracts phonemon-server /ingest/v1 calls for deterministic testing.
 type Transport interface {
 	Ping(ctx context.Context, deviceID string, seq uint64, signer crypto.Signer) (wire.PingResponse, error)
-	UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) error
+	UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) (wire.ReportResponse, error)
 }
 
 // Coordinator manages telemetry persistence and upload for allowlisted users.
@@ -58,8 +58,10 @@ type Coordinator struct {
 	client   Transport
 	signers  map[string]crypto.Signer // deviceID -> Signer
 
-	mu       sync.Mutex
-	deviceMu map[string]*sync.Mutex
+	mu                sync.Mutex
+	deviceMu          map[string]*sync.Mutex
+	deviceIntervals   map[string]int
+	onIntervalChanged func(deviceID string, minutes int)
 }
 
 // New creates a Coordinator with explicit injected dependencies.
@@ -72,15 +74,70 @@ func New(
 	client Transport,
 	signers map[string]crypto.Signer,
 ) *Coordinator {
+	intervals := make(map[string]int, len(cfg.MonitoredUsers))
+	if st != nil {
+		for _, u := range cfg.MonitoredUsers {
+			if saved, err := st.LoadReportInterval(context.Background(), u.DeviceID); err == nil &&
+				saved >= config.MinReportIntervalMinutes && saved <= config.MaxReportIntervalMinutes {
+				intervals[u.DeviceID] = saved
+			}
+		}
+	}
 	return &Coordinator{
-		cfg:      cfg,
-		platform: platform,
-		sysClock: sysClock,
-		engine:   engine,
-		store:    st,
-		client:   client,
-		signers:  signers,
-		deviceMu: make(map[string]*sync.Mutex),
+		cfg:             cfg,
+		platform:        platform,
+		sysClock:        sysClock,
+		engine:          engine,
+		store:           st,
+		client:          client,
+		signers:         signers,
+		deviceMu:        make(map[string]*sync.Mutex),
+		deviceIntervals: intervals,
+	}
+}
+
+// SetIntervalChangedHook registers an optional callback invoked when the server updates a device's report interval.
+func (c *Coordinator) SetIntervalChangedHook(fn func(deviceID string, minutes int)) {
+	c.mu.Lock()
+	c.onIntervalChanged = fn
+	c.mu.Unlock()
+}
+
+// EffectiveReportInterval returns the active report interval in minutes for deviceID.
+func (c *Coordinator) EffectiveReportInterval(deviceID string) int {
+	c.mu.Lock()
+	interval := c.deviceIntervals[deviceID]
+	c.mu.Unlock()
+	if interval >= config.MinReportIntervalMinutes && interval <= config.MaxReportIntervalMinutes {
+		return interval
+	}
+	if c.cfg.ReportIntervalMinutes >= config.MinReportIntervalMinutes && c.cfg.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
+		return c.cfg.ReportIntervalMinutes
+	}
+	return config.DefaultReportIntervalMinutes
+}
+
+func (c *Coordinator) applyServerReportInterval(ctx context.Context, deviceID string, minutes int) {
+	if minutes < config.MinReportIntervalMinutes || minutes > config.MaxReportIntervalMinutes {
+		return
+	}
+	c.mu.Lock()
+	prev := c.deviceIntervals[deviceID]
+	changed := prev != minutes
+	c.deviceIntervals[deviceID] = minutes
+	hook := c.onIntervalChanged
+	c.mu.Unlock()
+	if !changed {
+		return
+	}
+	if c.store != nil {
+		saveCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		// Best-effort persistence because the in-memory interval is already active.
+		_ = c.store.SaveReportInterval(saveCtx, deviceID, minutes)
+		cancel()
+	}
+	if hook != nil {
+		hook(deviceID, minutes)
 	}
 }
 
@@ -148,7 +205,7 @@ func (c *Coordinator) flushAndRecordLocked(
 		AppVersion:                c.platform.AppVersion,
 		AndroidSDK:                0,
 		DeviceModel:               c.platform.DeviceModel,
-		ReportIntervalMinutes:     c.cfg.ReportIntervalMinutes,
+		ReportIntervalMinutes:     c.EffectiveReportInterval(user.DeviceID),
 		Source:                    source,
 		DeviceClass:               "desktop",
 		Platform:                  c.platform.Platform,
@@ -193,6 +250,9 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 			)
 		}
 		return pingErr
+	}
+	if pingResp.ReportIntervalMinutes > 0 {
+		c.applyServerReportInterval(ctx, user.DeviceID, pingResp.ReportIntervalMinutes)
 	}
 	if driftAlert, drifted := clock.CheckServerDrift(c.sysClock.WallNowMs(), pingResp.ServerTimeMs, clock.DefaultThresholdMs); drifted {
 		if err := c.store.AppendTelemetry(
@@ -239,7 +299,8 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 	if err != nil {
 		return err
 	}
-	if err := c.client.UploadReport(ctx, batch, repSeq, signer); err != nil {
+	repResp, err := c.client.UploadReport(ctx, batch, repSeq, signer)
+	if err != nil {
 		var httpErr *syncclient.HTTPError
 		if errors.As(err, &httpErr) &&
 			(httpErr.StatusCode == http.StatusConflict ||
@@ -262,6 +323,9 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 			)
 		}
 		return err
+	}
+	if repResp.ReportIntervalMinutes > 0 {
+		c.applyServerReportInterval(ctx, user.DeviceID, repResp.ReportIntervalMinutes)
 	}
 	if maxRowID == 0 {
 		return nil

@@ -83,6 +83,8 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		ClientCertPEM: cfg.ClientCertPEM,
 		ClientKeyPEM:  cfg.ClientKeyPEM,
 		CustomCAPEM:   cfg.CustomCAPEM,
+		AppVersion:    version.String(),
+		Platform:      "windows",
 	})
 	if err != nil {
 		log.Printf("PhoneMonService failed to initialize mTLS client: %v", err)
@@ -158,23 +160,71 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 
 	allowedSIDs := make(map[string]bool, len(cfg.MonitoredUsers))
 	syncInFlight := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
+	syncPending := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
 	for _, u := range cfg.MonitoredUsers {
 		allowedSIDs[u.AccountID] = true
 		syncInFlight[u.DeviceID] = &atomic.Bool{}
+		syncPending[u.DeviceID] = &atomic.Bool{}
 	}
+
+	var lastReportMu sync.Mutex
+	lastReportAt := make(map[string]time.Time, len(cfg.MonitoredUsers))
+	nowStart := time.Now()
+	for _, u := range cfg.MonitoredUsers {
+		lastReportAt[u.DeviceID] = nowStart
+	}
+	markReportedNow := func(deviceID string) {
+		lastReportMu.Lock()
+		lastReportAt[deviceID] = time.Now()
+		lastReportMu.Unlock()
+	}
+
+	intervalWakeCh := make(chan struct{}, 1)
+	coord.SetIntervalChangedHook(func(deviceID string, minutes int) {
+		log.Printf("PhoneMonService updated report interval for %s to %d min from server", deviceID, minutes)
+		select {
+		case intervalWakeCh <- struct{}{}:
+		default:
+		}
+	})
 
 	triggerAsyncSync := func(u config.MonitoredUser, reason string) {
 		inFlight := syncInFlight[u.DeviceID]
-		if inFlight == nil || !inFlight.CompareAndSwap(false, true) {
+		pending := syncPending[u.DeviceID]
+		if inFlight == nil || pending == nil {
+			return
+		}
+		pending.Store(true)
+		if !inFlight.CompareAndSwap(false, true) {
 			return
 		}
 		go func() {
 			defer inFlight.Store(false)
-			syncCtx, syncCancel := context.WithTimeout(ctx, 45*time.Second)
-			defer syncCancel()
-			if err := coord.SyncUser(syncCtx, u); err != nil && ctx.Err() == nil {
-				log.Printf("PhoneMonService %s sync %s failed: %v", reason, u.DeviceID, err)
+			for pending.Swap(false) {
+				syncCtx, syncCancel := context.WithTimeout(ctx, 45*time.Second)
+				syncErr := coord.SyncUser(syncCtx, u)
+				syncCancel()
+				if syncErr != nil && ctx.Err() == nil {
+					log.Printf("PhoneMonService %s sync %s failed: %v", reason, u.DeviceID, syncErr)
+				}
+				if ctx.Err() != nil {
+					return
+				}
 			}
+		}()
+	}
+
+	triggerLifecycleReport := func(u config.MonitoredUser, source string) {
+		go func() {
+			evCtx, evCancel := context.WithTimeout(ctx, 15*time.Second)
+			defer evCancel()
+			alerts := sup.DrainAlerts(u.DeviceID)
+			if err := coord.FlushAndRecord(evCtx, u, source, healthForUser(u.AccountID), alerts); err != nil && ctx.Err() == nil {
+				log.Printf("PhoneMonService %s flush %s failed: %v", source, u.DeviceID, err)
+				return
+			}
+			markReportedNow(u.DeviceID)
+			triggerAsyncSync(u, source)
 		}()
 	}
 
@@ -188,7 +238,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		sessionStateMu.Unlock()
 		return active
 	}
-	reconcileActiveSessions := func(nowMs int64) {
+	reconcileActiveSessions := func(nowMs int64, notifyLogin bool) {
 		sessIDs, ok := enumerateActiveSessions()
 		if !ok {
 			return
@@ -232,11 +282,14 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				eng.SetScreenActive(d.user.AccountID, true, nowMs)
 			}
 			sup.StartSession(ctx, d.sessionID, d.user.AccountID, d.user.DeviceID)
+			if notifyLogin && newlyActive[d.user.AccountID] {
+				triggerLifecycleReport(d.user, "user_login")
+			}
 		}
 	}
 
 	startMs := clk.WallNowMs()
-	reconcileActiveSessions(startMs)
+	reconcileActiveSessions(startMs, false)
 
 	// Run a boot clock check for each allowlisted user to detect backward BIOS clock edits.
 	for _, u := range cfg.MonitoredUsers {
@@ -246,8 +299,8 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		triggerAsyncSync(u, "boot")
 	}
 
-	reportTicker := time.NewTicker(time.Duration(cfg.ReportIntervalMinutes) * time.Minute)
-	defer reportTicker.Stop()
+	scheduleTicker := time.NewTicker(10 * time.Second)
+	defer scheduleTicker.Stop()
 
 	auditTicker := time.NewTicker(30 * time.Second)
 	defer auditTicker.Stop()
@@ -255,6 +308,40 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	var last4616RecordID uint64
 	var auditRunning atomic.Bool
 	var reportRunning atomic.Bool
+
+	runDueReports := func() {
+		if !reportRunning.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer reportRunning.Store(false)
+			now := time.Now()
+			reportCtx, reportCancel := context.WithTimeout(ctx, 2*time.Minute)
+			defer reportCancel()
+			for _, u := range cfg.MonitoredUsers {
+				if !isSessionActive(u.AccountID) {
+					// Skip periodic heartbeats while the user stays logged out.
+					continue
+				}
+				interval := time.Duration(coord.EffectiveReportInterval(u.DeviceID)) * time.Minute
+				lastReportMu.Lock()
+				due := now.Sub(lastReportAt[u.DeviceID]) >= interval
+				if due {
+					lastReportAt[u.DeviceID] = now
+				}
+				lastReportMu.Unlock()
+				if !due {
+					continue
+				}
+				alerts := sup.DrainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(reportCtx, u, "periodic", healthForUser(u.AccountID), alerts); err != nil {
+					log.Printf("PhoneMonService flush %s failed: %v", u.DeviceID, err)
+					continue
+				}
+				triggerAsyncSync(u, "periodic")
+			}
+		}()
+	}
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
 
@@ -265,7 +352,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				go func() {
 					defer auditRunning.Store(false)
 					nowMs := clk.WallNowMs()
-					reconcileActiveSessions(nowMs)
+					reconcileActiveSessions(nowMs, true)
 					netSnap := netwatch.Poll()
 					for _, u := range cfg.MonitoredUsers {
 						if !isSessionActive(u.AccountID) {
@@ -296,36 +383,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 			changes <- svc.Status{State: svc.StopPending}
 			return false, 1
 
-		case <-reportTicker.C:
-			if reportRunning.CompareAndSwap(false, true) {
-				go func() {
-					defer reportRunning.Store(false)
-					reportCtx, reportCancel := context.WithTimeout(ctx, 2*time.Minute)
-					defer reportCancel()
-					for _, u := range cfg.MonitoredUsers {
-						if !isSessionActive(u.AccountID) {
-							// Skip periodic heartbeats while the user stays logged out.
-							continue
-						}
-						alerts := sup.DrainAlerts(u.DeviceID)
-						if err := coord.FlushAndRecord(reportCtx, u, "periodic", healthForUser(u.AccountID), alerts); err != nil {
-							log.Printf("PhoneMonService flush %s failed: %v", u.DeviceID, err)
-							continue
-						}
-						inFlight := syncInFlight[u.DeviceID]
-						if inFlight == nil || !inFlight.CompareAndSwap(false, true) {
-							continue
-						}
-						syncCtx, syncCancel := context.WithTimeout(reportCtx, 45*time.Second)
-						syncErr := coord.SyncUser(syncCtx, u)
-						syncCancel()
-						inFlight.Store(false)
-						if syncErr != nil && ctx.Err() == nil {
-							log.Printf("PhoneMonService sync %s failed: %v", u.DeviceID, syncErr)
-						}
-					}
-				}()
-			}
+		case <-scheduleTicker.C:
+			runDueReports()
+
+		case <-intervalWakeCh:
+			runDueReports()
 
 		case c := <-r:
 			switch c.Cmd {
@@ -354,19 +416,12 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					}
 					sleepCancel()
 				case 18:
-					go func() {
-						wakeCtx, wakeCancel := context.WithTimeout(ctx, 15*time.Second)
-						defer wakeCancel()
-						for _, u := range cfg.MonitoredUsers {
-							if err := coord.FlushAndRecord(wakeCtx, u, "wake", healthForUser(u.AccountID), nil); err != nil {
-								log.Printf("PhoneMonService wake heartbeat %s failed: %v", u.DeviceID, err)
-							}
-							triggerAsyncSync(u, "wake")
-						}
-					}()
+					for _, u := range cfg.MonitoredUsers {
+						triggerLifecycleReport(u, "wake")
+					}
 				}
 			case svc.SessionChange:
-				handleSessionChange(ctx, c, cfg, eng, coord, clk, sup, healthForUser, &sessionStateMu, activeSessions, sessionToAccount, triggerAsyncSync)
+				handleSessionChange(ctx, c, cfg, eng, coord, clk, sup, healthForUser, &sessionStateMu, activeSessions, sessionToAccount, triggerLifecycleReport)
 			}
 		}
 	}
@@ -384,7 +439,7 @@ func handleSessionChange(
 	sessionStateMu *sync.Mutex,
 	activeSessions map[string]bool,
 	sessionToAccount map[uint32]string,
-	triggerAsyncSync func(u config.MonitoredUser, reason string),
+	triggerLifecycleReport func(u config.MonitoredUser, source string),
 ) {
 	sessionID, ok := extractSessionID(c.EventData)
 	if !ok {
@@ -421,17 +476,26 @@ func handleSessionChange(
 	}
 
 	switch c.EventType {
-	case wtsSessionLogon, wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
+	case wtsSessionLogon:
 		sessionStateMu.Lock()
 		activeSessions[accountID] = true
 		sessionStateMu.Unlock()
 		sup.SetSessionLocked(accountID, false)
 		eng.SetScreenActive(accountID, true, nowMs)
 		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
-		triggerAsyncSync(u, "session_active")
+		triggerLifecycleReport(u, "user_login")
+	case wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
+		sessionStateMu.Lock()
+		activeSessions[accountID] = true
+		sessionStateMu.Unlock()
+		sup.SetSessionLocked(accountID, false)
+		eng.SetScreenActive(accountID, true, nowMs)
+		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
+		triggerLifecycleReport(u, "unlock")
 	case wtsSessionLock, wtsConsoleDisconnect, wtsRemoteDisconnect:
 		sup.SetSessionLocked(accountID, true)
 		eng.SetScreenActive(accountID, false, nowMs)
+		triggerLifecycleReport(u, "lock")
 	case wtsSessionLogoff:
 		sup.StopSession(sessionID)
 		sessionStateMu.Lock()

@@ -29,12 +29,13 @@ func (f *fakeClock) BootNowMs() int64 { return f.bootMs }
 func (f *fakeClock) BootID() string   { return f.bootID }
 
 type fakeTransport struct {
-	pingResp  wire.PingResponse
-	pingErr   error
-	uploadErr error
-	lastBatch wire.ReportBatch
-	uploadCnt int
-	pingCnt   int
+	pingResp   wire.PingResponse
+	pingErr    error
+	uploadResp wire.ReportResponse
+	uploadErr  error
+	lastBatch  wire.ReportBatch
+	uploadCnt  int
+	pingCnt    int
 }
 
 func (f *fakeTransport) Ping(_ context.Context, _ string, _ uint64, _ crypto.Signer) (wire.PingResponse, error) {
@@ -42,10 +43,10 @@ func (f *fakeTransport) Ping(_ context.Context, _ string, _ uint64, _ crypto.Sig
 	return f.pingResp, f.pingErr
 }
 
-func (f *fakeTransport) UploadReport(_ context.Context, batch wire.ReportBatch, _ uint64, _ crypto.Signer) error {
+func (f *fakeTransport) UploadReport(_ context.Context, batch wire.ReportBatch, _ uint64, _ crypto.Signer) (wire.ReportResponse, error) {
 	f.uploadCnt++
 	f.lastBatch = batch
-	return f.uploadErr
+	return f.uploadResp, f.uploadErr
 }
 
 func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
@@ -244,5 +245,85 @@ func TestSyncUserUploadsSealViolationWhenPendingEmpty(t *testing.T) {
 	}
 	if !slices.Contains(tr.lastBatch.IntegrityAlerts, "db_integrity_seal_mismatch") {
 		t.Fatalf("expected db_integrity_seal_mismatch alert, got %v", tr.lastBatch.IntegrityAlerts)
+	}
+}
+
+func TestCoordinatorAdoptsServerReportInterval(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	cfg := config.Config{
+		ReportIntervalMinutes: 15,
+		MonitoredUsers:        []config.MonitoredUser{user},
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	tr := &fakeTransport{
+		pingResp:   wire.PingResponse{Status: "ok", ServerTimeMs: clk.wallMs, PairedVerified: true},
+		uploadResp: wire.ReportResponse{Status: "accepted", ReportIntervalMinutes: 1},
+	}
+	coord := New(cfg, PlatformInfo{AppVersion: "2026.12.24_1400", Platform: "linux"}, clk, eng, st, tr, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+	var hookDev string
+	var hookMin int
+	coord.SetIntervalChangedHook(func(deviceID string, minutes int) {
+		hookDev = deviceID
+		hookMin = minutes
+	})
+
+	if got := coord.EffectiveReportInterval(user.DeviceID); got != 15 {
+		t.Fatalf("initial EffectiveReportInterval = %d, want 15", got)
+	}
+	if err := coord.FlushAndRecord(ctx, user, "boot", HealthStatus{SessionMonitorOK: true}, nil); err != nil {
+		t.Fatalf("FlushAndRecord: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser: %v", err)
+	}
+	if got := coord.EffectiveReportInterval(user.DeviceID); got != 1 {
+		t.Fatalf("updated EffectiveReportInterval = %d, want 1", got)
+	}
+	if hookDev != user.DeviceID || hookMin != 1 {
+		t.Fatalf("hook got (%q, %d), want (%q, 1)", hookDev, hookMin, user.DeviceID)
+	}
+
+	// Subsequent heartbeats report the updated interval, and a restarted Coordinator loads it from store.
+	clk.wallMs += 60_000
+	clk.bootMs += 60_000
+	tr.pingResp.ServerTimeMs = clk.wallMs
+	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{SessionMonitorOK: true}, nil); err != nil {
+		t.Fatalf("FlushAndRecord 2: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser 2: %v", err)
+	}
+	if len(tr.lastBatch.Heartbeats) == 0 || tr.lastBatch.Heartbeats[0].ReportIntervalMinutes != 1 {
+		t.Fatalf("expected heartbeat with interval 1, got %+v", tr.lastBatch.Heartbeats)
+	}
+
+	coord2 := New(cfg, PlatformInfo{AppVersion: "2026.12.24_1400", Platform: "linux"}, clk, eng, st, tr, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+	if got := coord2.EffectiveReportInterval(user.DeviceID); got != 1 {
+		t.Fatalf("restarted Coordinator EffectiveReportInterval = %d, want 1", got)
 	}
 }

@@ -1893,3 +1893,85 @@ func TestResolveDeviceByCertCNAmbiguous(t *testing.T) {
 		t.Fatalf("ResolveDeviceByCertCN ambiguous: got %v, want ErrAmbiguousDevice", err)
 	}
 }
+
+func TestDeviceReportIntervalAndMetadataPersistence(t *testing.T) {
+	store, err := OpenSQLite(filepath.Join(t.TempDir(), "device_settings.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	if err := store.SetDeviceReportInterval(ctx, "missing", 5); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("SetDeviceReportInterval missing = %v, want ErrNotFound", err)
+	}
+	if _, err := store.GetDeviceReportInterval(ctx, "missing"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("GetDeviceReportInterval missing = %v, want ErrNotFound", err)
+	}
+
+	b := sampleBatch("linux-1", "batch-linux-1", base)
+	b.Heartbeat = &model.Heartbeat{
+		TimestampMs:           base + 1000,
+		UsageAccessGranted:    true,
+		AppVersion:            "2026.12.24_1200-abc1234",
+		ReportIntervalMinutes: 1,
+		Platform:              "linux",
+		DeviceClass:           "desktop",
+		Source:                "boot",
+	}
+	if _, err := store.SaveBatch(ctx, b, "cn-linux", base+2000); err != nil {
+		t.Fatalf("SaveBatch: %v", err)
+	}
+
+	plat, cls, err := store.GetDevicePlatform(ctx, "linux-1")
+	if err != nil || plat != "linux" || cls != "desktop" {
+		t.Fatalf("GetDevicePlatform = (%q, %q, %v), want (linux, desktop, nil)", plat, cls, err)
+	}
+
+	if err := store.SetDeviceReportInterval(ctx, "linux-1", 2); err != nil {
+		t.Fatalf("SetDeviceReportInterval: %v", err)
+	}
+	gotInterval, err := store.GetDeviceReportInterval(ctx, "linux-1")
+	if err != nil || gotInterval != 2 {
+		t.Fatalf("GetDeviceReportInterval = (%d, %v), want (2, nil)", gotInterval, err)
+	}
+
+	devs, err := store.ListDevices(ctx)
+	if err != nil || len(devs) != 1 {
+		t.Fatalf("ListDevices = (%+v, %v), want 1 device", devs, err)
+	}
+	if devs[0].AppVersion != "2026.12.24_1200-abc1234" || devs[0].Platform != "linux" || devs[0].DeviceClass != "desktop" || devs[0].ReportIntervalMinutes != 2 {
+		t.Fatalf("unexpected device summary: %+v", devs[0])
+	}
+
+	if err := store.UpdateDeviceMetadata(ctx, "linux-1", "2026.12.24_1500-def5678", "", ""); err != nil {
+		t.Fatalf("UpdateDeviceMetadata: %v", err)
+	}
+	// Latest heartbeat still has older version; a newer heartbeat updates it.
+	b2 := sampleBatch("linux-1", "batch-linux-2", base+300000)
+	b2.AppSessions = nil
+	b2.PipSessions = nil
+	b2.MediaSessions = nil
+	b2.Heartbeat = &model.Heartbeat{
+		TimestampMs:           base + 301000,
+		UsageAccessGranted:    true,
+		AppVersion:            "2026.12.24_1500-def5678",
+		ReportIntervalMinutes: 2,
+		Platform:              "linux",
+		DeviceClass:           "desktop",
+		Source:                "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, b2, "cn-linux", base+302000); err != nil {
+		t.Fatalf("SaveBatch b2: %v", err)
+	}
+	devs, err = store.ListDevices(ctx)
+	if err != nil || len(devs) != 1 || devs[0].AppVersion != "2026.12.24_1500-def5678" {
+		t.Fatalf("ListDevices after version update = %+v err=%v", devs, err)
+	}
+}

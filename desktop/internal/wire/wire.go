@@ -87,6 +87,9 @@ type PairRequest struct {
 	HardwareBacked      bool     `json:"hardware_backed"`
 	TimestampMs         int64    `json:"timestamp_ms"`
 	SignatureB64        string   `json:"signature_b64"`
+	AppVersion          string   `json:"app_version,omitempty"`
+	Platform            string   `json:"platform,omitempty"`
+	DeviceClass         string   `json:"device_class,omitempty"`
 }
 
 // PairResponse carries server pairing confirmation and cursor state.
@@ -96,6 +99,7 @@ type PairResponse struct {
 	HardwareBacked        bool   `json:"hardware_backed"`
 	UnlockPublicKeySPKI64 string `json:"unlock_public_key_spki_b64"`
 	LastReportedPointMs   int64  `json:"last_reported_point_ms"`
+	ReportIntervalMinutes int    `json:"report_interval_minutes,omitempty"`
 }
 
 // PingResponse carries server time and clock-drift status from GET /ingest/v1/ping.
@@ -106,4 +110,13 @@ type PingResponse struct {
 	PairedVerified        bool   `json:"paired_verified"`
 	ClockDriftDetected    bool   `json:"clock_drift_detected"`
 	UnlockPublicKeySPKI64 string `json:"unlock_public_key_spki_b64,omitempty"`
+	ReportIntervalMinutes int    `json:"report_interval_minutes,omitempty"`
+}
+
+// ReportResponse carries server acknowledgement and optional settings from POST /ingest/v1/report.
+type ReportResponse struct {
+	Status                string `json:"status"`
+	BatchID               string `json:"batch_id,omitempty"`
+	UnlockPublicKeySPKI64 string `json:"unlock_public_key_spki_b64,omitempty"`
+	ReportIntervalMinutes int    `json:"report_interval_minutes,omitempty"`
 }

@@ -82,6 +82,133 @@ test("classifyReportFreshness handles missing, future, and exact threshold bound
 	assert.equal(H.classifyReportFreshness(now - 35 * min - 1, 30, now), "stale");
 	assert.equal(H.classifyReportFreshness(now - 125 * min, 30, now), "stale");
 	assert.equal(H.classifyReportFreshness(now - 125 * min - 1, 30, now), "warn");
+
+	// Sub-15m intervals: 5-minute Android (stale > 10m, warn > 25m) and 1-minute desktop (stale > 6m, warn > 9m).
+	assert.equal(H.classifyReportFreshness(now - 10 * min, 5, now), "ok");
+	assert.equal(H.classifyReportFreshness(now - 10 * min - 1, 5, now), "stale");
+	assert.equal(H.classifyReportFreshness(now - 25 * min, 5, now), "stale");
+	assert.equal(H.classifyReportFreshness(now - 25 * min - 1, 5, now), "warn");
+
+	assert.equal(H.classifyReportFreshness(now - 6 * min, 1, now), "ok");
+	assert.equal(H.classifyReportFreshness(now - 6 * min - 1, 1, now), "stale");
+	assert.equal(H.classifyReportFreshness(now - 9 * min, 1, now), "stale");
+	assert.equal(H.classifyReportFreshness(now - 9 * min - 1, 1, now), "warn");
+});
+
+test("minReportIntervalForDevice and resolveDeviceVersion handle desktop and mobile devices", () => {
+	assert.equal(H.minReportIntervalForDevice({ platform: "linux" }), 1);
+	assert.equal(H.minReportIntervalForDevice({ platform: "windows" }), 1);
+	assert.equal(H.minReportIntervalForDevice({ device_class: "desktop" }), 1);
+	assert.equal(
+		H.minReportIntervalForDevice({ latest_heartbeat: { platform: "windows" } }),
+		1,
+	);
+	assert.equal(H.minReportIntervalForDevice({ platform: "android" }), 5);
+	assert.equal(H.minReportIntervalForDevice({}), 5);
+
+	assert.equal(
+		H.resolveDeviceVersion({
+			app_version: "2026.12.24_1400-abc1234",
+			latest_heartbeat: { app_version: "2026.12.20_0900-old0000" },
+		}),
+		"2026.12.24_1400-abc1234",
+	);
+	assert.equal(
+		H.resolveDeviceVersion({
+			latest_heartbeat: { app_version: "2026.12.24_1400-abc1234" },
+		}),
+		"2026.12.24_1400-abc1234",
+	);
+	assert.equal(H.resolveDeviceVersion({}), "");
+});
+
+test("classifyDeviceVersion compares timestamped, commit-hashed, legacy, and semver versions", () => {
+	const cases = [
+		["", "2026.12.24_1400-abc1234", "unknown"],
+		["2026.12.24_1400-abc1234", "", "unknown"],
+		["2026.12.24_1400-abc1234", "2026.12.24_1400-abc1234", "current"],
+		["2026.12.20_0900-1111111", "2026.12.24_1400-2222222", "behind"],
+		["2026.12.24_1359", "2026.12.24_1400", "behind"],
+		["2026.12.24_1405-2222222", "2026.12.24_1400-1111111", "current"],
+		// Same commit hash built minutes apart counts as current.
+		["2026.12.24_1400-abc1234", "2026.12.24_1402-abc1234", "current"],
+		["2026.12.24_1400-ABC1234", "2026.12.24_1402-abc1234", "current"],
+		// Same minute with a different commit hash counts as behind.
+		["2026.12.24_1400-1111111", "2026.12.24_1400-2222222", "behind"],
+		["2026.12.24_1400-1111111", "2026.12.24_1400", "current"],
+		// Legacy semver device vs timestamped server.
+		["1.0.0", "2026.12.24_1400-abc1234", "behind"],
+		["0.2.0-linux", "2026.12.24_1400-abc1234", "behind"],
+		["2026.12.24_1400-abc1234", "1.0.0", "current"],
+		// Semver fallback.
+		["1.0.0", "1.2.0", "behind"],
+		["1.2.0", "1.2.0", "current"],
+		["1.3.0", "1.2.0", "current"],
+		// Leading v prefix tolerated.
+		["v2026.12.20_0900-1111111", "v2026.12.24_1400-2222222", "behind"],
+		// Unordered opaque strings.
+		["custom-a", "custom-b", "unknown"],
+		["custom-a", "custom-a", "current"],
+	];
+	for (const [devVer, srvVer, want] of cases) {
+		assert.equal(
+			H.classifyDeviceVersion(devVer, srvVer),
+			want,
+			`classifyDeviceVersion(${JSON.stringify(devVer)}, ${JSON.stringify(srvVer)})`,
+		);
+	}
+});
+
+test("buildCombinedHealthRollup flags devices behind server version as yellow stale issues", () => {
+	const now = 1_700_000_000_000;
+	const min = 60_000;
+	const healthyHb = {
+		report_interval_minutes: 15,
+		usage_access_granted: true,
+		notification_access_granted: true,
+		accessibility_enabled: true,
+		battery_opt_ignored: true,
+	};
+	const rollup = H.buildCombinedHealthRollup(
+		[
+			{
+				device_id: "dev-old",
+				device_label: "Old Phone",
+				last_seen_ms: now - 2 * min,
+				paired: true,
+				app_version: "2026.12.20_0900-1111111",
+				latest_heartbeat: {
+					...healthyHb,
+					app_version: "2026.12.20_0900-1111111",
+				},
+			},
+			{
+				device_id: "dev-current",
+				device_label: "Current Linux",
+				last_seen_ms: now - 1 * min,
+				paired: true,
+				app_version: "2026.12.24_1400-abc1234",
+				latest_heartbeat: {
+					...healthyHb,
+					device_class: "desktop",
+					platform: "linux",
+					app_version: "2026.12.24_1400-abc1234",
+				},
+			},
+		],
+		now,
+		"2026.12.24_1402-abc1234",
+	);
+	assert.equal(rollup.totalDevices, 2);
+	assert.equal(rollup.healthyCount, 1);
+	assert.deepEqual(JSON.parse(JSON.stringify(rollup.issues)), [
+		{
+			device_id: "dev-old",
+			device_name: "Old Phone",
+			severity: "stale",
+			label: "version behind server",
+		},
+	]);
 });
 
 test("formatLastSeenText formats never, clock ahead, just now, and elapsed minutes", () => {

@@ -478,7 +478,7 @@
                     android:layout_width="match_parent"
                     android:layout_height="wrap_content"
                     android:layout_marginTop="8dp"
-                    android:hint="Report interval in minutes (15 to 1440)">
+                    android:hint="Report interval in minutes (5 to 1440)">
 
                     <com.google.android.material.textfield.TextInputEditText
                         android:id="@+id/editReportInterval"

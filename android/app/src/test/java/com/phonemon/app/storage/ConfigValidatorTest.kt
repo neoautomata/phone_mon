@@ -83,6 +83,8 @@ class ConfigValidatorTest {
     @Test
     fun validatesReportIntervalBoundaries() {
         val validCases = listOf(
+            "5" to "5",
+            " 5 " to "5",
             "15" to "15",
             " 15 " to "15",
             "30" to "30",
@@ -101,7 +103,7 @@ class ConfigValidatorTest {
             "-15",
             "0",
             "1",
-            "14",
+            "4",
             "1441",
             "99999",
             "15.5",
@@ -122,9 +124,10 @@ class ConfigValidatorTest {
                 ConfigValidator.validateReportIntervalMinutes(interval) is ConfigValidator.ValidationResult.Valid
         }
 
+        assertTrue(isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "5"))
         assertTrue(isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "15"))
         assertTrue(!isConfigReady("http://mon.example.com/ingest/v1", "alex-pixel", "15"))
         assertTrue(!isConfigReady("https://mon.example.com/ingest/v1", "", "15"))
-        assertTrue(!isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "10"))
+        assertTrue(!isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "4"))
     }
 }

@@ -15,6 +15,13 @@ func TestParsePairingURI(t *testing.T) {
 	if got.Token != "abc123" || got.DeviceID != "pc-linux-alex" || got.DeviceLabel != "Alex Laptop" || got.ReportIntervalMinutes != 30 {
 		t.Fatalf("unexpected pairing params: %+v", got)
 	}
+	gotMin, err := ParsePairingURI("phonemon://pair?token=abc123&interval=1")
+	if err != nil || gotMin.ReportIntervalMinutes != 1 {
+		t.Fatalf("ParsePairingURI interval=1: got (%+v, %v)", gotMin, err)
+	}
+	if _, err := ParsePairingURI("phonemon://pair?token=abc123&interval=0"); err == nil {
+		t.Fatalf("expected error for interval=0")
+	}
 	if _, err := ParsePairingURI("http://example.com"); err == nil {
 		t.Fatalf("expected error for non-phonemon scheme")
 	}

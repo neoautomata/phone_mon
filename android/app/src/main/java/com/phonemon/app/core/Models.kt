@@ -52,19 +52,30 @@ data class HeartbeatRecord(
     val androidSdk: Int,
     val deviceModel: String,
     val reportIntervalMinutes: Int = 15,
-    val source: String = "periodic"
+    val source: String = "periodic",
+    val deviceClass: String = "mobile",
+    val platform: String = "android",
+    val osVersion: String = ""
 ) {
-    fun toJsonObject(): JSONObject = JSONObject()
-        .put("timestamp_ms", timestampMs)
-        .put("usage_access_granted", usageAccessGranted)
-        .put("notification_access_granted", notificationAccessGranted)
-        .put("accessibility_enabled", accessibilityEnabled)
-        .put("battery_opt_ignored", batteryOptIgnored)
-        .put("app_version", appVersion)
-        .put("android_sdk", androidSdk)
-        .put("device_model", deviceModel)
-        .put("report_interval_minutes", reportIntervalMinutes)
-        .put("source", source)
+    fun toJsonObject(): JSONObject {
+        val obj = JSONObject()
+            .put("timestamp_ms", timestampMs)
+            .put("usage_access_granted", usageAccessGranted)
+            .put("notification_access_granted", notificationAccessGranted)
+            .put("accessibility_enabled", accessibilityEnabled)
+            .put("battery_opt_ignored", batteryOptIgnored)
+            .put("app_version", appVersion)
+            .put("android_sdk", androidSdk)
+            .put("device_model", deviceModel)
+            .put("report_interval_minutes", reportIntervalMinutes)
+            .put("source", source)
+            .put("device_class", deviceClass)
+            .put("platform", platform)
+        if (osVersion.isNotEmpty()) {
+            obj.put("os_version", osVersion)
+        }
+        return obj
+    }
 }
 
 data class ReportBatchPayload(

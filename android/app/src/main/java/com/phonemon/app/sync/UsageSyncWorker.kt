@@ -12,13 +12,18 @@ import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
 import androidx.work.Constraints
+import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
+import androidx.work.ExistingWorkPolicy
 import androidx.work.NetworkType
+import androidx.work.OneTimeWorkRequestBuilder
 import androidx.work.PeriodicWorkRequestBuilder
 import androidx.work.WorkManager
 import androidx.work.Worker
 import androidx.work.WorkerParameters
+import com.phonemon.app.BuildConfig
 import com.phonemon.app.PhoneMonApp
+import java.net.URLEncoder
 import com.phonemon.app.core.HeartbeatRecord
 import com.phonemon.app.core.ReportBatchPayload
 import com.phonemon.app.core.UsageEventParser
@@ -47,28 +52,152 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object SyncScheduler {
     private const val WORK_NAME = "phonemon_periodic_sync"
+    private const val WORK_NAME_FAST = "phonemon_fast_sync"
+    private const val WORK_NAME_IMMEDIATE = "phonemon_immediate_sync"
+    private const val WORKMANAGER_MIN_PERIODIC_MIN = 15L
 
-    fun ensureScheduled(context: Context) {
+    internal const val KEY_IS_WATCHDOG = "is_watchdog"
+    internal const val KEY_IS_FAST = "is_fast"
+    internal const val KEY_IMMEDIATE = "immediate"
+    internal const val KEY_RECORD_HEARTBEAT = "record_heartbeat"
+    internal const val KEY_SOURCE = "source"
+    internal val fastWorkerRunning = AtomicBoolean(false)
+
+    fun ensureScheduled(context: Context, forceReschedule: Boolean = false) {
         val config = AppConfig(context)
         val intervalMinutes = config.reportIntervalMinutes.toLong()
+        val wm = WorkManager.getInstance(context)
         // Omit the network constraint so the worker records local heartbeats and usage events offline.
         val constraints = Constraints.Builder()
             .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
             .build()
 
-        val req = PeriodicWorkRequestBuilder<UsageSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
-            .setConstraints(constraints)
-            .build()
+        if (intervalMinutes >= WORKMANAGER_MIN_PERIODIC_MIN) {
+            if (!fastWorkerRunning.get()) {
+                wm.cancelUniqueWork(WORK_NAME_FAST)
+            }
+            val req = PeriodicWorkRequestBuilder<UsageSyncWorker>(intervalMinutes, TimeUnit.MINUTES)
+                .setConstraints(constraints)
+                .setInputData(
+                    Data.Builder()
+                        .putBoolean(KEY_IS_WATCHDOG, false)
+                        .putBoolean(KEY_IS_FAST, false)
+                        .build()
+                )
+                .build()
+            wm.enqueueUniquePeriodicWork(
+                WORK_NAME,
+                ExistingPeriodicWorkPolicy.UPDATE,
+                req
+            )
+            return
+        }
 
-        WorkManager.getInstance(context).enqueueUniquePeriodicWork(
+        // WorkManager clamps PeriodicWorkRequest to 15 minutes, so run a 15-minute watchdog
+        // alongside a self-rescheduling unique OneTimeWorkRequest for 5 to 14 minute intervals.
+        val watchdog = PeriodicWorkRequestBuilder<UsageSyncWorker>(WORKMANAGER_MIN_PERIODIC_MIN, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setInputData(
+                Data.Builder()
+                    .putBoolean(KEY_IS_WATCHDOG, true)
+                    .putBoolean(KEY_IS_FAST, false)
+                    .build()
+            )
+            .build()
+        wm.enqueueUniquePeriodicWork(
             WORK_NAME,
             ExistingPeriodicWorkPolicy.UPDATE,
+            watchdog
+        )
+
+        if (fastWorkerRunning.get()) {
+            // The active fast worker schedules the next tick with the updated interval in its finally block.
+            return
+        }
+        val fastReq = OneTimeWorkRequestBuilder<UsageSyncWorker>()
+            .setInitialDelay(intervalMinutes, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setInputData(
+                Data.Builder()
+                    .putBoolean(KEY_IS_FAST, true)
+                    .build()
+            )
+            .build()
+        wm.enqueueUniqueWork(
+            WORK_NAME_FAST,
+            if (forceReschedule) ExistingWorkPolicy.REPLACE else ExistingWorkPolicy.KEEP,
+            fastReq
+        )
+    }
+
+    fun scheduleNextFastTick(context: Context, appendAfterCurrent: Boolean = false) {
+        val config = AppConfig(context)
+        val intervalMinutes = config.reportIntervalMinutes.toLong()
+        if (intervalMinutes >= WORKMANAGER_MIN_PERIODIC_MIN) {
+            if (!appendAfterCurrent) {
+                WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME_FAST)
+            }
+            return
+        }
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+            .build()
+        val fastReq = OneTimeWorkRequestBuilder<UsageSyncWorker>()
+            .setInitialDelay(intervalMinutes, TimeUnit.MINUTES)
+            .setConstraints(constraints)
+            .setInputData(
+                Data.Builder()
+                    .putBoolean(KEY_IS_FAST, true)
+                    .build()
+            )
+            .build()
+        val policy = if (appendAfterCurrent) {
+            ExistingWorkPolicy.APPEND_OR_REPLACE
+        } else {
+            ExistingWorkPolicy.REPLACE
+        }
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME_FAST,
+            policy,
+            fastReq
+        )
+    }
+
+    fun triggerImmediateSync(
+        context: Context,
+        recordHeartbeat: Boolean = true,
+        source: String = "sync"
+    ) {
+        val config = AppConfig(context)
+        if (!config.isPaired) return
+        if (ConfigValidator.validateIngestBaseUrl(config.ingestBaseUrl) !is ConfigValidator.ValidationResult.Valid) {
+            return
+        }
+        val netType = if (config.wifiOnly) NetworkType.UNMETERED else NetworkType.CONNECTED
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(netType)
+            .build()
+        val data = Data.Builder()
+            .putBoolean(KEY_IMMEDIATE, true)
+            .putBoolean(KEY_RECORD_HEARTBEAT, recordHeartbeat)
+            .putString(KEY_SOURCE, source)
+            .build()
+        val req = OneTimeWorkRequestBuilder<UsageSyncWorker>()
+            .setConstraints(constraints)
+            .setInputData(data)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME_IMMEDIATE,
+            ExistingWorkPolicy.REPLACE,
             req
         )
     }
 
     fun cancel(context: Context) {
-        WorkManager.getInstance(context).cancelUniqueWork(WORK_NAME)
+        val wm = WorkManager.getInstance(context)
+        wm.cancelUniqueWork(WORK_NAME)
+        wm.cancelUniqueWork(WORK_NAME_FAST)
+        wm.cancelUniqueWork(WORK_NAME_IMMEDIATE)
     }
 }
 
@@ -78,11 +207,50 @@ class UsageSyncWorker(
 ) : Worker(appContext, params) {
 
     override fun doWork(): Result {
-        val outcome = SyncRunner.runPeriodicTick(applicationContext)
-        return if (outcome.kind == SyncOutcomeKind.TRANSIENT_FAILURE) {
-            Result.retry()
-        } else {
-            Result.success()
+        if (inputData.getBoolean(SyncScheduler.KEY_IMMEDIATE, false)) {
+            val recordHeartbeat = inputData.getBoolean(SyncScheduler.KEY_RECORD_HEARTBEAT, true)
+            val source = inputData.getString(SyncScheduler.KEY_SOURCE) ?: "sync"
+            val outcome = SyncRunner.runImmediateLifecycleSync(applicationContext, recordHeartbeat, source)
+            return if (outcome.kind == SyncOutcomeKind.TRANSIENT_FAILURE) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        }
+
+        val config = AppConfig(applicationContext)
+        val intervalMinutes = config.reportIntervalMinutes
+        val isWatchdog = inputData.getBoolean(SyncScheduler.KEY_IS_WATCHDOG, false)
+        val isFast = inputData.getBoolean(SyncScheduler.KEY_IS_FAST, false)
+        if (isWatchdog && intervalMinutes < 15) {
+            val intervalMs = intervalMinutes.toLong() * 60_000L
+            val sinceLast = System.currentTimeMillis() - config.lastPeriodicTickMs
+            if (config.lastPeriodicTickMs > 0L && sinceLast in 0L until (intervalMs - 30_000L)) {
+                SyncScheduler.ensureScheduled(applicationContext, forceReschedule = false)
+                return Result.success()
+            }
+        }
+
+        if (isFast) {
+            SyncScheduler.fastWorkerRunning.set(true)
+        }
+        return try {
+            val outcome = SyncRunner.runPeriodicTick(applicationContext)
+            if (!isFast && outcome.kind == SyncOutcomeKind.TRANSIENT_FAILURE) {
+                Result.retry()
+            } else {
+                Result.success()
+            }
+        } finally {
+            if (isFast) {
+                SyncScheduler.fastWorkerRunning.set(false)
+            }
+            if (AppConfig(applicationContext).reportIntervalMinutes < 15) {
+                SyncScheduler.scheduleNextFastTick(
+                    applicationContext,
+                    appendAfterCurrent = isFast
+                )
+            }
         }
     }
 }
@@ -119,18 +287,25 @@ object SyncRunner {
         return hb
     }
 
+    internal fun resolveAppVersion(context: Context): String {
+        return try {
+            context.packageManager.getPackageInfo(context.packageName, 0).versionName
+                ?.takeIf { it.isNotBlank() }
+                ?: BuildConfig.VERSION_NAME
+        } catch (_: PackageManager.NameNotFoundException) {
+            BuildConfig.VERSION_NAME
+        }
+    }
+
     private fun buildHeartbeatRecord(
         context: Context,
         config: AppConfig,
         source: String,
         nowMs: Long
     ): HeartbeatRecord {
-        val appVersion = try {
-            context.packageManager.getPackageInfo(context.packageName, 0).versionName ?: "1.0.0"
-        } catch (_: PackageManager.NameNotFoundException) {
-            // Use the default version when PackageManager cannot find this package.
-            "1.0.0"
-        }
+        val appVersion = resolveAppVersion(context)
+        val release = Build.VERSION.RELEASE?.takeIf { it.isNotBlank() }
+        val osVersion = if (release != null) "Android $release" else "Android SDK ${Build.VERSION.SDK_INT}"
         return HeartbeatRecord(
             timestampMs = nowMs,
             usageAccessGranted = PermissionHelper.isUsageAccessGranted(context),
@@ -141,7 +316,10 @@ object SyncRunner {
             androidSdk = Build.VERSION.SDK_INT,
             deviceModel = Build.MODEL,
             reportIntervalMinutes = config.reportIntervalMinutes,
-            source = source
+            source = source,
+            deviceClass = "mobile",
+            platform = "android",
+            osVersion = osVersion
         )
     }
 
@@ -164,6 +342,7 @@ object SyncRunner {
         val nowMs = System.currentTimeMillis()
         try {
             collectLocalSnapshot(context, source = "periodic", nowMs = nowMs)
+            config.lastPeriodicTickMs = nowMs
         } catch (e: Exception) {
             val msg = SyncProtocol.truncateStatus("Local collection error: ${e.javaClass.simpleName}: ${e.message}")
             config.lastSyncStatus = msg
@@ -180,11 +359,55 @@ object SyncRunner {
         return syncOnce(context, recordHeartbeat = false)
     }
 
-    fun checkWallClockJump(context: Context, wallNowMs: Long = System.currentTimeMillis()) {
-        checkWallClockJump(context, AppConfig(context), wallNowMs)
+    fun runImmediateLifecycleSync(
+        context: Context,
+        recordHeartbeat: Boolean = true,
+        source: String = "sync"
+    ): Outcome {
+        val config = AppConfig(context)
+        val nowMs = System.currentTimeMillis()
+        if (recordHeartbeat) {
+            try {
+                collectLocalSnapshot(context, source = source, nowMs = nowMs)
+            } catch (e: Exception) {
+                val msg = SyncProtocol.truncateStatus("Local collection error: ${e.javaClass.simpleName}: ${e.message}")
+                config.lastSyncStatus = msg
+                return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+            }
+        }
+        if (!canUploadNow(context, config.wifiOnly)) {
+            val msg = "Saved lifecycle telemetry. Waiting for an allowed network."
+            config.lastSyncStatus = msg
+            return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
+        }
+        ping(context)
+        return syncOnce(context, recordHeartbeat = false)
     }
 
-    private fun checkWallClockJump(context: Context, config: AppConfig, wallNowMs: Long) {
+    fun reportShutdownBestEffort(context: Context) {
+        val config = AppConfig(context)
+        val nowMs = System.currentTimeMillis()
+        try {
+            collectLocalSnapshot(context, source = "shutdown", nowMs = nowMs)
+        } catch (_: Exception) {
+            // Best-effort collection during OS shutdown must not crash the broadcast receiver.
+            return
+        }
+        if (!config.isPaired || !canUploadNow(context, config.wifiOnly)) {
+            return
+        }
+        try {
+            syncOnce(context, recordHeartbeat = false, shortTimeout = true)
+        } catch (_: Exception) {
+            // Ignore shutdown upload errors because the OS may already tear down network interfaces.
+        }
+    }
+
+    fun checkWallClockJump(context: Context, wallNowMs: Long = System.currentTimeMillis()): Boolean {
+        return checkWallClockJump(context, AppConfig(context), wallNowMs)
+    }
+
+    private fun checkWallClockJump(context: Context, config: AppConfig, wallNowMs: Long): Boolean {
         synchronized(clockCheckLock) {
             val elapsedNowMs = SystemClock.elapsedRealtime()
             val bootCount = try {
@@ -199,11 +422,15 @@ object SyncRunner {
                 elapsedNowMs = elapsedNowMs,
                 bootCount = bootCount
             )
-            when (res) {
-                is ClockJumpDetector.CheckResult.Ok -> config.saveClockBaseline(res.nextBaseline)
+            return when (res) {
+                is ClockJumpDetector.CheckResult.Ok -> {
+                    config.saveClockBaseline(res.nextBaseline)
+                    false
+                }
                 is ClockJumpDetector.CheckResult.JumpDetected -> {
                     config.addPendingIntegrityAlert(res.reason)
                     config.saveClockBaseline(res.nextBaseline)
+                    true
                 }
             }
         }
@@ -326,6 +553,9 @@ object SyncRunner {
                 .put("hardware_backed", keyMaterial.hardwareBacked)
                 .put("timestamp_ms", nowMs)
                 .put("signature_b64", RequestSigner.encodeBase64(signature))
+                .put("app_version", resolveAppVersion(context))
+                .put("platform", "android")
+                .put("device_class", "mobile")
                 .toString()
 
             client = buildHttpClient(context)
@@ -358,6 +588,7 @@ object SyncRunner {
                         if (resealed && previousAlias != candidateAlias) {
                             deleteKeySafely(keyStore, previousAlias)
                         }
+                        maybeApplyServerReportInterval(context, config, body)
                         val hwLabel = if (keyMaterial.hardwareBacked) "Hardware Key" else "Software Key"
                         Outcome(
                             true,
@@ -407,8 +638,9 @@ object SyncRunner {
             val validDevice = ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid
             val phoneTimeMs = System.currentTimeMillis()
             checkWallClockJump(context, config, phoneTimeMs)
+            val encodedVersion = URLEncoder.encode(resolveAppVersion(context), "UTF-8")
             val pingUrl = if (validDevice) {
-                "$baseUrl/ping?device_id=$deviceId&phone_time_ms=$phoneTimeMs"
+                "$baseUrl/ping?device_id=$deviceId&phone_time_ms=$phoneTimeMs&app_version=$encodedVersion"
             } else {
                 "$baseUrl/ping?phone_time_ms=$phoneTimeMs"
             }
@@ -422,6 +654,7 @@ object SyncRunner {
                 val msg = if (snippet.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $snippet"
                 if (resp.isSuccessful) {
                     maybeCacheUnlockPublicKey(config, body)
+                    maybeApplyServerReportInterval(context, config, body)
                     Outcome(true, msg, SyncOutcomeKind.SUCCESS)
                 } else {
                     Outcome(false, msg, SyncProtocol.classifyHttpStatus(resp.code))
@@ -456,21 +689,29 @@ object SyncRunner {
         }
     }
 
-    fun syncOnce(context: Context, recordHeartbeat: Boolean = true): Outcome {
+    fun syncOnce(
+        context: Context,
+        recordHeartbeat: Boolean = true,
+        shortTimeout: Boolean = false
+    ): Outcome {
         if (!syncInProgress.compareAndSet(false, true)) {
             return Outcome(false, "Sync is already running.", SyncOutcomeKind.TRANSIENT_FAILURE)
         }
 
         return try {
             synchronized(networkLock) {
-                syncOnceLocked(context, recordHeartbeat)
+                syncOnceLocked(context, recordHeartbeat, shortTimeout)
             }
         } finally {
             syncInProgress.set(false)
         }
     }
 
-    private fun syncOnceLocked(context: Context, recordHeartbeat: Boolean): Outcome {
+    private fun syncOnceLocked(
+        context: Context,
+        recordHeartbeat: Boolean,
+        shortTimeout: Boolean
+    ): Outcome {
         var client: OkHttpClient? = null
         val config = AppConfig(context)
         return try {
@@ -496,7 +737,7 @@ object SyncRunner {
 
             val db = (context.applicationContext as PhoneMonApp).database
             db.verifyIntegrity()
-            client = buildHttpClient(context)
+            client = buildHttpClient(context, shortTimeout = shortTimeout)
             var totalApps = 0
             var totalPips = 0
             var totalMedia = 0
@@ -635,6 +876,7 @@ object SyncRunner {
                         }
                         if (fallbackEval.kind == SyncOutcomeKind.SUCCESS) {
                             maybeCacheUnlockPublicKey(config, fallbackBody)
+                            maybeApplyServerReportInterval(context, config, fallbackBody)
                             if (alertsToSend.isNotEmpty()) {
                                 config.clearPendingIntegrityAlerts(alertsToSend)
                             }
@@ -649,6 +891,7 @@ object SyncRunner {
                 }
 
                 maybeCacheUnlockPublicKey(config, responseBody)
+                maybeApplyServerReportInterval(context, config, responseBody)
                 if (pendingAlerts.isNotEmpty()) {
                     config.clearPendingIntegrityAlerts(pendingAlerts)
                 }
@@ -725,17 +968,41 @@ object SyncRunner {
             .header(RequestSigner.HEADER_SIGNATURE, RequestSigner.encodeBase64(sig))
     }
 
-    private fun buildHttpClient(context: Context): OkHttpClient {
+    private fun buildHttpClient(context: Context, shortTimeout: Boolean = false): OkHttpClient {
         val store = ClientCertStore(context)
         val snapshot = store.loadTlsSnapshot()
         return try {
-            MtlsSslContextBuilder.buildClient(
-                clientP12Bytes = snapshot.p12Bytes,
-                clientP12Password = snapshot.p12Password,
-                customCaPemBytes = snapshot.customCaBytes
-            )
+            if (shortTimeout) {
+                MtlsSslContextBuilder.buildClient(
+                    clientP12Bytes = snapshot.p12Bytes,
+                    clientP12Password = snapshot.p12Password,
+                    customCaPemBytes = snapshot.customCaBytes,
+                    connectTimeoutSec = 3,
+                    readTimeoutSec = 4,
+                    callTimeoutSec = 4
+                )
+            } else {
+                MtlsSslContextBuilder.buildClient(
+                    clientP12Bytes = snapshot.p12Bytes,
+                    clientP12Password = snapshot.p12Password,
+                    customCaPemBytes = snapshot.customCaBytes
+                )
+            }
         } finally {
             snapshot.clear()
+        }
+    }
+
+    private fun maybeApplyServerReportInterval(context: Context, config: AppConfig, rawBody: String) {
+        val serverInterval = SyncProtocol.parseServerReportIntervalMinutes(rawBody) ?: return
+        if (serverInterval == config.reportIntervalMinutes) {
+            return
+        }
+        try {
+            config.reportIntervalMinutes = serverInterval
+            SyncScheduler.ensureScheduled(context, forceReschedule = true)
+        } catch (_: Exception) {
+            // Keep existing schedule if persisting or rescheduling fails.
         }
     }
 

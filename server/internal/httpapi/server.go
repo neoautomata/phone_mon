@@ -92,6 +92,7 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc("/api/v1/devices/rename", requireStore(cfg.Store, handleRenameDevice(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/profile", requireStore(cfg.Store, handleAssignDeviceProfile(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/checkin-mode", requireStore(cfg.Store, handleSetDeviceCheckinMode(cfg.Store)))
+	mux.HandleFunc("/api/v1/devices/report-interval", requireStore(cfg.Store, handleSetDeviceReportInterval(cfg.Store)))
 	mux.HandleFunc("/api/v1/devices/pairing", requireStore(cfg.Store, handleRevokeDevicePairing(cfg.Store)))
 	mux.HandleFunc("/api/v1/pairing/start", requireStore(cfg.Store, handleStartPairing(cfg.Store, cfg.Now)))
 	mux.HandleFunc("/api/v1/unlock/start", requireStore(cfg.Store, handleStartUnlock(cfg.Store, cfg.Now)))
@@ -515,9 +516,19 @@ func handleIngestPing(
 			"clock_drift_detected": clockDriftDetected,
 		}
 		if pairedVerified && store != nil {
+			if appVer := strings.TrimSpace(r.URL.Query().Get("app_version")); appVer != "" && len(appVer) <= 256 {
+				if err := store.UpdateDeviceMetadata(r.Context(), deviceID, appVer, "", ""); err != nil && !errors.Is(err, storage.ErrNotFound) {
+					log.Printf("phonemon: update ping app_version failed for device=%s: %v", deviceID, err)
+				}
+			}
 			// Omit the optional unlock key on lookup failure because the ping already succeeded.
 			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
 				resp["unlock_public_key_spki_b64"] = unlockPubB64
+			}
+		}
+		if resolvedDeviceID != "" && store != nil {
+			if configuredInterval, err := store.GetDeviceReportInterval(r.Context(), resolvedDeviceID); err == nil && configuredInterval > 0 {
+				resp["report_interval_minutes"] = configuredInterval
 			}
 		}
 		writeJSON(w, http.StatusOK, resp)
@@ -810,12 +821,31 @@ func handleIngestPair(
 		req.DeviceID = strings.TrimSpace(req.DeviceID)
 		req.DeviceLabel = strings.TrimSpace(req.DeviceLabel)
 		req.PairingToken = strings.TrimSpace(req.PairingToken)
+		req.AppVersion = strings.TrimSpace(req.AppVersion)
+		req.Platform = strings.TrimSpace(req.Platform)
+		req.DeviceClass = strings.TrimSpace(req.DeviceClass)
 		if !model.ValidDeviceID(req.DeviceID) {
 			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
 			return
 		}
 		if len(req.DeviceLabel) > 128 {
 			writeJSONError(w, http.StatusBadRequest, "device_label must not exceed 128 characters")
+			return
+		}
+		if len(req.AppVersion) > 256 {
+			writeJSONError(w, http.StatusBadRequest, "app_version must not exceed 256 bytes")
+			return
+		}
+		switch req.Platform {
+		case "", "android", "linux", "windows":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "platform must be android, linux, or windows")
+			return
+		}
+		switch req.DeviceClass {
+		case "", "mobile", "desktop":
+		default:
+			writeJSONError(w, http.StatusBadRequest, "device_class must be mobile or desktop")
 			return
 		}
 		if req.PairingToken == "" {
@@ -900,19 +930,27 @@ func handleIngestPair(
 			return
 		}
 
+		if err := store.UpdateDeviceMetadata(r.Context(), req.DeviceID, req.AppVersion, req.Platform, req.DeviceClass); err != nil && !errors.Is(err, storage.ErrNotFound) {
+			log.Printf("phonemon: update paired device metadata failed for device=%s: %v", req.DeviceID, err)
+		}
+
 		lastReportedPointMs, err := store.GetDeviceLastReportedPoint(r.Context(), req.DeviceID)
 		if err != nil {
 			writeJSONError(w, http.StatusInternalServerError, "server failed to load device report cursor")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]any{
+		pairResp := map[string]any{
 			"status":                     "paired",
 			"device_id":                  req.DeviceID,
 			"key_fingerprint":            fingerprint,
 			"hardware_backed":            req.HardwareBacked,
 			"unlock_public_key_spki_b64": unlockPubB64,
 			"last_reported_point_ms":     lastReportedPointMs,
-		})
+		}
+		if configuredInterval, err := store.GetDeviceReportInterval(r.Context(), req.DeviceID); err == nil && configuredInterval > 0 {
+			pairResp["report_interval_minutes"] = configuredInterval
+		}
+		writeJSON(w, http.StatusOK, pairResp)
 	}
 }
 
@@ -1090,6 +1128,9 @@ func handleIngestReport(
 			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
 				resp["unlock_public_key_spki_b64"] = unlockPubB64
 			}
+		}
+		if configuredInterval, err := store.GetDeviceReportInterval(r.Context(), batch.DeviceID); err == nil && configuredInterval > 0 {
+			resp["report_interval_minutes"] = configuredInterval
 		}
 		writeJSON(w, http.StatusOK, resp)
 	}
@@ -1700,6 +1741,55 @@ func handleSetDeviceCheckinMode(store storage.Store) http.HandlerFunc {
 			"status":             "updated",
 			"device_id":          req.DeviceID,
 			"irregular_checkins": req.IrregularCheckins,
+		})
+	}
+}
+
+func handleSetDeviceReportInterval(store storage.Store) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			w.Header().Set("Allow", http.MethodPost)
+			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the POST method")
+			return
+		}
+		var req struct {
+			DeviceID              string `json:"device_id"`
+			ReportIntervalMinutes int    `json:"report_interval_minutes"`
+		}
+		if status, msg := decodeSingleJSON(w, r, maxControlBodyBytes, &req); status != 0 {
+			writeJSONError(w, status, msg)
+			return
+		}
+		req.DeviceID = strings.TrimSpace(req.DeviceID)
+		if !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
+			return
+		}
+		platform, deviceClass, err := store.GetDevicePlatform(r.Context(), req.DeviceID)
+		if err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "device does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load device platform")
+			return
+		}
+		if err := model.ValidateReportInterval(req.ReportIntervalMinutes, platform, deviceClass); err != nil {
+			writeJSONError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		if err := store.SetDeviceReportInterval(r.Context(), req.DeviceID, req.ReportIntervalMinutes); err != nil {
+			if errors.Is(err, storage.ErrNotFound) {
+				writeJSONError(w, http.StatusNotFound, "device does not exist")
+				return
+			}
+			writeJSONError(w, http.StatusInternalServerError, "server failed to update device report interval")
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]any{
+			"status":                  "updated",
+			"device_id":               req.DeviceID,
+			"report_interval_minutes": req.ReportIntervalMinutes,
 		})
 	}
 }

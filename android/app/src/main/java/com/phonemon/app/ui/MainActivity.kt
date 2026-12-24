@@ -155,7 +155,7 @@ class MainActivity : AppCompatActivity() {
         if (!persistFormSettings()) {
             return@registerForActivityResult
         }
-        SyncScheduler.ensureScheduled(this)
+        SyncScheduler.ensureScheduled(this, forceReschedule = true)
         startPairing(parsed.token)
     }
 
@@ -334,7 +334,7 @@ class MainActivity : AppCompatActivity() {
             if (!persistFormSettings()) {
                 return@setOnClickListener
             }
-            SyncScheduler.ensureScheduled(this)
+            SyncScheduler.ensureScheduled(this, forceReschedule = true)
             txtResult.text = "PhoneMon saved settings."
         }
 
@@ -1009,6 +1009,12 @@ class MainActivity : AppCompatActivity() {
                 txtStatusSummary.text = summaryText
                 txtCertStatus.text = certText
                 txtPairingStatus.text = pairText
+                if (isSettingsLocked()) {
+                    val configuredInterval = config.reportIntervalMinutes.toString()
+                    if (editReportInterval.text.toString() != configuredInterval) {
+                        editReportInterval.setText(configuredInterval)
+                    }
+                }
                 applyLockUiState()
             }
         }

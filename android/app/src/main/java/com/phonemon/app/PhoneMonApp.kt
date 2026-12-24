@@ -1,6 +1,7 @@
 package com.phonemon.app
 
 import android.app.Application
+import com.phonemon.app.service.NetworkSyncObserver
 import com.phonemon.app.storage.LocalDatabase
 import com.phonemon.app.sync.SyncScheduler
 import java.util.concurrent.Executors
@@ -18,5 +19,6 @@ class PhoneMonApp : Application() {
         }
         exec.shutdown()
         SyncScheduler.ensureScheduled(this)
+        NetworkSyncObserver.register(this)
     }
 }

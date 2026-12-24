@@ -87,6 +87,8 @@ class ModelsTest {
         assertTrue(hbJson.getBoolean("usage_access_granted"))
         assertFalse(hbJson.getBoolean("battery_opt_ignored"))
         assertEquals(35, hbJson.getInt("android_sdk"))
+        assertEquals("mobile", hbJson.getString("device_class"))
+        assertEquals("android", hbJson.getString("platform"))
     }
 
     @Test

@@ -139,7 +139,7 @@ func runPair(args []string) error {
 	certPEM := fs.String("cert-pem", "", "Path to client certificate PEM")
 	keyPEM := fs.String("key-pem", "", "Path to client private key PEM")
 	caPEM := fs.String("ca-pem", "", "Optional path to custom server CA PEM")
-	interval := fs.Int("interval", 15, "Report interval in minutes (15 to 1440)")
+	interval := fs.Int("interval", 15, "Report interval in minutes (1 to 1440)")
 	if err := fs.Parse(args); err != nil {
 		return usageError{msg: err.Error()}
 	}
@@ -164,7 +164,7 @@ func runPair(args []string) error {
 		if *deviceLabel == "" {
 			*deviceLabel = parsed.DeviceLabel
 		}
-		if parsed.ReportIntervalMinutes >= 15 {
+		if parsed.ReportIntervalMinutes >= config.MinReportIntervalMinutes {
 			*interval = parsed.ReportIntervalMinutes
 		}
 	}
@@ -197,6 +197,8 @@ func runPair(args []string) error {
 		ClientCertPEM: *certPEM,
 		ClientKeyPEM:  *keyPEM,
 		CustomCAPEM:   *caPEM,
+		AppVersion:    version.String(),
+		Platform:      "windows",
 	})
 	if err != nil {
 		return err
@@ -214,12 +216,16 @@ func runPair(args []string) error {
 		if !errors.Is(err, os.ErrNotExist) {
 			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
 		}
+		initialInterval := *interval
+		if resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
+			initialInterval = resp.ReportIntervalMinutes
+		}
 		cfg = config.Config{
 			IngestURL:             *ingestURL,
 			ClientCertPEM:         *certPEM,
 			ClientKeyPEM:          *keyPEM,
 			CustomCAPEM:           *caPEM,
-			ReportIntervalMinutes: *interval,
+			ReportIntervalMinutes: initialInterval,
 			StateDir:              *stateDir,
 		}
 	}

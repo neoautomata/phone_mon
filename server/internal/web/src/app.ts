@@ -19,6 +19,10 @@ interface DeviceSummary {
 	device_label: string;
 	profile_id?: string;
 	client_cert_cn?: string;
+	device_class?: string;
+	platform?: string;
+	app_version?: string;
+	report_interval_minutes?: number;
 	irregular_checkins?: boolean;
 	last_seen_ms: number;
 	paired: boolean;
@@ -247,6 +251,9 @@ const {
 	classifyReportFreshness,
 	formatLastSeenText,
 	isDesktopInactiveHeartbeat,
+	minReportIntervalForDevice,
+	resolveDeviceVersion,
+	classifyDeviceVersion,
 	buildCombinedHealthRollup,
 	isEmptyFutureBucket,
 	canStepForwardPeriod,
@@ -272,6 +279,7 @@ let devicesCache: DeviceSummary[] = [];
 let profilesCache: Profile[] = [];
 let tamperCache: TamperEvent[] = [];
 let tamperError = "";
+let serverVersionCache = "";
 let currentSelection: DashboardSelection | null = null;
 let healthDetailsExpanded = false;
 let directoryReqId = 0;
@@ -812,6 +820,40 @@ async function loadDirectory(): Promise<void> {
 	}
 }
 
+function formatVersionDisplay(ver: string): string {
+	return /^[vV]\d/.test(ver) ? ver : `v${ver}`;
+}
+
+function renderDeviceVersionBadgeHtml(
+	deviceVersion: string,
+	serverVersion: string,
+	compact: boolean,
+): string {
+	const ver = deviceVersion.trim();
+	if (!ver) return "";
+	const displayVer = formatVersionDisplay(ver);
+	const displaySrv = serverVersion ? formatVersionDisplay(serverVersion) : "";
+	const status = classifyDeviceVersion(ver, serverVersion);
+	if (status === "behind") {
+		const title = ` title="Device version ${escapeHtml(displayVer)} is behind server version ${escapeHtml(displaySrv)}"`;
+		if (compact) {
+			return `<span class="pill stale mono"${title}>${escapeHtml(displayVer)} · behind</span>`;
+		}
+		return `<span class="pill stale"${title}>Version: ${escapeHtml(displayVer)} (behind)</span>`;
+	}
+	if (status === "current") {
+		const title = ` title="Up to date with server version ${escapeHtml(displaySrv)}"`;
+		if (compact) {
+			return `<span class="pill ok mono"${title}>${escapeHtml(displayVer)}</span>`;
+		}
+		return `<span class="pill ok"${title}>Version: ${escapeHtml(displayVer)}</span>`;
+	}
+	if (compact) {
+		return `<span class="pill future mono">${escapeHtml(displayVer)}</span>`;
+	}
+	return `<span class="pill future">Version: ${escapeHtml(displayVer)}</span>`;
+}
+
 function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 	const hb = dev.latest_heartbeat;
 	const isDesktop =
@@ -848,6 +890,14 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 	} else {
 		html += '<span class="pill warn">Unpaired</span>';
 	}
+	const devVersion = resolveDeviceVersion(dev);
+	if (devVersion) {
+		html += renderDeviceVersionBadgeHtml(
+			devVersion,
+			serverVersionCache,
+			false,
+		);
+	}
 	if (hb) {
 		if (isDesktop) {
 			html += permPill(hb.usage_access_granted, "Session");
@@ -855,13 +905,13 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 			html += permPill(hb.accessibility_enabled, "Window Tracker");
 			html += permPill(hb.battery_opt_ignored, "Watchdog");
 			const osInfo = hb.os_version || hb.platform || "desktop";
-			html += `<span class="mono">${escapeHtml(hb.device_model)} (${escapeHtml(osInfo)}, v${escapeHtml(hb.app_version)})</span>`;
+			html += `<span class="mono">${escapeHtml(hb.device_model)} (${escapeHtml(osInfo)})</span>`;
 		} else {
 			html += permPill(hb.usage_access_granted, "Usage");
 			html += permPill(hb.notification_access_granted, "Notifications");
 			html += permPill(hb.accessibility_enabled, "Accessibility/PiP");
 			html += permPill(hb.battery_opt_ignored, "No Battery Opt");
-			html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk}, v${escapeHtml(hb.app_version)})</span>`;
+			html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk})</span>`;
 		}
 	}
 	return html;
@@ -878,7 +928,11 @@ function renderCombinedHealthBar(
 		if (na !== nb) return na < nb ? -1 : 1;
 		return a.device_id < b.device_id ? -1 : a.device_id > b.device_id ? 1 : 0;
 	});
-	const rollup = buildCombinedHealthRollup(sortedDevs);
+	const rollup = buildCombinedHealthRollup(
+		sortedDevs,
+		Date.now(),
+		serverVersionCache,
+	);
 
 	let summaryHtml = headerHtml;
 	if (rollup.issues.length === 0) {
@@ -1061,12 +1115,37 @@ function renderProfileManager(): void {
 	}
 	const table = document.createElement("table");
 	table.innerHTML =
-		"<thead><tr><th>Device</th><th>Profile</th><th>Check-ins</th></tr></thead>";
+		"<thead><tr><th>Device</th><th>Version</th><th>Profile</th><th>Report Interval</th><th>Check-ins</th></tr></thead>";
 	const tbody = document.createElement("tbody");
 	for (const d of devicesCache) {
 		const tr = document.createElement("tr");
 		const tdDev = document.createElement("td");
-		tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>`;
+		const platformRaw = (d.platform || d.latest_heartbeat?.platform || "").toLowerCase();
+		const platformBadge =
+			platformRaw === "android"
+				? "Android"
+				: platformRaw === "linux"
+					? "Linux"
+					: platformRaw === "windows"
+						? "Windows"
+						: "";
+		const badgeHtml = platformBadge
+			? ` <span class="pill future">${escapeHtml(platformBadge)}</span>`
+			: "";
+		tdDev.innerHTML = `${escapeHtml(d.device_label || d.device_id)} <span class="mono">(${escapeHtml(d.device_id)})</span>${badgeHtml}`;
+
+		const tdVer = document.createElement("td");
+		const ver = resolveDeviceVersion(d);
+		if (ver) {
+			tdVer.innerHTML = renderDeviceVersionBadgeHtml(
+				ver,
+				serverVersionCache,
+				true,
+			);
+		} else {
+			tdVer.innerHTML = '<span class="section-hint">—</span>';
+		}
+
 		const tdSel = document.createElement("td");
 		const sel = document.createElement("select");
 		sel.setAttribute("aria-label", `Profile for ${d.device_id}`);
@@ -1085,6 +1164,64 @@ function renderProfileManager(): void {
 			void assignDeviceProfile(d.device_id, sel.value);
 		});
 		tdSel.appendChild(sel);
+
+		const tdInterval = document.createElement("td");
+		const minInterval = minReportIntervalForDevice(d);
+		const configuredInterval =
+			d.report_interval_minutes && d.report_interval_minutes > 0
+				? d.report_interval_minutes
+				: d.latest_heartbeat?.report_interval_minutes &&
+					  d.latest_heartbeat.report_interval_minutes > 0
+					? d.latest_heartbeat.report_interval_minutes
+					: 15;
+		const ivControl = document.createElement("div");
+		ivControl.className = "interval-control";
+		const ivInput = document.createElement("input");
+		ivInput.type = "number";
+		ivInput.className = "interval-input";
+		ivInput.min = String(minInterval);
+		ivInput.max = "1440";
+		ivInput.step = "1";
+		ivInput.value = String(configuredInterval);
+		ivInput.setAttribute(
+			"aria-label",
+			`Report interval in minutes for ${d.device_id}`,
+		);
+		const ivUnit = document.createElement("span");
+		ivUnit.className = "interval-unit";
+		ivUnit.textContent = "min";
+		const ivSaveBtn = document.createElement("button");
+		ivSaveBtn.type = "button";
+		ivSaveBtn.className = "btn-interval-save";
+		ivSaveBtn.textContent = "Save";
+		const submitInterval = (): void => {
+			const parsed = parseInt(ivInput.value.trim(), 10);
+			void setDeviceReportInterval(d.device_id, parsed, minInterval);
+		};
+		ivSaveBtn.addEventListener("click", submitInterval);
+		ivInput.addEventListener("keydown", (ev: KeyboardEvent) => {
+			if (ev.key === "Enter") {
+				ev.preventDefault();
+				submitInterval();
+			}
+		});
+		ivControl.append(ivInput, ivUnit, ivSaveBtn);
+		tdInterval.appendChild(ivControl);
+
+		const reportedInterval = d.latest_heartbeat?.report_interval_minutes;
+		const ivMeta = document.createElement("div");
+		ivMeta.className = "interval-meta";
+		if (
+			d.report_interval_minutes &&
+			d.report_interval_minutes > 0 &&
+			reportedInterval &&
+			reportedInterval !== d.report_interval_minutes
+		) {
+			ivMeta.textContent = `Device at ${reportedInterval}m (updates on next sync)`;
+		} else {
+			ivMeta.textContent = `Min ${minInterval}m`;
+		}
+		tdInterval.appendChild(ivMeta);
 
 		const tdMode = document.createElement("td");
 		const modeSel = document.createElement("select");
@@ -1108,7 +1245,7 @@ function renderProfileManager(): void {
 		});
 		tdMode.appendChild(modeSel);
 
-		tr.append(tdDev, tdSel, tdMode);
+		tr.append(tdDev, tdVer, tdSel, tdInterval, tdMode);
 		tbody.appendChild(tr);
 	}
 	table.appendChild(tbody);
@@ -1245,7 +1382,7 @@ async function generatePairingToken(): Promise<void> {
 		? parseInt(pairIntervalInput.value, 10)
 		: 15;
 	const interval =
-		Number.isFinite(rawInterval) && rawInterval >= 15 && rawInterval <= 1440
+		Number.isFinite(rawInterval) && rawInterval >= 1 && rawInterval <= 1440
 			? rawInterval
 			: 15;
 	const wifiOnly = pairWifiOnlyInput
@@ -1634,6 +1771,46 @@ async function setDeviceIrregularCheckins(
 		await loadTimeline();
 	} catch {
 		showError("The dashboard failed to update check-in expectations.");
+	}
+}
+
+async function setDeviceReportInterval(
+	deviceId: string,
+	intervalMinutes: number,
+	minInterval: number,
+): Promise<void> {
+	if (
+		!Number.isInteger(intervalMinutes) ||
+		intervalMinutes < minInterval ||
+		intervalMinutes > 1440
+	) {
+		showError(
+			`Report interval must be between ${minInterval} and 1440 minutes.`,
+		);
+		return;
+	}
+	try {
+		const res = await fetch("/api/v1/devices/report-interval", {
+			method: "POST",
+			headers: { "Content-Type": "application/json" },
+			body: JSON.stringify({
+				device_id: deviceId,
+				report_interval_minutes: intervalMinutes,
+			}),
+		});
+		if (!res.ok) {
+			const errBody = await parseErrorBody(res);
+			showError(
+				errBody.error ||
+					`The dashboard failed to update the report interval (HTTP ${res.status}).`,
+			);
+			return;
+		}
+		syncErrorBanner();
+		await loadDirectory();
+		await loadTimeline();
+	} catch {
+		showError("The dashboard failed to update the report interval.");
 	}
 }
 
@@ -2502,14 +2679,14 @@ if (pairIntervalInput) {
 	const savedPairInterval = parseInt(readPref(PREF_PAIR_INTERVAL_MIN), 10);
 	if (
 		Number.isFinite(savedPairInterval) &&
-		savedPairInterval >= 15 &&
+		savedPairInterval >= 1 &&
 		savedPairInterval <= 1440
 	) {
 		pairIntervalInput.value = String(savedPairInterval);
 	}
 	pairIntervalInput.addEventListener("change", () => {
 		const val = parseInt(pairIntervalInput.value, 10);
-		if (Number.isFinite(val) && val >= 15 && val <= 1440) {
+		if (Number.isFinite(val) && val >= 1 && val <= 1440) {
 			writePref(PREF_PAIR_INTERVAL_MIN, String(val));
 		}
 	});
@@ -2784,14 +2961,18 @@ async function loadClientDownloads(): Promise<void> {
 }
 
 async function loadServerVersion(): Promise<void> {
-	if (!serverVersionEl) return;
 	try {
 		const res = await fetch("/api/v1/version");
 		if (!res.ok) return;
 		const data = (await res.json()) as { version?: string };
 		const ver = (data.version ?? "").trim();
 		if (ver) {
-			serverVersionEl.textContent = `v${ver}`;
+			serverVersionCache = ver;
+			if (serverVersionEl) {
+				serverVersionEl.textContent = formatVersionDisplay(ver);
+			}
+			renderHealthForSelection(currentSelection);
+			renderProfileManager();
 		}
 	} catch {
 		// Ignore version fetch errors so the dashboard stays usable.

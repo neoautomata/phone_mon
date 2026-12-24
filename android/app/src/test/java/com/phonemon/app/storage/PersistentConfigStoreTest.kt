@@ -83,7 +83,7 @@ class PersistentConfigStoreTest {
               "ingest_base_url": "  https://mon.example.com/ingest/v1///  ",
               "device_id": "  dev-1  ",
               "device_label": "  Pixel  ",
-              "report_interval_minutes": 5,
+              "report_interval_minutes": 2,
               "active_key_alias": "   ",
               "last_seq": -10,
               "db_integrity_seq": -3,

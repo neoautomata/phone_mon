@@ -76,6 +76,10 @@ type Store interface {
 	DeleteProfile(ctx context.Context, profileID string) error
 	AssignDeviceProfile(ctx context.Context, deviceID, profileID string) error
 	SetDeviceIrregularCheckins(ctx context.Context, deviceID string, irregular bool) error
+	SetDeviceReportInterval(ctx context.Context, deviceID string, intervalMinutes int) error
+	GetDeviceReportInterval(ctx context.Context, deviceID string) (int, error)
+	GetDevicePlatform(ctx context.Context, deviceID string) (platform, deviceClass string, err error)
+	UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string) error
 	QueryProfileSessions(ctx context.Context, profileID string, startMs, endMs int64) (
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
@@ -257,7 +261,11 @@ func initSchema(db *sql.DB) error {
 			client_cert_cn TEXT NOT NULL DEFAULT '',
 			last_seen_ms INTEGER NOT NULL,
 			last_reported_point_ms INTEGER NOT NULL DEFAULT 0,
-			irregular_checkins INTEGER NOT NULL DEFAULT 0
+			irregular_checkins INTEGER NOT NULL DEFAULT 0,
+			report_interval_minutes INTEGER NOT NULL DEFAULT 0,
+			app_version TEXT NOT NULL DEFAULT '',
+			platform TEXT NOT NULL DEFAULT '',
+			device_class TEXT NOT NULL DEFAULT ''
 		);`,
 		`CREATE TABLE IF NOT EXISTS batches (
 			batch_id TEXT NOT NULL,
@@ -390,6 +398,9 @@ func initSchema(db *sql.DB) error {
 	if err := ensureDeviceIrregularCheckinsColumn(db); err != nil {
 		return err
 	}
+	if err := ensureDeviceMetadataColumns(db); err != nil {
+		return err
+	}
 	if err := ensureMediaMetadataColumns(db); err != nil {
 		return err
 	}
@@ -500,6 +511,63 @@ func ensureDeviceIrregularCheckinsColumn(db *sql.DB) (retErr error) {
 	if !hasCol {
 		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN irregular_checkins INTEGER NOT NULL DEFAULT 0`); err != nil {
 			return fmt.Errorf("add devices.irregular_checkins column: %w", err)
+		}
+	}
+	return nil
+}
+
+func ensureDeviceMetadataColumns(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(devices)`)
+	if err != nil {
+		return fmt.Errorf("inspect devices columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close devices table_info rows: %w", closeErr)
+		}
+	}()
+
+	var hasInterval, hasAppVersion, hasPlatform, hasDeviceClass bool
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan devices table_info: %w", err)
+		}
+		switch name {
+		case "report_interval_minutes":
+			hasInterval = true
+		case "app_version":
+			hasAppVersion = true
+		case "platform":
+			hasPlatform = true
+		case "device_class":
+			hasDeviceClass = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate devices table_info: %w", err)
+	}
+	if !hasInterval {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN report_interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add devices.report_interval_minutes column: %w", err)
+		}
+	}
+	if !hasAppVersion {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN app_version TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add devices.app_version column: %w", err)
+		}
+	}
+	if !hasPlatform {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN platform TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add devices.platform column: %w", err)
+		}
+	}
+	if !hasDeviceClass {
+		if _, err := db.Exec(`ALTER TABLE devices ADD COLUMN device_class TEXT NOT NULL DEFAULT ''`); err != nil {
+			return fmt.Errorf("add devices.device_class column: %w", err)
 		}
 	}
 	return nil
@@ -738,6 +806,28 @@ func (s *SQLiteStore) saveBatchInternal(
 		return false, fmt.Errorf("insert batch: %w", err)
 	}
 
+	hbs := make([]model.Heartbeat, 0, len(batch.Heartbeats)+1)
+	hbs = append(hbs, batch.Heartbeats...)
+	if batch.Heartbeat != nil {
+		hbs = append(hbs, *batch.Heartbeat)
+	}
+	var latestAppVersion, latestPlatform, latestDeviceClass string
+	var latestHBTs int64
+	for _, hb := range hbs {
+		if hb.TimestampMs >= latestHBTs {
+			latestHBTs = hb.TimestampMs
+			if v := strings.TrimSpace(hb.AppVersion); v != "" {
+				latestAppVersion = v
+			}
+			if p := strings.TrimSpace(hb.Platform); p != "" {
+				latestPlatform = p
+			}
+			if dc := strings.TrimSpace(hb.DeviceClass); dc != "" {
+				latestDeviceClass = dc
+			}
+		}
+	}
+
 	batchMaxPointMs := maxBatchPointMs(batch)
 	label := batch.DeviceLabel
 	if label == "" {
@@ -745,14 +835,21 @@ func (s *SQLiteStore) saveBatchInternal(
 	}
 	_, err = tx.ExecContext(
 		ctx,
-		`INSERT INTO devices(device_id, device_label, client_cert_cn, last_seen_ms, last_reported_point_ms)
-		 VALUES (?, ?, ?, ?, ?)
+		`INSERT INTO devices(
+			device_id, device_label, client_cert_cn, last_seen_ms, last_reported_point_ms,
+			app_version, platform, device_class
+		 )
+		 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
 		 ON CONFLICT(device_id) DO UPDATE SET
 			device_label = CASE WHEN devices.device_label = '' OR devices.device_label = devices.device_id THEN excluded.device_label ELSE devices.device_label END,
 			client_cert_cn = CASE WHEN excluded.client_cert_cn != '' THEN excluded.client_cert_cn ELSE devices.client_cert_cn END,
 			last_seen_ms = MAX(devices.last_seen_ms, excluded.last_seen_ms),
-			last_reported_point_ms = MAX(devices.last_reported_point_ms, excluded.last_reported_point_ms)`,
+			last_reported_point_ms = MAX(devices.last_reported_point_ms, excluded.last_reported_point_ms),
+			app_version = CASE WHEN excluded.app_version != '' THEN excluded.app_version ELSE devices.app_version END,
+			platform = CASE WHEN excluded.platform != '' THEN excluded.platform ELSE devices.platform END,
+			device_class = CASE WHEN excluded.device_class != '' THEN excluded.device_class ELSE devices.device_class END`,
 		batch.DeviceID, label, clientCertCN, receivedAtMs, batchMaxPointMs,
+		latestAppVersion, latestPlatform, latestDeviceClass,
 	)
 	if err != nil {
 		return false, fmt.Errorf("upsert device: %w", err)
@@ -771,11 +868,6 @@ func (s *SQLiteStore) saveBatchInternal(
 		return false, err
 	}
 
-	hbs := make([]model.Heartbeat, 0, len(batch.Heartbeats)+1)
-	hbs = append(hbs, batch.Heartbeats...)
-	if batch.Heartbeat != nil {
-		hbs = append(hbs, *batch.Heartbeat)
-	}
 	if err := insertHeartbeats(ctx, tx, batch.DeviceID, hbs); err != nil {
 		return false, err
 	}
@@ -1086,6 +1178,10 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			d.client_cert_cn,
 			d.last_seen_ms,
 			d.irregular_checkins,
+			d.report_interval_minutes,
+			d.app_version,
+			d.platform,
+			d.device_class,
 			k.paired_at_ms,
 			k.hardware_backed,
 			k.key_fingerprint,
@@ -1123,6 +1219,8 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 	for rows.Next() {
 		var d model.DeviceSummary
 		var irregularCheckins int
+		var devInterval int
+		var devAppVer, devPlatform, devClassCol string
 		var pairedAt, hwBacked, lastSeq sql.NullInt64
 		var keyFP sql.NullString
 		var hbTS, usage, notif, access, batt, sdk, intervalMin sql.NullInt64
@@ -1130,6 +1228,7 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 		if err := rows.Scan(
 			&d.DeviceID, &d.DeviceLabel, &d.ProfileID, &d.ClientCertCN, &d.LastSeenMs,
 			&irregularCheckins,
+			&devInterval, &devAppVer, &devPlatform, &devClassCol,
 			&pairedAt, &hwBacked, &keyFP, &lastSeq,
 			&hbTS, &usage, &notif, &access, &batt, &appVer, &sdk, &devModel, &intervalMin, &hbSource,
 			&devClass, &platform, &osVer,
@@ -1137,6 +1236,12 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			return nil, fmt.Errorf("scan device: %w", err)
 		}
 		d.IrregularCheckins = irregularCheckins != 0
+		if devInterval > 0 {
+			d.ReportIntervalMinutes = devInterval
+		}
+		d.AppVersion = devAppVer
+		d.Platform = devPlatform
+		d.DeviceClass = devClassCol
 		if pairedAt.Valid {
 			d.Paired = true
 			d.PairedAtMs = pairedAt.Int64
@@ -1147,8 +1252,15 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 			}
 		}
 		if hbTS.Valid {
-			d.DeviceClass = devClass.String
-			d.Platform = platform.String
+			if devClass.String != "" {
+				d.DeviceClass = devClass.String
+			}
+			if platform.String != "" {
+				d.Platform = platform.String
+			}
+			if appVer.String != "" {
+				d.AppVersion = appVer.String
+			}
 			d.LatestHeartbeat = &model.Heartbeat{
 				TimestampMs:               hbTS.Int64,
 				UsageAccessGranted:        usage.Int64 != 0,
@@ -2065,6 +2177,120 @@ func (s *SQLiteStore) SetDeviceIrregularCheckins(ctx context.Context, deviceID s
 	)
 	if err != nil {
 		return fmt.Errorf("update device irregular_checkins: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetDeviceReportInterval saves the server-configured report interval in minutes for deviceID.
+func (s *SQLiteStore) SetDeviceReportInterval(ctx context.Context, deviceID string, intervalMinutes int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE devices SET report_interval_minutes = ? WHERE device_id = ?`,
+		intervalMinutes, deviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("update device report_interval_minutes: %w", err)
+	}
+	affected, err := res.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("read updated device rows: %w", err)
+	}
+	if affected == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetDeviceReportInterval returns the server-configured report interval in minutes for deviceID, or 0 if unset.
+func (s *SQLiteStore) GetDeviceReportInterval(ctx context.Context, deviceID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var interval int
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT report_interval_minutes FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&interval)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, fmt.Errorf("query device report_interval_minutes: %w", err)
+	}
+	return interval, nil
+}
+
+// GetDevicePlatform returns the known platform and device_class for deviceID.
+func (s *SQLiteStore) GetDevicePlatform(ctx context.Context, deviceID string) (string, string, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var devPlatform, devClass string
+	var hbPlatform, hbClass sql.NullString
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT
+			d.platform,
+			d.device_class,
+			(SELECT h.platform FROM heartbeats h WHERE h.device_id = d.device_id ORDER BY h.timestamp_ms DESC LIMIT 1),
+			(SELECT h.device_class FROM heartbeats h WHERE h.device_id = d.device_id ORDER BY h.timestamp_ms DESC LIMIT 1)
+		FROM devices d
+		WHERE d.device_id = ?`,
+		deviceID,
+	).Scan(&devPlatform, &devClass, &hbPlatform, &hbClass)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", ErrNotFound
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("query device platform: %w", err)
+	}
+	platform := devPlatform
+	if hbPlatform.Valid && hbPlatform.String != "" {
+		platform = hbPlatform.String
+	}
+	deviceClass := devClass
+	if hbClass.Valid && hbClass.String != "" {
+		deviceClass = hbClass.String
+	}
+	return platform, deviceClass, nil
+}
+
+// UpdateDeviceMetadata updates non-empty version and platform metadata for an existing device.
+func (s *SQLiteStore) UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string) error {
+	appVersion = strings.TrimSpace(appVersion)
+	platform = strings.TrimSpace(platform)
+	deviceClass = strings.TrimSpace(deviceClass)
+	if appVersion == "" && platform == "" && deviceClass == "" {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	res, err := s.db.ExecContext(
+		ctx,
+		`UPDATE devices SET
+			app_version = CASE WHEN ? != '' THEN ? ELSE app_version END,
+			platform = CASE WHEN ? != '' THEN ? ELSE platform END,
+			device_class = CASE WHEN ? != '' THEN ? ELSE device_class END
+		WHERE device_id = ?`,
+		appVersion, appVersion,
+		platform, platform,
+		deviceClass, deviceClass,
+		deviceID,
+	)
+	if err != nil {
+		return fmt.Errorf("update device metadata: %w", err)
 	}
 	affected, err := res.RowsAffected()
 	if err != nil {

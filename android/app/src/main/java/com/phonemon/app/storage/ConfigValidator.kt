@@ -60,7 +60,7 @@ object ConfigValidator {
         return ValidationResult.Valid(parsed.toString())
     }
 
-    const val MIN_REPORT_INTERVAL_MIN = 15
+    const val MIN_REPORT_INTERVAL_MIN = 5
     const val MAX_REPORT_INTERVAL_MIN = 1440
     const val DEFAULT_REPORT_INTERVAL_MIN = 15
 }

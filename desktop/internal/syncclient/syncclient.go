@@ -44,6 +44,8 @@ func (e *HTTPError) Error() string {
 // Client sends signed mTLS requests to phonemon-server.
 type Client struct {
 	ingestURL  string
+	appVersion string
+	platform   string
 	httpClient *http.Client
 	now        func() time.Time
 }
@@ -54,6 +56,8 @@ type Options struct {
 	ClientCertPEM string
 	ClientKeyPEM  string
 	CustomCAPEM   string
+	AppVersion    string
+	Platform      string       // "linux" or "windows"
 	HTTPClient    *http.Client // Optional override for tests.
 	Now           func() time.Time
 }
@@ -95,6 +99,8 @@ func New(opts Options) (*Client, error) {
 	}
 	return &Client{
 		ingestURL:  ingest,
+		appVersion: strings.TrimSpace(opts.AppVersion),
+		platform:   strings.TrimSpace(opts.Platform),
 		httpClient: httpClient,
 		now:        nowFn,
 	}, nil
@@ -136,6 +142,10 @@ func (c *Client) Pair(ctx context.Context, deviceID, deviceLabel, token string, 
 		return wire.PairResponse{}, fmt.Errorf("sign pair request: %w", err)
 	}
 
+	deviceClass := ""
+	if c.platform == "linux" || c.platform == "windows" {
+		deviceClass = "desktop"
+	}
 	reqBody := wire.PairRequest{
 		PairingToken:     strings.TrimSpace(token),
 		DeviceID:         deviceID,
@@ -144,6 +154,9 @@ func (c *Client) Pair(ctx context.Context, deviceID, deviceLabel, token string, 
 		HardwareBacked:   signer.HardwareBacked(),
 		TimestampMs:      tsMs,
 		SignatureB64:     base64.StdEncoding.EncodeToString(sig),
+		AppVersion:       c.appVersion,
+		Platform:         c.platform,
+		DeviceClass:      deviceClass,
 	}
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
@@ -173,6 +186,9 @@ func (c *Client) Ping(ctx context.Context, deviceID string, seq uint64, signer c
 	q := url.Values{}
 	q.Set("device_id", deviceID)
 	q.Set("client_time_ms", strconv.FormatInt(tsMs, 10))
+	if c.appVersion != "" {
+		q.Set("app_version", c.appVersion)
+	}
 	fullURL := c.ingestURL + "/ping?" + q.Encode()
 
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, fullURL, nil)
@@ -194,22 +210,31 @@ func (c *Client) Ping(ctx context.Context, deviceID string, seq uint64, signer c
 }
 
 // UploadReport sends a signed telemetry batch to POST /ingest/v1/report.
-func (c *Client) UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) error {
+func (c *Client) UploadReport(ctx context.Context, batch wire.ReportBatch, seq uint64, signer crypto.Signer) (wire.ReportResponse, error) {
 	raw, err := json.Marshal(batch)
 	if err != nil {
-		return fmt.Errorf("marshal report batch: %w", err)
+		return wire.ReportResponse{}, fmt.Errorf("marshal report batch: %w", err)
 	}
 	tsMs := c.now().UnixMilli()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.ingestURL+"/report", bytes.NewReader(raw))
 	if err != nil {
-		return err
+		return wire.ReportResponse{}, err
 	}
 	req.Header.Set("Content-Type", "application/json")
 	if err := signRequest(req, batch.DeviceID, tsMs, seq, raw, signer); err != nil {
-		return err
+		return wire.ReportResponse{}, err
 	}
-	_, err = c.doJSON(req)
-	return err
+	respBody, err := c.doJSON(req)
+	if err != nil {
+		return wire.ReportResponse{}, err
+	}
+	var out wire.ReportResponse
+	if len(respBody) > 0 {
+		if err := json.Unmarshal(respBody, &out); err != nil {
+			return wire.ReportResponse{}, fmt.Errorf("decode report response: %w", err)
+		}
+	}
+	return out, nil
 }
 
 // GetSigned sends a GET request to relPath under ingestURL, signing it when signer is non-nil.

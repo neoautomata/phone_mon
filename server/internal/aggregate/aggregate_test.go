@@ -1274,3 +1274,59 @@ func TestBucketMediaTitlesSortedByDurationDescThenTitleAsc(t *testing.T) {
 		}
 	}
 }
+
+func TestAttachHealthAndMissedCheckinsSub15MinIntervals(t *testing.T) {
+	base := int64(1700000000000)
+	minMs := int64(60 * 1000)
+
+	t.Run("5-minute Android interval flags missed checkins after 10 minutes", func(t *testing.T) {
+		summary := BuildTimeline(base, base+20*minMs, 5, nil, nil, nil)
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:                  "phone-5m",
+				TimestampMs:               base,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     5,
+				Platform:                  "android",
+				DeviceClass:               "mobile",
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "phone-5m", ReceivedAtMs: base, Endpoint: "report"},
+			{DeviceID: "phone-5m", ReceivedAtMs: base + 16*minMs, Endpoint: "report"},
+		}
+		AttachHealth(&summary, hbs, checkins, "phone-5m")
+		AttachMissedCheckins(&summary, hbs, checkins, base+20*minMs)
+
+		// Expected at base+5m (overdue at +10m) and base+10m (overdue at +15m) before checkin at +16m.
+		if summary.TotalMissedCheckins != 2 {
+			t.Fatalf("TotalMissedCheckins = %d, want 2", summary.TotalMissedCheckins)
+		}
+	})
+
+	t.Run("1-minute desktop interval does not pad coverage to 15 minutes", func(t *testing.T) {
+		summary := BuildTimeline(base, base+20*minMs, 1, nil, nil, nil)
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:                  "linux-1m",
+				TimestampMs:               base + 15*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     1,
+				Platform:                  "linux",
+				DeviceClass:               "desktop",
+			},
+		}
+		AttachHealth(&summary, hbs, nil, "linux-1m")
+
+		// Coverage is [14m, 20m) = 6 buckets, leaving [0m, 14m) = 14 buckets missing.
+		if summary.AliveBuckets != 6 || summary.MissingBuckets != 14 {
+			t.Fatalf("AliveBuckets=%d MissingBuckets=%d, want 6 and 14", summary.AliveBuckets, summary.MissingBuckets)
+		}
+	})
+}

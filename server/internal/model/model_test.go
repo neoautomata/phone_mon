@@ -291,9 +291,32 @@ func TestReportBatchValidateExtended(t *testing.T) {
 			wantErr: true,
 		},
 		{
-			name: "heartbeat report_interval_minutes below 15",
+			name: "heartbeat report_interval_minutes below 5 for mobile",
 			mutate: func(b *ReportBatch) {
-				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: 14}
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: 4}
+			},
+			wantErr: true,
+		},
+		{
+			name: "heartbeat report_interval_minutes 5 for mobile passes",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: 5, Platform: "android", DeviceClass: "mobile"}
+			},
+		},
+		{
+			name: "heartbeat report_interval_minutes 1 for desktop passes",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeats = []Heartbeat{
+					{TimestampMs: 1700000000000, ReportIntervalMinutes: 1, Platform: "linux", DeviceClass: "desktop", Source: "user_login"},
+					{TimestampMs: 1700000060000, ReportIntervalMinutes: 1, Platform: "windows", DeviceClass: "desktop", Source: "lock"},
+					{TimestampMs: 1700000120000, ReportIntervalMinutes: 1, Platform: "windows", DeviceClass: "desktop", Source: "unlock"},
+				}
+			},
+		},
+		{
+			name: "heartbeat report_interval_minutes negative for desktop fails",
+			mutate: func(b *ReportBatch) {
+				b.Heartbeat = &Heartbeat{TimestampMs: 1700000000000, ReportIntervalMinutes: -1, Platform: "linux", DeviceClass: "desktop"}
 			},
 			wantErr: true,
 		},

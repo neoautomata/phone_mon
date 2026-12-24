@@ -15,6 +15,11 @@ const (
 	MaxIntegrityAlerts     = 16
 	MaxSessionDurationMs   = 24 * 60 * 60 * 1000
 
+	MinMobileReportIntervalMinutes  = 5
+	MinDesktopReportIntervalMinutes = 1
+	MaxReportIntervalMinutes        = 1440
+	DefaultReportIntervalMinutes    = 15
+
 	maxFieldBytes = 256
 )
 
@@ -90,7 +95,7 @@ type Heartbeat struct {
 	AndroidSDK                int    `json:"android_sdk"`
 	DeviceModel               string `json:"device_model"`
 	ReportIntervalMinutes     int    `json:"report_interval_minutes,omitempty"`
-	Source                    string `json:"source,omitempty"`       // "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", or "user_logout"
+	Source                    string `json:"source,omitempty"`       // "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", or "unlock"
 	DeviceClass               string `json:"device_class,omitempty"` // "", "mobile", or "desktop"
 	Platform                  string `json:"platform,omitempty"`     // "", "android", "linux", or "windows"
 	OSVersion                 string `json:"os_version,omitempty"`
@@ -98,7 +103,29 @@ type Heartbeat struct {
 
 // IsDesktop reports whether hb originates from a desktop or laptop agent.
 func (hb Heartbeat) IsDesktop() bool {
-	return hb.DeviceClass == "desktop" || hb.Platform == "linux" || hb.Platform == "windows"
+	return IsDesktopDevice(hb.Platform, hb.DeviceClass)
+}
+
+// IsDesktopDevice reports whether platform or deviceClass identifies a desktop agent.
+func IsDesktopDevice(platform, deviceClass string) bool {
+	return deviceClass == "desktop" || platform == "linux" || platform == "windows"
+}
+
+// MinReportIntervalMinutes returns the minimum allowed report interval for a device platform.
+func MinReportIntervalMinutes(platform, deviceClass string) int {
+	if IsDesktopDevice(platform, deviceClass) {
+		return MinDesktopReportIntervalMinutes
+	}
+	return MinMobileReportIntervalMinutes
+}
+
+// ValidateReportInterval verifies that interval falls within the platform's allowed bounds.
+func ValidateReportInterval(interval int, platform, deviceClass string) error {
+	minInterval := MinReportIntervalMinutes(platform, deviceClass)
+	if interval < minInterval || interval > MaxReportIntervalMinutes {
+		return fmt.Errorf("report_interval_minutes must be between %d and %d", minInterval, MaxReportIntervalMinutes)
+	}
+	return nil
 }
 
 // IsDesktopInactiveSource reports whether source marks a clean desktop inactive transition.
@@ -121,20 +148,22 @@ type ServerCheckin struct {
 
 // DeviceSummary describes one monitored device and its latest heartbeat.
 type DeviceSummary struct {
-	DeviceID          string     `json:"device_id"`
-	DeviceLabel       string     `json:"device_label"`
-	ProfileID         string     `json:"profile_id,omitempty"`
-	ClientCertCN      string     `json:"client_cert_cn,omitempty"`
-	DeviceClass       string     `json:"device_class,omitempty"`
-	Platform          string     `json:"platform,omitempty"`
-	IrregularCheckins bool       `json:"irregular_checkins"`
-	LastSeenMs        int64      `json:"last_seen_ms"`
-	Paired            bool       `json:"paired"`
-	PairedAtMs        int64      `json:"paired_at_ms,omitempty"`
-	HardwareBacked    bool       `json:"hardware_backed"`
-	KeyFingerprint    string     `json:"key_fingerprint,omitempty"`
-	LastSeq           uint64     `json:"last_seq,omitempty"`
-	LatestHeartbeat   *Heartbeat `json:"latest_heartbeat,omitempty"`
+	DeviceID              string     `json:"device_id"`
+	DeviceLabel           string     `json:"device_label"`
+	ProfileID             string     `json:"profile_id,omitempty"`
+	ClientCertCN          string     `json:"client_cert_cn,omitempty"`
+	DeviceClass           string     `json:"device_class,omitempty"`
+	Platform              string     `json:"platform,omitempty"`
+	AppVersion            string     `json:"app_version,omitempty"`
+	ReportIntervalMinutes int        `json:"report_interval_minutes,omitempty"`
+	IrregularCheckins     bool       `json:"irregular_checkins"`
+	LastSeenMs            int64      `json:"last_seen_ms"`
+	Paired                bool       `json:"paired"`
+	PairedAtMs            int64      `json:"paired_at_ms,omitempty"`
+	HardwareBacked        bool       `json:"hardware_backed"`
+	KeyFingerprint        string     `json:"key_fingerprint,omitempty"`
+	LastSeq               uint64     `json:"last_seq,omitempty"`
+	LatestHeartbeat       *Heartbeat `json:"latest_heartbeat,omitempty"`
 }
 
 // DeviceKeyRecord holds a paired device's public key and replay-protection counter.
@@ -158,6 +187,9 @@ type PairRequest struct {
 	HardwareBacked      bool     `json:"hardware_backed"`
 	TimestampMs         int64    `json:"timestamp_ms"`
 	SignatureB64        string   `json:"signature_b64"`
+	AppVersion          string   `json:"app_version,omitempty"`
+	Platform            string   `json:"platform,omitempty"`
+	DeviceClass         string   `json:"device_class,omitempty"`
 }
 
 // TamperEvent records one rejected signature, replay, or unauthorized pairing attempt.
@@ -412,8 +444,10 @@ func validateHeartbeat(hb Heartbeat) error {
 	if hb.AndroidSDK < 0 {
 		return errors.New("android_sdk must not be negative")
 	}
-	if hb.ReportIntervalMinutes != 0 && (hb.ReportIntervalMinutes < 15 || hb.ReportIntervalMinutes > 1440) {
-		return errors.New("report_interval_minutes must be between 15 and 1440")
+	if hb.ReportIntervalMinutes != 0 {
+		if err := ValidateReportInterval(hb.ReportIntervalMinutes, hb.Platform, hb.DeviceClass); err != nil {
+			return err
+		}
 	}
 	if len(hb.AppVersion) > maxFieldBytes {
 		return fmt.Errorf("app_version must not exceed %d bytes", maxFieldBytes)
@@ -425,9 +459,9 @@ func validateHeartbeat(hb Heartbeat) error {
 		return fmt.Errorf("source must not exceed %d bytes", maxFieldBytes)
 	}
 	switch hb.Source {
-	case "", "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_logout":
+	case "", "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", "unlock":
 	default:
-		return errors.New("source must be periodic, boot, sync, manual, shutdown, sleep, wake, or user_logout")
+		return errors.New("source must be periodic, boot, sync, manual, shutdown, sleep, wake, user_login, user_logout, lock, or unlock")
 	}
 	switch hb.DeviceClass {
 	case "", "mobile", "desktop":

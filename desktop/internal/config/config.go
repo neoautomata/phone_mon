@@ -15,6 +15,12 @@ import (
 	"strings"
 )
 
+const (
+	MinReportIntervalMinutes     = 1
+	MaxReportIntervalMinutes     = 1440
+	DefaultReportIntervalMinutes = 15
+)
+
 var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
 // MonitoredUser binds one OS account (by username and stable UID or SID) to a PhoneMon device_id.
@@ -72,11 +78,11 @@ func ParsePairingURI(raw string) (PairingParams, error) {
 	if deviceID != "" && !validDeviceIDRe.MatchString(deviceID) {
 		return PairingParams{}, errors.New("pairing URI device_id is invalid")
 	}
-	interval := 15
+	interval := DefaultReportIntervalMinutes
 	if rawInt := strings.TrimSpace(q.Get("interval")); rawInt != "" {
 		parsed, err := strconv.Atoi(rawInt)
-		if err != nil || parsed < 15 || parsed > 1440 {
-			return PairingParams{}, errors.New("pairing URI interval must be between 15 and 1440")
+		if err != nil || parsed < MinReportIntervalMinutes || parsed > MaxReportIntervalMinutes {
+			return PairingParams{}, fmt.Errorf("pairing URI interval must be between %d and %d", MinReportIntervalMinutes, MaxReportIntervalMinutes)
 		}
 		interval = parsed
 	}
@@ -95,10 +101,10 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if c.ReportIntervalMinutes == 0 {
-		c.ReportIntervalMinutes = 15
+		c.ReportIntervalMinutes = DefaultReportIntervalMinutes
 	}
-	if c.ReportIntervalMinutes < 15 || c.ReportIntervalMinutes > 1440 {
-		return errors.New("report_interval_minutes must be between 15 and 1440")
+	if c.ReportIntervalMinutes < MinReportIntervalMinutes || c.ReportIntervalMinutes > MaxReportIntervalMinutes {
+		return fmt.Errorf("report_interval_minutes must be between %d and %d", MinReportIntervalMinutes, MaxReportIntervalMinutes)
 	}
 	if strings.TrimSpace(c.StateDir) == "" {
 		return errors.New("state_dir must not be empty")

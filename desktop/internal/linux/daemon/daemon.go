@@ -89,6 +89,8 @@ func Run(ctx context.Context, cfgPath string) error {
 		ClientCertPEM: cfg.ClientCertPEM,
 		ClientKeyPEM:  cfg.ClientKeyPEM,
 		CustomCAPEM:   cfg.CustomCAPEM,
+		AppVersion:    version.String(),
+		Platform:      "linux",
 	})
 	if err != nil {
 		return fmt.Errorf("create sync client: %w", err)
@@ -171,6 +173,59 @@ func Run(ctx context.Context, cfgPath string) error {
 		return out
 	}
 
+	syncInFlight := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
+	syncPending := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
+	for _, u := range cfg.MonitoredUsers {
+		syncInFlight[u.DeviceID] = &atomic.Bool{}
+		syncPending[u.DeviceID] = &atomic.Bool{}
+	}
+	triggerAsyncSync := func(u config.MonitoredUser, reason string) {
+		inFlight := syncInFlight[u.DeviceID]
+		pending := syncPending[u.DeviceID]
+		if inFlight == nil || pending == nil {
+			return
+		}
+		pending.Store(true)
+		if !inFlight.CompareAndSwap(false, true) {
+			return
+		}
+		go func() {
+			defer inFlight.Store(false)
+			for pending.Swap(false) {
+				syncCtx, syncCancel := context.WithTimeout(runCtx, 30*time.Second)
+				syncErr := coord.SyncUser(syncCtx, u)
+				syncCancel()
+				if syncErr != nil && runCtx.Err() == nil {
+					log.Printf("%s sync %s failed: %v", reason, u.DeviceID, syncErr)
+				}
+				if runCtx.Err() != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	var lastReportMu sync.Mutex
+	lastReportAt := make(map[string]time.Time, len(cfg.MonitoredUsers))
+	nowStart := time.Now()
+	for _, u := range cfg.MonitoredUsers {
+		lastReportAt[u.DeviceID] = nowStart
+	}
+	markReportedNow := func(deviceID string) {
+		lastReportMu.Lock()
+		lastReportAt[deviceID] = time.Now()
+		lastReportMu.Unlock()
+	}
+
+	intervalWakeCh := make(chan struct{}, 1)
+	coord.SetIntervalChangedHook(func(deviceID string, minutes int) {
+		log.Printf("updated report interval for %s to %d min from server", deviceID, minutes)
+		select {
+		case intervalWakeCh <- struct{}{}:
+		default:
+		}
+	})
+
 	// 2. Watch CLOCK_REALTIME jumps to detect manual clock edits and NTP corrections.
 	go func() {
 		if err := sysclock.WatchClockSet(runCtx, func() {
@@ -178,14 +233,59 @@ func Run(ctx context.Context, cfgPath string) error {
 				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
 				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, nil); err != nil {
 					log.Printf("clock-jump flush %s failed: %v", u.DeviceID, err)
+					continue
 				}
+				triggerAsyncSync(u, "clock_jump")
 			}
 		}); err != nil && runCtx.Err() == nil {
 			log.Printf("clock watcher stopped: %v", err)
 		}
 	}()
 
-	// 3. Record a boot check for each allowlisted user to detect backward BIOS clock edits.
+	var shutdownReported atomic.Bool
+	reportShutdownOnce := func() {
+		if !shutdownReported.CompareAndSwap(false, true) {
+			return
+		}
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		for _, u := range cfg.MonitoredUsers {
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+			if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
+				log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
+			}
+		}
+	}
+
+	// 2b. Watch systemd-logind PrepareForSleep and PrepareForShutdown signals.
+	go watchLogindPowerEvents(runCtx, func(ev string) {
+		switch ev {
+		case "sleep":
+			sleepCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
+			for _, u := range cfg.MonitoredUsers {
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				if err := coord.HandleLifecycleTransition(sleepCtx, u, "sleep", health); err != nil && runCtx.Err() == nil {
+					log.Printf("sleep heartbeat %s failed: %v", u.DeviceID, err)
+				}
+			}
+			cancel()
+		case "wake":
+			for _, u := range cfg.MonitoredUsers {
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				alerts := drainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(runCtx, u, "wake", health, alerts); err != nil {
+					log.Printf("wake flush %s failed: %v", u.DeviceID, err)
+					continue
+				}
+				markReportedNow(u.DeviceID)
+				triggerAsyncSync(u, "wake")
+			}
+		case "shutdown":
+			reportShutdownOnce()
+		}
+	})
+
+	// 3. Record and immediately report a boot check for each allowlisted user.
 	for _, u := range cfg.MonitoredUsers {
 		bootHealth := runner.HealthStatus{
 			SessionMonitorOK:  true,
@@ -195,7 +295,9 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 		if err := coord.FlushAndRecord(runCtx, u, "boot", bootHealth, nil); err != nil {
 			log.Printf("boot flush %s failed: %v", u.DeviceID, err)
+			continue
 		}
+		triggerAsyncSync(u, "boot")
 	}
 
 	if err := sdNotify("READY=1\n"); err != nil {
@@ -212,24 +314,46 @@ func Run(ctx context.Context, cfgPath string) error {
 	pollTicker := time.NewTicker(5 * time.Second)
 	defer pollTicker.Stop()
 
-	reportInterval := time.Duration(cfg.ReportIntervalMinutes) * time.Minute
-	reportTicker := time.NewTicker(reportInterval)
-	defer reportTicker.Stop()
+	scheduleTicker := time.NewTicker(10 * time.Second)
+	defer scheduleTicker.Stop()
 
 	activeByUID := make(map[string]bool)
+	lockedByUID := make(map[string]bool)
+
+	runDueReports := func() {
+		mainLoopHeartbeat.Store(time.Now().UnixNano())
+		now := time.Now()
+		for _, u := range cfg.MonitoredUsers {
+			if !activeByUID[u.AccountID] {
+				// Skip periodic heartbeats while the user stays logged out.
+				// This prevents leaking parent PC power-on times into child timelines.
+				continue
+			}
+			interval := time.Duration(coord.EffectiveReportInterval(u.DeviceID)) * time.Minute
+			lastReportMu.Lock()
+			due := now.Sub(lastReportAt[u.DeviceID]) >= interval
+			if due {
+				lastReportAt[u.DeviceID] = now
+			}
+			lastReportMu.Unlock()
+			if !due {
+				continue
+			}
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+			alerts := drainAlerts(u.DeviceID)
+			if err := coord.FlushAndRecord(runCtx, u, "periodic", health, alerts); err != nil {
+				log.Printf("flush %s failed: %v", u.DeviceID, err)
+				continue
+			}
+			triggerAsyncSync(u, "periodic")
+			mainLoopHeartbeat.Store(time.Now().UnixNano())
+		}
+	}
 
 	for {
 		select {
 		case <-runCtx.Done():
-			// Record a clean shutdown heartbeat for each allowlisted user.
-			shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-			for _, u := range cfg.MonitoredUsers {
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
-				if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
-					log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
-				}
-			}
-			cancel()
+			reportShutdownOnce()
 			return nil
 
 		case <-pollTicker.C:
@@ -245,14 +369,12 @@ func Run(ctx context.Context, cfgPath string) error {
 			dpmsOn := isAnyDisplayOn()
 			netSnap := netwatch.ScanSysfs("/sys/class/net")
 
-			seenActive := make(map[string]bool)
 			for _, sess := range sessions {
 				u, monitored := cfg.FindByAccountID(sess.UID)
 				if !monitored {
 					// Enforce strict privacy: skip unmonitored parent and admin sessions.
 					continue
 				}
-				seenActive[sess.UID] = true
 				screenActiveMu.Lock()
 				userIdle := idleByUID[sess.UID]
 				screenActive := sess.Active && !sess.Locked && dpmsOn && !userIdle
@@ -288,47 +410,51 @@ func Run(ctx context.Context, cfgPath string) error {
 				}
 			}
 
-			// Detect logouts of previously active allowlisted users.
-			for uid, wasActive := range activeByUID {
-				if wasActive && !seenActive[uid] {
+			seenActive, seenLocked := aggregateSessionState(sessions, func(uid string) bool {
+				_, ok := cfg.FindByAccountID(uid)
+				return ok
+			})
+			transitions := evaluateSessionTransitions(activeByUID, lockedByUID, seenActive, seenLocked)
+			for uid, ev := range transitions {
+				u, ok := cfg.FindByAccountID(uid)
+				if !ok {
+					continue
+				}
+				switch ev {
+				case "user_logout":
 					screenActiveMu.Lock()
 					delete(idleByUID, uid)
 					delete(screenActiveByUID, uid)
 					screenActiveMu.Unlock()
-					if u, ok := cfg.FindByAccountID(uid); ok {
-						health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
-						stopHelper(&helpersMu, helpers, uid)
-						if err := coord.HandleLifecycleTransition(runCtx, u, "user_logout", health); err != nil {
-							log.Printf("logout heartbeat %s failed: %v", u.DeviceID, err)
+					health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
+					stopHelper(&helpersMu, helpers, uid)
+					go func(user config.MonitoredUser, h runner.HealthStatus) {
+						logoutCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
+						defer cancel()
+						if err := coord.HandleLifecycleTransition(logoutCtx, user, "user_logout", h); err != nil && runCtx.Err() == nil {
+							log.Printf("logout heartbeat %s failed: %v", user.DeviceID, err)
 						}
+					}(u, health)
+				case "user_login", "lock", "unlock":
+					health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
+					alerts := drainAlerts(u.DeviceID)
+					if err := coord.FlushAndRecord(runCtx, u, ev, health, alerts); err != nil {
+						log.Printf("%s flush %s failed: %v", ev, u.DeviceID, err)
+						continue
 					}
+					markReportedNow(u.DeviceID)
+					triggerAsyncSync(u, ev)
 				}
 			}
 			activeByUID = seenActive
+			lockedByUID = seenLocked
 			mainLoopHeartbeat.Store(time.Now().UnixNano())
 
-		case <-reportTicker.C:
-			mainLoopHeartbeat.Store(time.Now().UnixNano())
-			for _, u := range cfg.MonitoredUsers {
-				if !activeByUID[u.AccountID] {
-					// Skip periodic heartbeats while the user stays logged out.
-					// This prevents leaking parent PC power-on times into child timelines.
-					continue
-				}
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
-				alerts := drainAlerts(u.DeviceID)
-				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, alerts); err != nil {
-					log.Printf("flush %s failed: %v", u.DeviceID, err)
-					continue
-				}
-				syncCtx, syncCancel := context.WithTimeout(runCtx, 30*time.Second)
-				syncErr := coord.SyncUser(syncCtx, u)
-				syncCancel()
-				if syncErr != nil {
-					log.Printf("sync %s failed: %v", u.DeviceID, syncErr)
-				}
-				mainLoopHeartbeat.Store(time.Now().UnixNano())
-			}
+		case <-scheduleTicker.C:
+			runDueReports()
+
+		case <-intervalWakeCh:
+			runDueReports()
 		}
 	}
 }

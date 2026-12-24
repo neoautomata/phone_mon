@@ -84,7 +84,7 @@ func TestPairPingAndUploadReportSignatures(t *testing.T) {
 				}
 				return
 			}
-			if err := json.NewEncoder(w).Encode(map[string]string{"status": "accepted"}); err != nil {
+			if err := json.NewEncoder(w).Encode(wire.ReportResponse{Status: "accepted", ReportIntervalMinutes: 3}); err != nil {
 				t.Errorf("encode report response: %v", err)
 			}
 		default:
@@ -95,6 +95,8 @@ func TestPairPingAndUploadReportSignatures(t *testing.T) {
 
 	client, err := New(Options{
 		IngestURL:  srv.URL + "/ingest/v1",
+		AppVersion: "2026.12.24_1400-abc1234",
+		Platform:   "linux",
 		HTTPClient: srv.Client(),
 		Now:        func() time.Time { return fixedNow },
 	})
@@ -113,14 +115,14 @@ func TestPairPingAndUploadReportSignatures(t *testing.T) {
 		t.Fatalf("Ping = (%+v, %v)", pingResp, err)
 	}
 
-	err = client.UploadReport(ctx, wire.ReportBatch{
+	repResp, err := client.UploadReport(ctx, wire.ReportBatch{
 		BatchID:     "b-1",
 		DeviceID:    "pc-linux-alex",
 		DeviceLabel: "Alex Laptop",
 		SentAtMs:    fixedNow.UnixMilli(),
 	}, 2, signer)
-	if err != nil {
-		t.Fatalf("UploadReport: %v", err)
+	if err != nil || repResp.Status != "accepted" || repResp.ReportIntervalMinutes != 3 {
+		t.Fatalf("UploadReport = (%+v, %v)", repResp, err)
 	}
 }
 

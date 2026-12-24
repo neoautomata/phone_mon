@@ -14,6 +14,7 @@ import com.phonemon.app.PhoneMonApp
 import com.phonemon.app.core.PipSessionRecord
 import com.phonemon.app.core.PipSessionTracker
 import com.phonemon.app.core.PipWindowAnalyzer
+import com.phonemon.app.sync.SyncScheduler
 import java.util.concurrent.ExecutionException
 import java.util.concurrent.Executors
 import java.util.concurrent.RejectedExecutionException
@@ -26,6 +27,8 @@ class PipAccessibilityService : AccessibilityService() {
     private val trackerLock = Any()
     private lateinit var tracker: PipSessionTracker
     private val dbExecutor = Executors.newSingleThreadExecutor()
+    @Volatile
+    private var wasConnected = false
 
     private val screenOffReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context?, intent: Intent?) {
@@ -43,6 +46,7 @@ class PipAccessibilityService : AccessibilityService() {
         }
         val filter = IntentFilter(Intent.ACTION_SCREEN_OFF)
         ContextCompat.registerReceiver(this, screenOffReceiver, filter, ContextCompat.RECEIVER_NOT_EXPORTED)
+        wasConnected = true
         activeInstance = this
     }
 
@@ -64,8 +68,13 @@ class PipAccessibilityService : AccessibilityService() {
         if (activeInstance === this) {
             activeInstance = null
         }
+        val shouldReportDisconnect = wasConnected
+        wasConnected = false
         unregisterScreenReceiver()
         flushActive()
+        if (shouldReportDisconnect) {
+            SyncScheduler.triggerImmediateSync(applicationContext, recordHeartbeat = true, source = "sync")
+        }
         dbExecutor.shutdown()
         super.onDestroy()
     }

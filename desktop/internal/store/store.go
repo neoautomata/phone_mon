@@ -142,7 +142,8 @@ func initSchema(db *sql.DB) error {
 			clock_boot_id TEXT NOT NULL DEFAULT '',
 			seal_seq INTEGER NOT NULL DEFAULT 0,
 			seal_digest TEXT NOT NULL DEFAULT '',
-			seal_sig_b64 TEXT NOT NULL DEFAULT ''
+			seal_sig_b64 TEXT NOT NULL DEFAULT '',
+			report_interval_minutes INTEGER NOT NULL DEFAULT 0
 		);`,
 		`CREATE TABLE IF NOT EXISTS pending_rows (
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -169,6 +170,44 @@ func initSchema(db *sql.DB) error {
 	for _, stmt := range stmts {
 		if _, err := db.Exec(stmt); err != nil {
 			return fmt.Errorf("init desktop store schema: %w", err)
+		}
+	}
+	if err := ensureDeviceStateColumns(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensureDeviceStateColumns(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(device_state)`)
+	if err != nil {
+		return fmt.Errorf("inspect device_state columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close device_state table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasInterval := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan device_state table_info: %w", err)
+		}
+		if name == "report_interval_minutes" {
+			hasInterval = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate device_state table_info: %w", err)
+	}
+	if !hasInterval {
+		if _, err := db.Exec(`ALTER TABLE device_state ADD COLUMN report_interval_minutes INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add device_state.report_interval_minutes column: %w", err)
 		}
 	}
 	return nil
@@ -241,6 +280,45 @@ func (s *Store) SaveClockBaseline(ctx context.Context, deviceID string, b clock.
 	)
 	if err != nil {
 		return fmt.Errorf("save clock baseline: %w", err)
+	}
+	return nil
+}
+
+// LoadReportInterval returns the server-pushed report interval in minutes for deviceID, or 0 if unset.
+func (s *Store) LoadReportInterval(ctx context.Context, deviceID string) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	var interval int
+	err := s.db.QueryRowContext(
+		ctx,
+		`SELECT report_interval_minutes FROM device_state WHERE device_id = ?`,
+		deviceID,
+	).Scan(&interval)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, nil
+	}
+	if err != nil {
+		return 0, fmt.Errorf("load report interval: %w", err)
+	}
+	return interval, nil
+}
+
+// SaveReportInterval persists a server-configured report interval in minutes for deviceID.
+func (s *Store) SaveReportInterval(ctx context.Context, deviceID string, minutes int) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	_, err := s.db.ExecContext(
+		ctx,
+		`INSERT INTO device_state(device_id, report_interval_minutes)
+		 VALUES (?, ?)
+		 ON CONFLICT(device_id) DO UPDATE SET
+			report_interval_minutes = excluded.report_interval_minutes`,
+		deviceID, minutes,
+	)
+	if err != nil {
+		return fmt.Errorf("save report interval: %w", err)
 	}
 	return nil
 }

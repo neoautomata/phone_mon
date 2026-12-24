@@ -2094,3 +2094,146 @@ func TestHealthzHead(t *testing.T) {
 		t.Fatalf("HEAD /healthz (nil store) body length = %d, want 0", nilRec.Body.Len())
 	}
 }
+
+func TestDeviceReportIntervalEndpointAndIngestPush(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "interval_api.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			t.Errorf("close store: %v", err)
+		}
+	}()
+
+	now := time.UnixMilli(1700000000000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return now },
+	})
+
+	// 1. Register an Android device and a Linux desktop device via reports.
+	sendReport := func(batchID, devID, platform, devClass, appVer string, interval int) map[string]any {
+		t.Helper()
+		payload := model.ReportBatch{
+			BatchID:     batchID,
+			DeviceID:    devID,
+			DeviceLabel: devID,
+			SentAtMs:    now.UnixMilli(),
+			Heartbeat: &model.Heartbeat{
+				TimestampMs:           now.UnixMilli(),
+				UsageAccessGranted:    true,
+				AppVersion:            appVer,
+				ReportIntervalMinutes: interval,
+				Platform:              platform,
+				DeviceClass:           devClass,
+				Source:                "periodic",
+			},
+		}
+		raw, _ := json.Marshal(payload)
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", "cn-"+devID)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report %s: got %d (%s), want 200", devID, rec.Code, rec.Body.String())
+		}
+		var out map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
+			t.Fatalf("decode report response: %v", err)
+		}
+		return out
+	}
+
+	respPhone := sendReport("b-phone-1", "phone-1", "android", "mobile", "2026.12.24_1000-aaa1111", 15)
+	if _, has := respPhone["report_interval_minutes"]; has {
+		t.Fatalf("expected no report_interval_minutes before server override, got %+v", respPhone)
+	}
+	sendReport("b-linux-1", "linux-1", "linux", "desktop", "2026.12.24_1100-bbb2222", 15)
+
+	// 2. Reject 4 minutes for Android (min is 5), accept 5 minutes for Android.
+	postInterval := func(devID string, interval int) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]any{
+			"device_id":               devID,
+			"report_interval_minutes": interval,
+		})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/report-interval", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		return rec
+	}
+
+	if rec := postInterval("phone-1", 4); rec.Code != http.StatusBadRequest {
+		t.Fatalf("android interval=4: got %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+	if rec := postInterval("phone-1", 5); rec.Code != http.StatusOK {
+		t.Fatalf("android interval=5: got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	// 3. Reject 0 minutes for Linux, accept 1 minute for Linux.
+	if rec := postInterval("linux-1", 0); rec.Code != http.StatusBadRequest {
+		t.Fatalf("linux interval=0: got %d (%s), want 400", rec.Code, rec.Body.String())
+	}
+	if rec := postInterval("linux-1", 1); rec.Code != http.StatusOK {
+		t.Fatalf("linux interval=1: got %d (%s), want 200", rec.Code, rec.Body.String())
+	}
+
+	// 4. Reject missing device with 404.
+	if rec := postInterval("unknown-dev", 15); rec.Code != http.StatusNotFound {
+		t.Fatalf("unknown device interval: got %d, want 404", rec.Code)
+	}
+
+	// 5. Subsequent /report and /ping push report_interval_minutes back to the device.
+	now = now.Add(time.Minute)
+	respPhone2 := sendReport("b-phone-2", "phone-1", "android", "mobile", "2026.12.24_1000-aaa1111", 5)
+	if got := int(respPhone2["report_interval_minutes"].(float64)); got != 5 {
+		t.Fatalf("phone report push interval = %d, want 5", got)
+	}
+
+	pingReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id=linux-1", nil)
+	pingReq.Header.Set("X-Client-Cert-CN", "cn-linux-1")
+	pingRec := httptest.NewRecorder()
+	h.ServeHTTP(pingRec, pingReq)
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("linux ping: got %d (%s), want 200", pingRec.Code, pingRec.Body.String())
+	}
+	var pingOut map[string]any
+	if err := json.Unmarshal(pingRec.Body.Bytes(), &pingOut); err != nil {
+		t.Fatalf("decode ping response: %v", err)
+	}
+	if got := int(pingOut["report_interval_minutes"].(float64)); got != 1 {
+		t.Fatalf("linux ping push interval = %d, want 1", got)
+	}
+
+	// 6. GET /api/v1/devices exposes app_version and report_interval_minutes per device.
+	devRec := httptest.NewRecorder()
+	h.ServeHTTP(devRec, httptest.NewRequest(http.MethodGet, "/api/v1/devices", nil))
+	if devRec.Code != http.StatusOK {
+		t.Fatalf("GET /api/v1/devices: got %d", devRec.Code)
+	}
+	var devResp struct {
+		Devices []model.DeviceSummary `json:"devices"`
+	}
+	if err := json.Unmarshal(devRec.Body.Bytes(), &devResp); err != nil {
+		t.Fatalf("decode devices: %v", err)
+	}
+	if len(devResp.Devices) != 2 {
+		t.Fatalf("expected 2 devices, got %d", len(devResp.Devices))
+	}
+	byID := map[string]model.DeviceSummary{}
+	for _, d := range devResp.Devices {
+		byID[d.DeviceID] = d
+	}
+	if byID["phone-1"].AppVersion != "2026.12.24_1000-aaa1111" || byID["phone-1"].ReportIntervalMinutes != 5 {
+		t.Fatalf("unexpected phone-1 summary: %+v", byID["phone-1"])
+	}
+	if byID["linux-1"].AppVersion != "2026.12.24_1100-bbb2222" || byID["linux-1"].ReportIntervalMinutes != 1 {
+		t.Fatalf("unexpected linux-1 summary: %+v", byID["linux-1"])
+	}
+}

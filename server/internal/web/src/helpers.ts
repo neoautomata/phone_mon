@@ -2,6 +2,7 @@
 // Keep browser DOM and network side effects outside this file.
 
 type ReportFreshness = "ok" | "stale" | "warn";
+type DeviceVersionStatus = "current" | "behind" | "unknown";
 
 interface DayRange {
 	start: number;
@@ -32,11 +33,13 @@ interface ProfileFreshnessSummary {
 interface DeviceHealthInput extends ProfileDeviceFreshnessInput {
 	device_id: string;
 	device_label?: string;
+	app_version?: string;
 	latest_heartbeat?: {
 		report_interval_minutes?: number;
 		device_class?: string;
 		platform?: string;
 		source?: string;
+		app_version?: string;
 		usage_access_granted?: boolean;
 		notification_access_granted?: boolean;
 		accessibility_enabled?: boolean;
@@ -136,6 +139,24 @@ interface PhoneMonHelpersModule {
 		platform?: string;
 		source?: string;
 	}): boolean;
+	minReportIntervalForDevice(device?: {
+		device_class?: string;
+		platform?: string;
+		latest_heartbeat?: {
+			device_class?: string;
+			platform?: string;
+		};
+	}): number;
+	resolveDeviceVersion(device?: {
+		app_version?: string;
+		latest_heartbeat?: {
+			app_version?: string;
+		};
+	}): string;
+	classifyDeviceVersion(
+		deviceVersion?: string | null,
+		serverVersion?: string | null,
+	): DeviceVersionStatus;
 	aggregateProfileFreshness(
 		devices: readonly ProfileDeviceFreshnessInput[],
 		nowMs?: number,
@@ -143,6 +164,7 @@ interface PhoneMonHelpersModule {
 	buildCombinedHealthRollup(
 		devices: readonly DeviceHealthInput[],
 		nowMs?: number,
+		serverVersion?: string,
 	): CombinedHealthRollup;
 	isEmptyFutureBucket(bucket: FutureBucketCheckInput, nowMs?: number): boolean;
 	canStepForwardPeriod(
@@ -301,7 +323,7 @@ interface Window {
 			Number.isFinite(reportIntervalMin) && reportIntervalMin > 0
 				? reportIntervalMin
 				: 15;
-		const intervalMin = Math.max(15, safeInterval);
+		const intervalMin = Math.max(1, safeInterval);
 		const intervalMs = intervalMin * 60 * 1000;
 		const ageMs = nowMs - lastSeenMs;
 		if (ageMs < -LEEWAY_MS) {
@@ -353,6 +375,121 @@ interface Window {
 			hb.source === "sleep" ||
 			hb.source === "user_logout"
 		);
+	}
+
+	function minReportIntervalForDevice(device?: {
+		device_class?: string;
+		platform?: string;
+		latest_heartbeat?: {
+			device_class?: string;
+			platform?: string;
+		};
+	}): number {
+		const platform = (
+			device?.platform ||
+			device?.latest_heartbeat?.platform ||
+			""
+		).toLowerCase();
+		const deviceClass = (
+			device?.device_class ||
+			device?.latest_heartbeat?.device_class ||
+			""
+		).toLowerCase();
+		if (
+			deviceClass === "desktop" ||
+			platform === "linux" ||
+			platform === "windows"
+		) {
+			return 1;
+		}
+		return 5;
+	}
+
+	const BUILD_VERSION_RE =
+		/^(\d{4}\.\d{2}\.\d{2}_\d{4})(?:-([0-9a-fA-F]+))?$/;
+	const SEMVER_RE = /^(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/;
+
+	function resolveDeviceVersion(device?: {
+		app_version?: string;
+		latest_heartbeat?: {
+			app_version?: string;
+		};
+	}): string {
+		const direct = (device?.app_version ?? "").trim();
+		if (direct) return direct;
+		return (device?.latest_heartbeat?.app_version ?? "").trim();
+	}
+
+	function normalizeVersionToken(raw?: string | null): string {
+		const trimmed = (raw ?? "").trim();
+		return trimmed.replace(/^[vV](?=\d)/, "");
+	}
+
+	function classifyDeviceVersion(
+		deviceVersion?: string | null,
+		serverVersion?: string | null,
+	): DeviceVersionStatus {
+		const dev = normalizeVersionToken(deviceVersion);
+		const srv = normalizeVersionToken(serverVersion);
+		if (!dev || !srv) {
+			return "unknown";
+		}
+		if (dev.toLowerCase() === srv.toLowerCase()) {
+			return "current";
+		}
+
+		const devBuild = BUILD_VERSION_RE.exec(dev);
+		const srvBuild = BUILD_VERSION_RE.exec(srv);
+		if (devBuild && srvBuild) {
+			const devTs = devBuild[1] ?? "";
+			const srvTs = srvBuild[1] ?? "";
+			const devHash = (devBuild[2] ?? "").toLowerCase();
+			const srvHash = (srvBuild[2] ?? "").toLowerCase();
+			// Treat builds from the same commit hash as current even when built minutes apart.
+			if (devHash && srvHash && devHash === srvHash) {
+				return "current";
+			}
+			if (devTs < srvTs) {
+				return "behind";
+			}
+			if (devTs > srvTs) {
+				return "current";
+			}
+			if (devHash && srvHash && devHash !== srvHash) {
+				return "behind";
+			}
+			return "current";
+		}
+		if (srvBuild && !devBuild) {
+			return "behind";
+		}
+		if (devBuild && !srvBuild) {
+			return "current";
+		}
+
+		const devSem = SEMVER_RE.exec(dev);
+		const srvSem = SEMVER_RE.exec(srv);
+		if (devSem && srvSem) {
+			const devParts = [
+				parseInt(devSem[1] ?? "0", 10),
+				parseInt(devSem[2] ?? "0", 10),
+				parseInt(devSem[3] ?? "0", 10),
+			];
+			const srvParts = [
+				parseInt(srvSem[1] ?? "0", 10),
+				parseInt(srvSem[2] ?? "0", 10),
+				parseInt(srvSem[3] ?? "0", 10),
+			];
+			for (let i = 0; i < 3; i++) {
+				const dPart = devParts[i] ?? 0;
+				const sPart = srvParts[i] ?? 0;
+				if (dPart < sPart) return "behind";
+				if (dPart > sPart) return "current";
+			}
+			return "current";
+		}
+
+		return "unknown";
 	}
 
 	function aggregateProfileFreshness(
@@ -428,6 +565,7 @@ interface Window {
 	function buildCombinedHealthRollup(
 		devices: readonly DeviceHealthInput[],
 		nowMs: number = Date.now(),
+		serverVersion: string = "",
 	): CombinedHealthRollup {
 		const sorted = devices.slice().sort(compareDeviceNames);
 		const issues: DeviceHealthIssue[] = [];
@@ -473,6 +611,18 @@ interface Window {
 					device_name: name,
 					severity: "warn",
 					label: "unpaired",
+				});
+			}
+			if (
+				serverVersion &&
+				classifyDeviceVersion(resolveDeviceVersion(d), serverVersion) ===
+					"behind"
+			) {
+				devIssues.push({
+					device_id: d.device_id,
+					device_name: name,
+					severity: "stale",
+					label: "version behind server",
 				});
 			}
 			if (hb) {
@@ -1129,6 +1279,9 @@ interface Window {
 		classifyReportFreshness,
 		formatLastSeenText,
 		isDesktopInactiveHeartbeat,
+		minReportIntervalForDevice,
+		resolveDeviceVersion,
+		classifyDeviceVersion,
 		aggregateProfileFreshness,
 		buildCombinedHealthRollup,
 		isEmptyFutureBucket,
