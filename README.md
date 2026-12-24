@@ -431,22 +431,22 @@ Build prerequisites (when building from source): Go 1.26 or newer.
 
      1. Check the file against its SHA-256 digest in **Client Downloads** (`Get-FileHash -Algorithm SHA256 .\phonemon-windows-*.zip`).
 
-     1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. It detects `phonemon-winservice.exe` in its directory, locks `C:\ProgramData\PhoneMon`, copies the binary, and registers `PhoneMonService`. It also sets 5-second restart recovery and enables `sc.exe failureflag PhoneMonService 1` for auto-update restarts:
+     1. Extract the `.zip` archive and run the included installer from an elevated Administrator PowerShell prompt. Pass `-ExecutionPolicy Bypass` so PowerShell runs the script once without changing the system execution policy. The script detects `phonemon-winservice.exe` in its directory, locks `C:\ProgramData\PhoneMon`, copies the binary, and registers `PhoneMonService`. It also sets 5-second restart recovery and enables `sc.exe failureflag PhoneMonService 1` for auto-update restarts:
 
         ```powershell
         Unblock-File -Path .\phonemon-windows-*.zip
         Expand-Archive -Path .\phonemon-windows-*.zip -DestinationPath .\phonemon-win -Force
         cd .\phonemon-win
-        .\install-windows.ps1
+        powershell -ExecutionPolicy Bypass -File .\install-windows.ps1
         ```
 
    - **Option B: Build from source**: Run the idempotent installer from the repository root. It detects `amd64` or `arm64` (or accepts `-Arch`). The script locks `C:\ProgramData\PhoneMon`, installs `PhoneMonService`, sets 5-second restart recovery, and enables `sc.exe failureflag PhoneMonService 1` for auto-update restarts:
 
      ```powershell
-     .\windows\install-windows.ps1
+     powershell -ExecutionPolicy Bypass -File .\windows\install-windows.ps1
      ```
 
-   Both options are idempotent. Re-running `.\install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database, updates `phonemon-winservice.exe`, and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
+   Both options are idempotent. Re-running `install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database, updates `phonemon-winservice.exe`, and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
 
 1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 
