@@ -52,7 +52,7 @@ func Poll4616(sinceMs int64, lastRecordID uint64, allowedSIDs map[string]bool) (
 		return nil, lastRecordID
 	}
 
-	// Win32 EvtQuery returns 0 on failure; last-error detail is not needed for polling.
+	// Win32 EvtQuery returns 0 on failure. Polling does not need the last-error code.
 	hResults, _, _ := procEvtQuery.Call(
 		0,
 		uintptr(unsafe.Pointer(channelPtr)),
@@ -113,7 +113,7 @@ func latestSecurityRecordID(channelPtr *uint16) uint64 {
 	if err != nil {
 		return 0
 	}
-	// Win32 EvtQuery returns 0 on failure; fallback keeps lastRecordID at 0.
+	// Win32 EvtQuery returns 0 on failure. Fallback keeps lastRecordID at 0.
 	hResults, _, _ := procEvtQuery.Call(
 		0,
 		uintptr(unsafe.Pointer(channelPtr)),
@@ -168,7 +168,7 @@ func renderEventXML(hEv uintptr) string {
 		return ""
 	}
 	buf := make([]uint16, bufUsed/2+1)
-	// Win32 EvtRender returns 0 on failure; caller treats empty string as unreadable event.
+	// Win32 EvtRender returns 0 on failure. Caller treats an empty string as an unreadable event.
 	ok, _, _ := procEvtRender.Call(
 		0,
 		hEv,

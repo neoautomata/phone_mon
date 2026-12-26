@@ -5,10 +5,13 @@ package procmeta
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 )
+
+const maxProcEnvironBytes = 256 * 1024
 
 // AppIdentity holds root-verified application metadata for one Linux PID.
 type AppIdentity struct {
@@ -133,6 +136,9 @@ func CheckUserExtensionShadow(homeDir, gnomeExtUUID, kwinScriptID string) []stri
 
 // ReadProcEnviron parses a NUL-delimited /proc/<pid>/environ byte slice into a map.
 func ReadProcEnviron(raw []byte) map[string]string {
+	if len(raw) > maxProcEnvironBytes {
+		raw = raw[:maxProcEnvironBytes]
+	}
 	out := make(map[string]string)
 	for _, entry := range strings.Split(string(raw), "\x00") {
 		if k, v, ok := strings.Cut(entry, "="); ok && k != "" {
@@ -140,6 +146,23 @@ func ReadProcEnviron(raw []byte) map[string]string {
 		}
 	}
 	return out
+}
+
+// ReadProcEnvironFile reads at most 256 KiB from a /proc/<pid>/environ file and parses it.
+func ReadProcEnvironFile(path string) (map[string]string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Ignore close error on read-only /proc environ file.
+		_ = f.Close()
+	}()
+	raw, err := io.ReadAll(io.LimitReader(f, maxProcEnvironBytes))
+	if err != nil {
+		return nil, err
+	}
+	return ReadProcEnviron(raw), nil
 }
 
 func parseFlatpakCgroup(cgroup string) string {

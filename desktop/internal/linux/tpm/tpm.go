@@ -6,8 +6,7 @@ package tpm
 
 import (
 	"bytes"
-	"crypto/ecdsa"
-	"crypto/elliptic"
+	"crypto/ecdh"
 	"crypto/sha256"
 	"crypto/x509"
 	"encoding/base64"
@@ -17,7 +16,6 @@ import (
 	"fmt"
 	"io"
 	"log"
-	"math/big"
 	"os"
 	"path/filepath"
 	"sync"
@@ -56,21 +54,29 @@ func Available() bool {
 }
 
 // LoadOrCreateSigner returns a device ECDSA P-256 signer stored under stateDir.
-// If a software key already exists on disk, it keeps using that key to preserve existing pairing.
-// If a TPM key already exists on disk, it returns any TPM error instead of generating an unpaired software key.
-// Otherwise it tries /dev/tpmrm0 and falls back to a root-owned 0600 software key on any TPM error.
+// It reuses any existing software key on disk to preserve pairing.
+// It returns an error if an existing TPM key fails to load.
+// Otherwise it tries /dev/tpmrm0 and uses a 0600 software key on error.
 func LoadOrCreateSigner(stateDir, deviceID string) (crypto.Signer, error) {
 	softPath := filepath.Join(stateDir, "keys", deviceID+".p256.key")
-	if _, err := os.Stat(softPath); err == nil {
+	if info, err := os.Lstat(softPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("software key path %s must be a regular file", softPath)
+		}
 		signer, loadErr := crypto.LoadOrCreateSoftwareSigner(softPath)
 		if loadErr != nil {
 			return nil, fmt.Errorf("load signer for %s: %w", deviceID, loadErr)
 		}
 		return signer, nil
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat software key for %s: %w", deviceID, err)
 	}
 
 	tpmPath := filepath.Join(stateDir, "keys", deviceID+".tpm2.json")
-	if _, err := os.Stat(tpmPath); err == nil {
+	if info, err := os.Lstat(tpmPath); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("TPM key path %s must be a regular file", tpmPath)
+		}
 		hw, loadErr := loadTPMSigner(tpmPath)
 		if loadErr != nil {
 			return nil, fmt.Errorf("load TPM signer for %s: %w", deviceID, loadErr)
@@ -158,7 +164,22 @@ func (s *linuxTPMSigner) SignPayload(payload []byte) ([]byte, error) {
 }
 
 func loadTPMSigner(path string) (*linuxTPMSigner, error) {
-	raw, err := os.ReadFile(path)
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, fmt.Errorf("stat saved TPM key: %w", err)
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("saved TPM key %s must be a regular file", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, fmt.Errorf("open saved TPM key: %w", err)
+	}
+	defer func() {
+		// Ignore close error on read-only TPM key file.
+		_ = f.Close()
+	}()
+	raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
 	if err != nil {
 		return nil, fmt.Errorf("read saved TPM key: %w", err)
 	}
@@ -244,6 +265,13 @@ func generateTPMKeyMaterial() (prvBlob, pubBlob, spkiDER []byte, err error) {
 }
 
 func writeFileAtomic0600(path string, data []byte) error {
+	if info, err := os.Lstat(path); err == nil {
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("target path %s must be a regular file", path)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return err
@@ -256,12 +284,12 @@ func writeFileAtomic0600(path string, data []byte) error {
 	keep := false
 	defer func() {
 		if !keep {
-			// Ignore remove error because the temp file may already be deleted.
+			// Ignore remove error because the temp file may already be gone.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 
-	if err := os.Chmod(tmpPath, 0o600); err != nil {
+	if err := tmp.Chmod(0o600); err != nil {
 		// Ignore close error because the chmod error takes precedence.
 		_ = tmp.Close()
 		return err
@@ -283,7 +311,16 @@ func writeFileAtomic0600(path string, data []byte) error {
 		return err
 	}
 	keep = true
-	return nil
+	dirFile, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := dirFile.Sync()
+	closeErr := dirFile.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }
 
 func tpmCommand(rw io.ReadWriter, tag uint16, cmdCode uint32, body []byte) ([]byte, error) {
@@ -351,29 +388,29 @@ func tpmCreatePrimary(rw io.ReadWriter) (uint32, error) {
 	body = binary.BigEndian.AppendUint32(body, tpmRHOwner)
 	body = appendEmptyPWAuth(body)
 
-	// inSensitive: userAuth(0) + data(0)
+	// inSensitive: userAuth(0) + data(0).
 	body = appendTPM2B(body, []byte{0, 0, 0, 0})
 
-	// inPublic: ECC P-256 restricted storage primary key
+	// inPublic: ECC P-256 restricted storage primary key.
 	var pub []byte
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgECC)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgSHA256)
-	// fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|restricted|decrypt
+	// Set fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, restricted, decrypt.
 	pub = binary.BigEndian.AppendUint32(pub, 0x00030072)
-	pub = appendTPM2B(pub, nil) // authPolicy
-	// TPMS_ECC_PARMS: symmetric(AES-128-CFB) + scheme(NULL) + curve(P256) + kdf(NULL)
+	pub = appendTPM2B(pub, nil) // Empty authPolicy.
+	// TPMS_ECC_PARMS: AES-128-CFB symmetric, NULL scheme, P256 curve, NULL KDF.
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgAES)
 	pub = binary.BigEndian.AppendUint16(pub, 128)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgCFB)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgNull)
 	pub = binary.BigEndian.AppendUint16(pub, tpmECCP256)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgNull)
-	// unique: x(0) + y(0)
+	// Unique point: empty x and y.
 	pub = appendTPM2B(pub, nil)
 	pub = appendTPM2B(pub, nil)
 	body = appendTPM2B(body, pub)
 
-	// outsideInfo(0) + creationPCR(count=0)
+	// Empty outsideInfo and creationPCR count 0.
 	body = appendTPM2B(body, nil)
 	body = binary.BigEndian.AppendUint32(body, 0)
 
@@ -392,17 +429,17 @@ func tpmCreateECDSAKey(rw io.ReadWriter, parentHandle uint32) (prvBlob, pubBlob 
 	body = binary.BigEndian.AppendUint32(body, parentHandle)
 	body = appendEmptyPWAuth(body)
 
-	// inSensitive: userAuth(0) + data(0)
+	// inSensitive: userAuth(0) + data(0).
 	body = appendTPM2B(body, []byte{0, 0, 0, 0})
 
-	// inPublic: unrestricted ECDSA P-256 SHA-256 signing key
+	// inPublic: unrestricted ECDSA P-256 SHA-256 signing key.
 	var pub []byte
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgECC)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgSHA256)
-	// fixedTPM|fixedParent|sensitiveDataOrigin|userWithAuth|sign
+	// Set fixedTPM, fixedParent, sensitiveDataOrigin, userWithAuth, sign.
 	pub = binary.BigEndian.AppendUint32(pub, 0x00040072)
-	pub = appendTPM2B(pub, nil) // authPolicy
-	// symmetric(NULL) + scheme(ECDSA, SHA256) + curve(P256) + kdf(NULL)
+	pub = appendTPM2B(pub, nil) // Empty authPolicy.
+	// Symmetric NULL, ECDSA SHA256 scheme, P256 curve, NULL KDF.
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgNull)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgECDSA)
 	pub = binary.BigEndian.AppendUint16(pub, tpmAlgSHA256)
@@ -420,7 +457,7 @@ func tpmCreateECDSAKey(rw io.ReadWriter, parentHandle uint32) (prvBlob, pubBlob 
 		return nil, nil, err
 	}
 	r := bytes.NewReader(resp)
-	// Skip parameterSize(4)
+	// Skip parameterSize(4).
 	var paramSize uint32
 	if err := binary.Read(r, binary.BigEndian, &paramSize); err != nil {
 		return nil, nil, err
@@ -458,10 +495,10 @@ func tpmSignECDSA(rw io.ReadWriter, keyHandle uint32, digest []byte) (rBytes, sB
 	body = binary.BigEndian.AppendUint32(body, keyHandle)
 	body = appendEmptyPWAuth(body)
 	body = appendTPM2B(body, digest)
-	// inScheme: TPMT_SIG_SCHEME (ECDSA + SHA256)
+	// inScheme: TPMT_SIG_SCHEME (ECDSA + SHA256).
 	body = binary.BigEndian.AppendUint16(body, tpmAlgECDSA)
 	body = binary.BigEndian.AppendUint16(body, tpmAlgSHA256)
-	// validation: TPMT_TK_HASHCHECK (tag=0x8024, hierarchy=TPM_RH_NULL 0x40000007, digest=0)
+	// validation: TPMT_TK_HASHCHECK (tag 0x8024, hierarchy TPM_RH_NULL, empty digest).
 	body = binary.BigEndian.AppendUint16(body, 0x8024)
 	body = binary.BigEndian.AppendUint32(body, 0x40000007)
 	body = appendTPM2B(body, nil)
@@ -519,10 +556,10 @@ func extractSPKIFromTPM2BPublic(pubBlob []byte) ([]byte, error) {
 	if keyType != tpmAlgECC {
 		return nil, fmt.Errorf("unexpected TPM public key type 0x%x", keyType)
 	}
-	if _, err := readTPM2B(r); err != nil { // authPolicy
+	if _, err := readTPM2B(r); err != nil { // Empty authPolicy.
 		return nil, err
 	}
-	// Skip TPMS_ECC_PARMS: symmetric(2=NULL) + scheme(2=ECDSA) + hash(2=SHA256) + curve(2) + kdf(2=NULL)
+	// Skip TPMS_ECC_PARMS: symmetric, scheme, hash, curve, and KDF.
 	var symAlg uint16
 	if err := binary.Read(r, binary.BigEndian, &symAlg); err != nil {
 		return nil, err
@@ -547,10 +584,16 @@ func extractSPKIFromTPM2BPublic(pubBlob []byte) ([]byte, error) {
 	if err != nil {
 		return nil, fmt.Errorf("read ECC Y: %w", err)
 	}
-	pub := &ecdsa.PublicKey{
-		Curve: elliptic.P256(),
-		X:     new(big.Int).SetBytes(xBytes),
-		Y:     new(big.Int).SetBytes(yBytes),
+	if len(xBytes) > 32 || len(yBytes) > 32 {
+		return nil, fmt.Errorf("invalid P-256 coordinate length: x=%d y=%d", len(xBytes), len(yBytes))
+	}
+	var uncompressed [65]byte
+	uncompressed[0] = 0x04
+	copy(uncompressed[1+(32-len(xBytes)):33], xBytes)
+	copy(uncompressed[33+(32-len(yBytes)):65], yBytes)
+	pub, err := ecdh.P256().NewPublicKey(uncompressed[:])
+	if err != nil {
+		return nil, fmt.Errorf("invalid P-256 public key: %w", err)
 	}
 	return x509.MarshalPKIXPublicKey(pub)
 }

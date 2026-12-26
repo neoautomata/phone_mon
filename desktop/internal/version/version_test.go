@@ -87,3 +87,22 @@ func TestResolve(t *testing.T) {
 		})
 	}
 }
+
+func TestStringAndExecutableModTime(t *testing.T) {
+	modTime, err := executableModTime()
+	if err != nil {
+		t.Fatalf("executableModTime: %v", err)
+	}
+	if modTime.IsZero() || modTime.Location() != time.UTC {
+		t.Fatalf("executableModTime = %v, want non-zero UTC time", modTime)
+	}
+
+	v1 := String()
+	v2 := String()
+	if v1 == "" {
+		t.Fatalf("String() returned empty version")
+	}
+	if v1 != v2 {
+		t.Fatalf("String() not stable across calls: %q != %q", v1, v2)
+	}
+}

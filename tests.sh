@@ -107,7 +107,7 @@ if [[ "$READY" -ne 1 ]]; then
   exit 1
 fi
 
-# Verify /api/v1/version returns the server build version.
+# Check that /api/v1/version returns the server build version.
 VERSION_RESP="$(curl -fsS http://127.0.0.1:18991/api/v1/version)"
 grep -q "\"version\":\"${VERSION_OUT}\"" <<<"$VERSION_RESP"
 
@@ -118,7 +118,7 @@ if [[ "$CODE" != "401" ]]; then
   exit 1
 fi
 
-# Verify app update metadata and APK download require cert header and return expected data.
+# Check that app update metadata and APK download require cert header and return expected data.
 APP_UNAUTH_CODE="$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18991/ingest/v1/app/latest)"
 if [[ "$APP_UNAUTH_CODE" != "401" ]]; then
   echo "Error: Expected 401 for unauthenticated /app/latest, got $APP_UNAUTH_CODE." >&2
@@ -155,7 +155,7 @@ REPORT_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/ingest/v1/report \
   -d "$REPORT_PAYLOAD")"
 grep -q '"accepted"' <<<"$REPORT_RESP"
 
-# Configure per-device report interval and confirm devices endpoint exposes version and interval.
+# Configure per-device report interval and check that devices endpoint exposes version and interval.
 INTERVAL_RESP="$(curl -fsS -X POST http://127.0.0.1:18991/api/v1/devices/report-interval \
   -H 'Content-Type: application/json' \
   -d '{"device_id":"smoke-dev","report_interval_minutes":5}')"

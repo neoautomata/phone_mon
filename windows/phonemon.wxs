@@ -1,17 +1,26 @@
 <?xml version="1.0" encoding="UTF-8"?>
 <!-- Build with WiX v4/v5:
-     x64:   wix build -arch x64   -ext WixToolset.Util.wixext phonemon.wxs -o phonemon-x64.msi
-     arm64: wix build -arch arm64 -ext WixToolset.Util.wixext phonemon.wxs -o phonemon-arm64.msi -->
+     x64:   wix build -arch x64   -ext WixToolset.Util.wixext -d ProductVersion=0.2.0.0 phonemon.wxs -o phonemon-x64.msi
+     arm64: wix build -arch arm64 -ext WixToolset.Util.wixext -d ProductVersion=0.2.0.0 phonemon.wxs -o phonemon-arm64.msi -->
+<?ifndef ProductVersion?>
+<?define ProductVersion = "0.2.0.0"?>
+<?endif?>
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
      xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
   <Package Name="PhoneMon Windows Agent"
            Manufacturer="NeoAutomata"
-           Version="0.2.0.0"
+           Version="$(var.ProductVersion)"
            UpgradeCode="7D6D4E52-6F9C-4E1C-A3E4-9D081D1A4B11"
            Scope="perMachine">
 
     <MajorUpgrade DowngradeErrorMessage="A newer version of PhoneMon Windows Agent is already installed." />
     <MediaTemplate EmbedCab="yes" />
+
+    <Property Id="CONFIG_EXISTS">
+      <DirectorySearch Id="SearchDataDir" Path="[CommonAppDataFolder]PhoneMon">
+        <FileSearch Id="SearchConfigJson" Name="config.json" />
+      </DirectorySearch>
+    </Property>
 
     <StandardDirectory Id="ProgramFiles64Folder">
       <Directory Id="INSTALLFOLDER" Name="PhoneMon" />
@@ -52,6 +61,25 @@
         <util:PermissionEx Sddl="D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
       </CreateFolder>
     </Component>
+
+    <CustomAction Id="SetServiceFailureFlag"
+                  Directory="System64Folder"
+                  ExeCommand="[System64Folder]sc.exe failureflag PhoneMonService 1"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <CustomAction Id="StartConfiguredService"
+                  Directory="System64Folder"
+                  ExeCommand="[System64Folder]sc.exe start PhoneMonService"
+                  Execute="deferred"
+                  Impersonate="no"
+                  Return="ignore" />
+
+    <InstallExecuteSequence>
+      <Custom Action="SetServiceFailureFlag" After="InstallServices" Condition="NOT REMOVE=&quot;ALL&quot;" />
+      <Custom Action="StartConfiguredService" After="SetServiceFailureFlag" Condition="CONFIG_EXISTS AND NOT REMOVE=&quot;ALL&quot;" />
+    </InstallExecuteSequence>
 
     <Feature Id="MainFeature" Title="PhoneMon Windows Agent" Level="1">
       <ComponentGroupRef Id="PhoneMonComponents" />

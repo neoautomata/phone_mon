@@ -1,8 +1,8 @@
 //go:build windows
 
-// Package service implements the Windows SYSTEM service (PhoneMonService) running in
-// Session 0. It monitors only allowlisted user SIDs via WTS session change notifications
-// and supervises per-session Rust helpers over DACL-protected Named Pipes.
+// Package service implements the Windows SYSTEM service (PhoneMonService) in Session 0.
+// It monitors allowlisted user SIDs with WTS session queries and supervises per-session
+// Go ui-helper and media-helper subcommands over anonymous stdout pipes.
 package service
 
 import (
@@ -36,22 +36,7 @@ import (
 
 const (
 	ServiceName = "PhoneMonService"
-
-	wtsConsoleConnect    = 1
-	wtsConsoleDisconnect = 2
-	wtsRemoteConnect     = 3
-	wtsRemoteDisconnect  = 4
-	wtsSessionLogon      = 5
-	wtsSessionLogoff     = 6
-	wtsSessionLock       = 7
-	wtsSessionUnlock     = 8
 )
-
-// wtsSessionNotification matches the Win32 WTSSESSION_NOTIFICATION structure.
-type wtsSessionNotification struct {
-	Size      uint32
-	SessionID uint32
-}
 
 // Handler implements svc.Handler for the Windows Service Control Manager.
 type Handler struct {
@@ -117,19 +102,51 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	}, clk, eng, st, client, signers)
 
 	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
+
+	if err := enableNonCrashFailureActions(ServiceName); err != nil {
+		log.Printf("PhoneMonService failed to enable non-crash failure actions: %v", err)
+	}
 
 	if exePath, exeErr := os.Executable(); exeErr == nil {
 		updater.CleanupOldBinaries(filepath.Dir(exePath))
 	}
 
+	sup := newSessionSupervisor(eng, clk)
+
+	var wg sync.WaitGroup
+	goTracked := func(fn func()) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			fn()
+		}()
+	}
+	waitForGoroutines := func(timeout time.Duration) {
+		done := make(chan struct{})
+		go func() {
+			wg.Wait()
+			close(done)
+		}()
+		timer := time.NewTimer(timeout)
+		defer timer.Stop()
+		select {
+		case <-done:
+		case <-timer.C:
+			log.Printf("PhoneMonService timed out waiting for background tasks to stop")
+		}
+	}
+	defer func() {
+		cancel()
+		sup.StopAll()
+		waitForGoroutines(5 * time.Second)
+	}()
+
 	updateRestartCh := make(chan string, 1)
 	if !cfg.AutoUpdateDisabled {
-		go runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
+		goTracked(func() {
+			runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
+		})
 	}
-
-	sup := newSessionSupervisor(eng, clk)
-	defer sup.StopAll()
 
 	healthForUser := func(accountID string) runner.HealthStatus {
 		nowMs := clk.WallNowMs()
@@ -142,7 +159,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	}
 
 	// Serve read-only 7-day activity summaries over a SID-authenticated Named Pipe.
-	go func() {
+	goTracked(func() {
 		if pipeErr := ipc.ServeActivityPipe(ctx, func(qCtx context.Context, sidStr string) (store.LocalActivitySummary, bool, error) {
 			u, ok := cfg.FindByAccountID(sidStr)
 			if !ok {
@@ -156,13 +173,15 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		}); pipeErr != nil && ctx.Err() == nil {
 			log.Printf("PhoneMonService activity pipe failed: %v", pipeErr)
 		}
-	}()
+	})
 
 	allowedSIDs := make(map[string]bool, len(cfg.MonitoredUsers))
+	monitoredBySID := make(map[string]config.MonitoredUser, len(cfg.MonitoredUsers))
 	syncInFlight := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
 	syncPending := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
 	for _, u := range cfg.MonitoredUsers {
 		allowedSIDs[u.AccountID] = true
+		monitoredBySID[u.AccountID] = u
 		syncInFlight[u.DeviceID] = &atomic.Bool{}
 		syncPending[u.DeviceID] = &atomic.Bool{}
 	}
@@ -198,7 +217,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		if !inFlight.CompareAndSwap(false, true) {
 			return
 		}
-		go func() {
+		goTracked(func() {
 			defer inFlight.Store(false)
 			for pending.Swap(false) {
 				syncCtx, syncCancel := context.WithTimeout(ctx, 45*time.Second)
@@ -211,11 +230,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					return
 				}
 			}
-		}()
+		})
 	}
 
 	triggerLifecycleReport := func(u config.MonitoredUser, source string) {
-		go func() {
+		goTracked(func() {
 			evCtx, evCancel := context.WithTimeout(ctx, 15*time.Second)
 			defer evCancel()
 			alerts := sup.DrainAlerts(u.DeviceID)
@@ -225,71 +244,80 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 			}
 			markReportedNow(u.DeviceID)
 			triggerAsyncSync(u, source)
-		}()
+		})
 	}
 
 	// Track active monitored sessions and discover any already-logged-in monitored users at startup.
 	var sessionStateMu sync.Mutex
 	activeSessions := make(map[string]bool)
-	sessionToAccount := make(map[uint32]string)
+	trackedSessions := make(map[uint32]trackedSession)
 	isSessionActive := func(accountID string) bool {
 		sessionStateMu.Lock()
 		active := activeSessions[accountID]
 		sessionStateMu.Unlock()
 		return active
 	}
-	reconcileActiveSessions := func(nowMs int64, notifyLogin bool) {
-		sessIDs, ok := enumerateActiveSessions()
+	reconcileActiveSessions := func(nowMs int64, notifyLogin bool, eventType uint32) {
+		live, ok := enumerateLiveSessions()
 		if !ok {
 			return
 		}
-		seenActive := make(map[string]bool)
-		seenSess := make(map[uint32]string)
-		type discoveredSession struct {
-			sessionID uint32
-			user      config.MonitoredUser
-		}
-		var discovered []discoveredSession
-		for _, sessID := range sessIDs {
-			sid, sidErr := sessionUserSID(sessID)
-			if sidErr != nil {
-				continue
-			}
-			if u, monitored := cfg.FindByAccountID(sid); monitored {
-				seenActive[u.AccountID] = true
-				seenSess[sessID] = u.AccountID
-				discovered = append(discovered, discoveredSession{sessionID: sessID, user: u})
-			}
-		}
 
 		sessionStateMu.Lock()
-		for sessID, acct := range seenSess {
-			sessionToAccount[sessID] = acct
-		}
-		newlyActive := make(map[string]bool)
-		for _, u := range cfg.MonitoredUsers {
-			wasActive := activeSessions[u.AccountID]
-			nowActive := seenActive[u.AccountID]
-			activeSessions[u.AccountID] = nowActive
-			if nowActive && !wasActive {
-				newlyActive[u.AccountID] = true
-			}
-		}
+		res := reconcileSessions(trackedSessions, live, monitoredBySID, eventType)
+		trackedSessions = res.NextSessions
+		activeSessions = res.ActiveAccounts
 		sessionStateMu.Unlock()
 
-		for _, d := range discovered {
-			if newlyActive[d.user.AccountID] && !sup.IsSessionLocked(d.user.AccountID) {
-				eng.SetScreenActive(d.user.AccountID, true, nowMs)
+		for _, sessID := range res.StopSessionIDs {
+			sup.StopSession(sessID)
+		}
+
+		for _, tr := range res.Transitions {
+			u := tr.User
+			switch tr.Kind {
+			case transitionLogoff:
+				eng.SetScreenActive(u.AccountID, false, nowMs)
+				goTracked(func() {
+					logoffCtx, logoffCancel := context.WithTimeout(ctx, 10*time.Second)
+					defer logoffCancel()
+					if err := coord.HandleLifecycleTransition(logoffCtx, u, "user_logout", healthForUser(u.AccountID)); err != nil && ctx.Err() == nil {
+						log.Printf("PhoneMonService logout heartbeat %s failed: %v", u.DeviceID, err)
+					}
+				})
+			case transitionLogon:
+				unlocked := false
+				for _, ts := range res.NextSessions {
+					if ts.AccountID == u.AccountID && ts.Active && !ts.Locked {
+						unlocked = true
+						break
+					}
+				}
+				sup.SetSessionLocked(u.AccountID, !unlocked)
+				if unlocked {
+					eng.SetScreenActive(u.AccountID, true, nowMs)
+				}
+				if notifyLogin {
+					triggerLifecycleReport(u, "user_login")
+				}
+			case transitionLock:
+				sup.SetSessionLocked(u.AccountID, true)
+				eng.SetScreenActive(u.AccountID, false, nowMs)
+				triggerLifecycleReport(u, "lock")
+			case transitionUnlock:
+				sup.SetSessionLocked(u.AccountID, false)
+				eng.SetScreenActive(u.AccountID, true, nowMs)
+				triggerLifecycleReport(u, "unlock")
 			}
-			sup.StartSession(ctx, d.sessionID, d.user.AccountID, d.user.DeviceID)
-			if notifyLogin && newlyActive[d.user.AccountID] {
-				triggerLifecycleReport(d.user, "user_login")
-			}
+		}
+
+		for _, ts := range res.StartSessions {
+			sup.StartSession(ctx, ts.SessionID, ts.AccountID, ts.DeviceID)
 		}
 	}
 
 	startMs := clk.WallNowMs()
-	reconcileActiveSessions(startMs, false)
+	reconcileActiveSessions(startMs, false, 0)
 
 	// Run a boot clock check for each allowlisted user to detect backward BIOS clock edits.
 	for _, u := range cfg.MonitoredUsers {
@@ -313,7 +341,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		if !reportRunning.CompareAndSwap(false, true) {
 			return
 		}
-		go func() {
+		goTracked(func() {
 			defer reportRunning.Store(false)
 			now := time.Now()
 			reportCtx, reportCancel := context.WithTimeout(ctx, 2*time.Minute)
@@ -340,7 +368,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				}
 				triggerAsyncSync(u, "periodic")
 			}
-		}()
+		})
 	}
 
 	changes <- svc.Status{State: svc.Running, Accepts: accepts}
@@ -349,10 +377,10 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		select {
 		case <-auditTicker.C:
 			if auditRunning.CompareAndSwap(false, true) {
-				go func() {
+				goTracked(func() {
 					defer auditRunning.Store(false)
 					nowMs := clk.WallNowMs()
-					reconcileActiveSessions(nowMs, true)
+					reconcileActiveSessions(nowMs, true, 0)
 					netSnap := netwatch.Poll()
 					for _, u := range cfg.MonitoredUsers {
 						if !isSessionActive(u.AccountID) {
@@ -375,12 +403,21 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 						}
 					}
 					last4616PollMs = nowMs
-				}()
+				})
 			}
 
 		case newVer := <-updateRestartCh:
-			log.Printf("PhoneMonService updated to %s; exiting for SCM restart", newVer)
+			log.Printf("PhoneMonService updated to %s. Exiting for SCM restart.", newVer)
 			changes <- svc.Status{State: svc.StopPending}
+			sup.StopAll()
+			flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
+			for _, u := range cfg.MonitoredUsers {
+				alerts := sup.DrainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(flushCtx, u, "update", healthForUser(u.AccountID), alerts); err != nil {
+					log.Printf("PhoneMonService update flush %s failed: %v", u.DeviceID, err)
+				}
+			}
+			flushCancel()
 			return false, 1
 
 		case <-scheduleTicker.C:
@@ -421,105 +458,46 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					}
 				}
 			case svc.SessionChange:
-				handleSessionChange(ctx, c, cfg, eng, coord, clk, sup, healthForUser, &sessionStateMu, activeSessions, sessionToAccount, triggerLifecycleReport)
+				reconcileActiveSessions(clk.WallNowMs(), true, c.EventType)
 			}
 		}
 	}
 }
 
-func handleSessionChange(
-	ctx context.Context,
-	c svc.ChangeRequest,
-	cfg config.Config,
-	eng *tracker.Engine,
-	coord *runner.Coordinator,
-	clk sysclock.Clock,
-	sup *sessionSupervisor,
-	healthForUser func(accountID string) runner.HealthStatus,
-	sessionStateMu *sync.Mutex,
-	activeSessions map[string]bool,
-	sessionToAccount map[uint32]string,
-	triggerLifecycleReport func(u config.MonitoredUser, source string),
-) {
-	sessionID, ok := extractSessionID(c.EventData)
-	if !ok {
-		log.Printf("PhoneMonService observed WTS session event %d without session ID", c.EventType)
-		return
+func enableNonCrashFailureActions(serviceName string) error {
+	scm, err := windows.OpenSCManager(nil, nil, windows.SC_MANAGER_CONNECT)
+	if err != nil {
+		return fmt.Errorf("open SCM: %w", err)
 	}
+	defer func() {
+		// Ignore SCM handle close error after configuration update.
+		_ = windows.CloseServiceHandle(scm)
+	}()
 
-	nowMs := clk.WallNowMs()
-	sessionStateMu.Lock()
-	accountID, known := sessionToAccount[sessionID]
-	sessionStateMu.Unlock()
-	if !known {
-		if sid, err := sessionUserSID(sessionID); err == nil {
-			if u, monitored := cfg.FindByAccountID(sid); monitored {
-				accountID = u.AccountID
-				sessionStateMu.Lock()
-				sessionToAccount[sessionID] = accountID
-				sessionStateMu.Unlock()
-				known = true
-			}
-		}
+	namePtr, err := windows.UTF16PtrFromString(serviceName)
+	if err != nil {
+		return fmt.Errorf("encode service name: %w", err)
 	}
-	if !known {
-		// Ignore session events for unmonitored accounts to protect privacy.
-		return
+	svcHandle, err := windows.OpenService(scm, namePtr, windows.SERVICE_CHANGE_CONFIG)
+	if err != nil {
+		return fmt.Errorf("open service %s: %w", serviceName, err)
 	}
-	u, monitored := cfg.FindByAccountID(accountID)
-	if !monitored {
-		sessionStateMu.Lock()
-		delete(sessionToAccount, sessionID)
-		delete(activeSessions, accountID)
-		sessionStateMu.Unlock()
-		return
-	}
+	defer func() {
+		// Ignore service handle close error after configuration update.
+		_ = windows.CloseServiceHandle(svcHandle)
+	}()
 
-	switch c.EventType {
-	case wtsSessionLogon:
-		sessionStateMu.Lock()
-		activeSessions[accountID] = true
-		sessionStateMu.Unlock()
-		sup.SetSessionLocked(accountID, false)
-		eng.SetScreenActive(accountID, true, nowMs)
-		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
-		triggerLifecycleReport(u, "user_login")
-	case wtsConsoleConnect, wtsRemoteConnect, wtsSessionUnlock:
-		sessionStateMu.Lock()
-		activeSessions[accountID] = true
-		sessionStateMu.Unlock()
-		sup.SetSessionLocked(accountID, false)
-		eng.SetScreenActive(accountID, true, nowMs)
-		sup.StartSession(ctx, sessionID, accountID, u.DeviceID)
-		triggerLifecycleReport(u, "unlock")
-	case wtsSessionLock, wtsConsoleDisconnect, wtsRemoteDisconnect:
-		sup.SetSessionLocked(accountID, true)
-		eng.SetScreenActive(accountID, false, nowMs)
-		triggerLifecycleReport(u, "lock")
-	case wtsSessionLogoff:
-		sup.StopSession(sessionID)
-		sessionStateMu.Lock()
-		delete(sessionToAccount, sessionID)
-		activeSessions[accountID] = false
-		sessionStateMu.Unlock()
-		eng.SetScreenActive(accountID, false, nowMs)
-		go func() {
-			logoffCtx, logoffCancel := context.WithTimeout(ctx, 10*time.Second)
-			defer logoffCancel()
-			if err := coord.HandleLifecycleTransition(logoffCtx, u, "user_logout", healthForUser(accountID)); err != nil && ctx.Err() == nil {
-				log.Printf("PhoneMonService logout heartbeat %s failed: %v", u.DeviceID, err)
-			}
-		}()
+	flag := windows.SERVICE_FAILURE_ACTIONS_FLAG{
+		FailureActionsOnNonCrashFailures: 1,
 	}
-}
-
-func extractSessionID(eventData uintptr) (uint32, bool) {
-	if eventData == 0 {
-		return 0, false
+	if err := windows.ChangeServiceConfig2(
+		svcHandle,
+		windows.SERVICE_CONFIG_FAILURE_ACTIONS_FLAG,
+		(*byte)(unsafe.Pointer(&flag)),
+	); err != nil {
+		return fmt.Errorf("set failure actions flag: %w", err)
 	}
-	//nolint:govet // SCM passes a pointer to WTSSESSION_NOTIFICATION in EventData.
-	notif := (*wtsSessionNotification)(unsafe.Pointer(eventData))
-	return notif.SessionID, true
+	return nil
 }
 
 func sessionUserSID(sessionID uint32) (string, error) {

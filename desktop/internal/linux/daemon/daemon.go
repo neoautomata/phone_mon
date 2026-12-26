@@ -60,7 +60,6 @@ type helperHandle struct {
 	lastAliveMs int64
 	windowOK    bool
 	mediaOK     bool
-	killCount   int
 	cancel      context.CancelFunc
 	done        chan struct{}
 }
@@ -136,8 +135,7 @@ func Run(ctx context.Context, cfgPath string) error {
 
 	helpers := make(map[string]*helperHandle) // uid -> helperHandle
 	var helpersMu sync.Mutex
-	var pendingAlertsMu sync.Mutex
-	pendingAlerts := make(map[string][]string) // deviceID -> alerts
+	alertsQueue := newAlertQueue(maxPendingAlertsPerDevice)
 	var screenActiveMu sync.RWMutex
 	screenActiveByUID := make(map[string]bool)
 	idleByUID := make(map[string]bool)
@@ -160,18 +158,8 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 	}
 
-	addAlert := func(deviceID, alert string) {
-		pendingAlertsMu.Lock()
-		defer pendingAlertsMu.Unlock()
-		pendingAlerts[deviceID] = append(pendingAlerts[deviceID], alert)
-	}
-	drainAlerts := func(deviceID string) []string {
-		pendingAlertsMu.Lock()
-		defer pendingAlertsMu.Unlock()
-		out := pendingAlerts[deviceID]
-		delete(pendingAlerts, deviceID)
-		return out
-	}
+	addAlert := alertsQueue.Add
+	drainAlerts := alertsQueue.Drain
 
 	syncInFlight := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
 	syncPending := make(map[string]*atomic.Bool, len(cfg.MonitoredUsers))
@@ -368,34 +356,39 @@ func Run(ctx context.Context, cfgPath string) error {
 			}
 			dpmsOn := isAnyDisplayOn()
 			netSnap := netwatch.ScanSysfs("/sys/class/net")
+			isMonitored := func(uid string) bool {
+				_, ok := cfg.FindByAccountID(uid)
+				return ok
+			}
 
-			for _, sess := range sessions {
-				u, monitored := cfg.FindByAccountID(sess.UID)
+			// Aggregate all sessions per UID so inactive SSH or tty sessions never override active Wayland or X11 state.
+			aggregated := aggregateUserSessions(sessions, isMonitored)
+			for uid, agg := range aggregated {
+				u, monitored := cfg.FindByAccountID(uid)
 				if !monitored {
-					// Enforce strict privacy: skip unmonitored parent and admin sessions.
 					continue
 				}
 				screenActiveMu.Lock()
-				userIdle := idleByUID[sess.UID]
-				screenActive := sess.Active && !sess.Locked && dpmsOn && !userIdle
-				screenActiveByUID[sess.UID] = screenActive
+				userIdle := idleByUID[uid]
+				screenActive := agg.AnyUnlocked && dpmsOn && !userIdle
+				screenActiveByUID[uid] = screenActive
 				screenActiveMu.Unlock()
-				eng.SetScreenActive(sess.UID, screenActive, nowMs)
+				eng.SetScreenActive(uid, screenActive, nowMs)
 
-				// Gate network hotspot attribution on the active allowlisted user.
-				if sess.Active && !sess.Locked && netSnap.HotspotActive {
-					eng.SetHotspot(sess.UID, true, netSnap.HotspotSource, nowMs)
+				// Gate network hotspot attribution on an active unlocked allowlisted user.
+				if agg.AnyUnlocked && netSnap.HotspotActive {
+					eng.SetHotspot(uid, true, netSnap.HotspotSource, nowMs)
 				} else {
-					eng.SetHotspot(sess.UID, false, "", nowMs)
+					eng.SetHotspot(uid, false, "", nowMs)
 				}
-				if sess.Active && len(netSnap.VPNBypassIfaces) > 0 {
+				if agg.AnyActive && len(netSnap.VPNBypassIfaces) > 0 {
 					addAlert(u.DeviceID, "linux_vpn_bypass:"+strings.Join(netSnap.VPNBypassIfaces, ","))
 				}
 
 				// Audit compositor environment variables and user extension shadowing.
-				if sess.Type == "wayland" || sess.Type == "x11" {
-					if sess.LeaderPID > 0 {
-						for _, alert := range auditSessionLeaderEnv(sess.LeaderPID) {
+				if agg.HasGraphical {
+					for _, pid := range agg.GraphicalPIDs {
+						for _, alert := range auditSessionLeaderEnv(pid) {
 							addAlert(u.DeviceID, alert)
 						}
 					}
@@ -404,16 +397,14 @@ func Run(ctx context.Context, cfgPath string) error {
 							addAlert(u.DeviceID, sh)
 						}
 					}
-					ensureHelperRunning(runCtx, &helpersMu, helpers, u, eng, isScreenActive, setUserIdle, addAlert, clk)
-				} else if sess.Active && (sess.Type == "tty" || sess.Type == "unspecified") {
-					eng.SetForeground(sess.UID, "linux."+sess.Type, strings.ToUpper(sess.Type)+" Session", nowMs)
+					displayEnv := readSessionDisplayEnv(agg.GraphicalPIDs)
+					ensureHelperRunning(runCtx, &helpersMu, helpers, u, displayEnv, eng, isScreenActive, setUserIdle, addAlert, clk)
+				} else if !agg.HasActiveGraphical && agg.ActiveTTYType != "" {
+					eng.SetForeground(uid, "linux."+agg.ActiveTTYType, strings.ToUpper(agg.ActiveTTYType)+" Session", nowMs)
 				}
 			}
 
-			seenActive, seenLocked := aggregateSessionState(sessions, func(uid string) bool {
-				_, ok := cfg.FindByAccountID(uid)
-				return ok
-			})
+			seenActive, seenLocked := aggregateSessionState(sessions, isMonitored)
 			transitions := evaluateSessionTransitions(activeByUID, lockedByUID, seenActive, seenLocked)
 			for uid, ev := range transitions {
 				u, ok := cfg.FindByAccountID(uid)
@@ -461,7 +452,7 @@ func Run(ctx context.Context, cfgPath string) error {
 
 func auditSessionLeaderEnv(pid int) []string {
 	pidStr := strconv.Itoa(pid)
-	rawEnv, err := os.ReadFile(filepath.Join("/proc", pidStr, "environ"))
+	env, err := procmeta.ReadProcEnvironFile(filepath.Join("/proc", pidStr, "environ"))
 	if err != nil {
 		return nil
 	}
@@ -471,7 +462,35 @@ func auditSessionLeaderEnv(pid int) []string {
 			comm = trimmed
 		}
 	}
-	return procmeta.AuditCompositorEnv(comm, procmeta.ReadProcEnviron(rawEnv))
+	return procmeta.AuditCompositorEnv(comm, env)
+}
+
+func readSessionDisplayEnv(leaderPIDs []int) []string {
+	allow := []string{"DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE", "SWAYSOCK"}
+	found := make(map[string]string, len(allow))
+	for _, pid := range leaderPIDs {
+		if pid <= 0 {
+			continue
+		}
+		env, err := procmeta.ReadProcEnvironFile(filepath.Join("/proc", strconv.Itoa(pid), "environ"))
+		if err != nil {
+			continue
+		}
+		for _, k := range allow {
+			if _, exists := found[k]; !exists {
+				if v := strings.TrimSpace(env[k]); v != "" {
+					found[k] = v
+				}
+			}
+		}
+	}
+	var out []string
+	for _, k := range allow {
+		if v, ok := found[k]; ok {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
 }
 
 func ensureHelperRunning(
@@ -479,6 +498,7 @@ func ensureHelperRunning(
 	mu *sync.Mutex,
 	helpers map[string]*helperHandle,
 	u config.MonitoredUser,
+	displayEnv []string,
 	eng *tracker.Engine,
 	isScreenActive func(uid string) bool,
 	setUserIdle func(uid string, idle bool, nowMs int64),
@@ -541,14 +561,15 @@ func ensureHelperRunning(
 	}
 
 	hCtx, hCancel := context.WithCancel(ctx)
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- exe comes from os.Executable() and points to the root-owned phonemon-agentd binary.
 	cmd := exec.CommandContext(hCtx, exe, "--helper")
 	cmd.ExtraFiles = []*os.File{childFile} // Inherited as fd 3 in child.
-	cmd.Env = []string{
+	cmd.Env = append([]string{
 		"PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin",
 		"XDG_RUNTIME_DIR=/run/user/" + u.AccountID,
 		"DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/" + u.AccountID + "/bus",
 		"HOME=" + lookupHomeDir(u.Username),
-	}
+	}, displayEnv...)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		Setpgid: true,
 		Credential: &syscall.Credential{
@@ -605,6 +626,7 @@ func ensureHelperRunning(
 		}()
 
 		sc := bufio.NewScanner(parentFile)
+		sc.Buffer(make([]byte, 0, 16*1024), 128*1024)
 		for sc.Scan() {
 			var ev ipc.HelperEvent
 			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
@@ -631,7 +653,7 @@ func ensureHelperRunning(
 				const linuxIdleThresholdMs = 5 * 60 * 1000
 				setUserIdle(u.AccountID, ev.IdleMs >= linuxIdleThresholdMs, nowMs)
 			case "focus":
-				id := resolvePIDInRoot(ev.PID, ev.AppID, ev.WMClass)
+				id := resolvePIDInRoot(ev.PID, uint32(uidNum), ev.AppID, ev.WMClass)
 				eng.SetForeground(u.AccountID, id.PackageName, id.AppLabel, nowMs)
 				if id.NestedCompositor {
 					addAlert(u.DeviceID, "linux_nested_compositor:"+id.PackageName)
@@ -642,7 +664,7 @@ func ensureHelperRunning(
 					eng.SetPip(u.AccountID, "", "", "", "", "", nowMs)
 				}
 			case "media":
-				id := resolvePIDInRoot(ev.PID, ev.AppID, "")
+				id := resolvePIDInRoot(ev.PID, uint32(uidNum), ev.AppID, "")
 				out := ev.AudioOutput
 				if out == "" {
 					out = "other"
@@ -699,19 +721,24 @@ func evaluateHelperHealth(mu *sync.Mutex, helpers map[string]*helperHandle, uid 
 	}
 }
 
-func resolvePIDInRoot(pid int, appID, wmClass string) procmeta.AppIdentity {
+func resolvePIDInRoot(pid int, expectedUID uint32, appID, wmClass string) procmeta.AppIdentity {
 	var exePath, cgroup string
 	var env map[string]string
 	if pid > 0 {
 		pidStr := strconv.Itoa(pid)
-		if exe, err := os.Readlink(filepath.Join("/proc", pidStr, "exe")); err == nil {
-			exePath = exe
-		}
-		if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "cgroup")); err == nil {
-			cgroup = string(raw)
-		}
-		if raw, err := os.ReadFile(filepath.Join("/proc", pidStr, "environ")); err == nil {
-			env = procmeta.ReadProcEnviron(raw)
+		procDir := filepath.Join("/proc", pidStr)
+		if info, err := os.Stat(procDir); err == nil {
+			if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Uid == expectedUID {
+				if exe, err := os.Readlink(filepath.Join(procDir, "exe")); err == nil {
+					exePath = exe
+				}
+				if raw, err := os.ReadFile(filepath.Join(procDir, "cgroup")); err == nil {
+					cgroup = string(raw)
+				}
+				if parsedEnv, err := procmeta.ReadProcEnvironFile(filepath.Join(procDir, "environ")); err == nil {
+					env = parsedEnv
+				}
+			}
 		}
 	}
 	fallback := appID
@@ -864,13 +891,14 @@ func runAutoUpdateLoop(
 		ctlPath := filepath.Join(installDir, "phonemonctl")
 		if _, statErr := os.Stat(ctlPath); statErr == nil {
 			bridgeCtx, bridgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- ctlPath names the sibling phonemonctl binary in the root-owned install directory that updater.Apply verifies.
 			if out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput(); bridgeErr != nil {
 				log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
 			}
 			bridgeCancel()
 		}
 
-		log.Printf("auto-update: installed %s; stopping daemon for systemd restart", manifest.Version)
+		log.Printf("auto-update: installed %s, stopping daemon for systemd restart", manifest.Version)
 		cancelDaemon()
 		return true
 	}

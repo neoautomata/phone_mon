@@ -108,6 +108,11 @@ compute_build_version() {
 
 BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
 
+if [[ ! "$BUILD_VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+  echo "Error: BUILD_VERSION must match ^[0-9A-Za-z._-]+$." >&2
+  exit 2
+fi
+
 echo "Building PhoneMon server binary (${BUILD_VERSION})..."
 (
   cd -- "$ROOT_DIR/server"

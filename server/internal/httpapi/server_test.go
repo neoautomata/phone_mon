@@ -1600,7 +1600,7 @@ func TestIngestAppUpdateEndpoints(t *testing.T) {
 		IngestPrefix:      "/ingest/v1",
 		ClientCertHeader:  "X-Client-Cert-CN",
 		RequireCertHeader: true,
-		RequireDeviceSig:  true,
+		RequireDeviceSig:  false,
 		APKDir:            apkDir,
 		Now:               func() time.Time { return time.UnixMilli(1700000600000) },
 	})
@@ -1923,7 +1923,7 @@ func TestMultiDeviceTimelineEndpoint(t *testing.T) {
 		Now:   func() time.Time { return time.UnixMilli(base + 600_000) },
 	})
 
-	// Combine dev-1 and dev-2 without a profile; dev-3 must be excluded.
+	// Combine dev-1 and dev-2 without a profile. Exclude dev-3.
 	rec := httptest.NewRecorder()
 	req := httptest.NewRequest(
 		http.MethodGet,
@@ -2134,7 +2134,10 @@ func TestDeviceReportIntervalEndpointAndIngestPush(t *testing.T) {
 				Source:                "periodic",
 			},
 		}
-		raw, _ := json.Marshal(payload)
+		raw, err := json.Marshal(payload)
+		if err != nil {
+			t.Fatalf("marshal report payload: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("X-Client-Cert-CN", "cn-"+devID)
@@ -2158,10 +2161,13 @@ func TestDeviceReportIntervalEndpointAndIngestPush(t *testing.T) {
 
 	// 2. Reject 4 minutes for Android (min is 5), accept 5 minutes for Android.
 	postInterval := func(devID string, interval int) *httptest.ResponseRecorder {
-		body, _ := json.Marshal(map[string]any{
+		body, err := json.Marshal(map[string]any{
 			"device_id":               devID,
 			"report_interval_minutes": interval,
 		})
+		if err != nil {
+			t.Fatalf("marshal report interval request: %v", err)
+		}
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/report-interval", bytes.NewReader(body))
 		req.Header.Set("Content-Type", "application/json")
 		rec := httptest.NewRecorder()
@@ -2235,5 +2241,114 @@ func TestDeviceReportIntervalEndpointAndIngestPush(t *testing.T) {
 	}
 	if byID["linux-1"].AppVersion != "2026.12.24_1100-bbb2222" || byID["linux-1"].ReportIntervalMinutes != 1 {
 		t.Fatalf("unexpected linux-1 summary: %+v", byID["linux-1"])
+	}
+}
+
+func TestSetDeviceCheckinModeRejectsInvalidDeviceID(t *testing.T) {
+	store := openTestStore(t)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store: store,
+		Now:   func() time.Time { return time.UnixMilli(1700000000000) },
+	})
+
+	invalidIDs := []string{
+		"",
+		"   ",
+		"../escape",
+		"has space",
+		"bad/slash",
+		strings.Repeat("a", 65),
+	}
+	for _, id := range invalidIDs {
+		body, err := json.Marshal(map[string]any{
+			"device_id":          id,
+			"irregular_checkins": true,
+		})
+		if err != nil {
+			t.Fatalf("marshal checkin-mode request: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/devices/checkin-mode", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Sec-Fetch-Site", "same-origin")
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("device_id=%q: got %d (%s), want 400", id, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestValidateSameOriginRefererUserAndForwardedProto(t *testing.T) {
+	store := openTestStore(t)
+	trustedHandler := httpapi.NewHandler(httpapi.Config{
+		Store:          store,
+		TrustedProxies: []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")},
+	})
+
+	// 1. Reject Referer that contains userinfo.
+	for _, ref := range []string{
+		"http://user:pass@dash.local/index.html",
+		"http://evil.example@dash.local/index.html",
+	} {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(`{"profile_id":"p1","display_name":"P1"}`))
+		req.RemoteAddr = "127.0.0.1:41234"
+		req.Host = "dash.local"
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Referer", ref)
+		rec := httptest.NewRecorder()
+		trustedHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("Referer %q: got %d (%s), want 403", ref, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 2. Inspect all X-Forwarded-Proto values (multiple headers and comma-separated).
+	protoCases := []struct {
+		name   string
+		protos []string
+		origin string
+		want   int
+	}{
+		{
+			name:   "multiple headers http then https rejects http origin",
+			protos: []string{"http", "https"},
+			origin: "http://dash.local",
+			want:   http.StatusForbidden,
+		},
+		{
+			name:   "multiple headers http then https accepts https origin",
+			protos: []string{"http", "https"},
+			origin: "https://dash.local",
+			want:   http.StatusOK,
+		},
+		{
+			name:   "comma-separated http and https rejects http origin",
+			protos: []string{"http, https"},
+			origin: "http://dash.local",
+			want:   http.StatusForbidden,
+		},
+		{
+			name:   "comma-separated https and http accepts https origin",
+			protos: []string{"https, http"},
+			origin: "https://dash.local",
+			want:   http.StatusOK,
+		},
+	}
+	for _, tc := range protoCases {
+		t.Run(tc.name, func(t *testing.T) {
+			req := httptest.NewRequest(http.MethodPost, "/api/v1/profiles", strings.NewReader(`{"profile_id":"p2","display_name":"P2"}`))
+			req.RemoteAddr = "127.0.0.1:41234"
+			req.Host = "dash.local"
+			req.Header.Set("Content-Type", "application/json")
+			req.Header.Set("Origin", tc.origin)
+			for _, p := range tc.protos {
+				req.Header.Add("X-Forwarded-Proto", p)
+			}
+			rec := httptest.NewRecorder()
+			trustedHandler.ServeHTTP(rec, req)
+			if rec.Code != tc.want {
+				t.Fatalf("got %d (%s), want %d", rec.Code, rec.Body.String(), tc.want)
+			}
+		})
 	}
 }

@@ -122,13 +122,17 @@ func TestResolveLatestRejectsNonZipAndSymlinks(t *testing.T) {
 		t.Fatalf("expected error for non-ZIP apk")
 	}
 
-	// Symlink directory must be rejected.
+	// Symlink directory must be rejected with or without a trailing slash.
 	realDir := t.TempDir()
+	writeFakeAPK(t, filepath.Join(realDir, "phonemon-2026.12.21_0815-beef222.apk"), []byte("apk"))
 	linkDir := filepath.Join(t.TempDir(), "link")
 	if err := os.Symlink(realDir, linkDir); err != nil {
 		t.Fatalf("symlink: %v", err)
 	}
 	if _, err := ResolveLatest(linkDir); err == nil {
 		t.Fatalf("expected error for symlink apk directory")
+	}
+	if _, err := ResolveLatest(linkDir + string(os.PathSeparator)); err == nil {
+		t.Fatalf("expected error for symlink apk directory with trailing slash")
 	}
 }

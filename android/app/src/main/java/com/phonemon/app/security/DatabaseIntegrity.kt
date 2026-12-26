@@ -27,7 +27,8 @@ object DatabaseIntegrity {
         media: List<MediaSessionRecord>,
         hotspots: List<HotspotSessionRecord>,
         heartbeats: List<HeartbeatRecord>,
-        includeMediaMetadata: Boolean = true
+        includeMediaMetadata: Boolean = true,
+        includeHeartbeatOsVersion: Boolean = true
     ): String {
         val md = MessageDigest.getInstance("SHA-256")
         updateField(md, "db-state-v1")
@@ -90,6 +91,9 @@ object DatabaseIntegrity {
             updateField(md, hb.deviceModel)
             updateField(md, hb.reportIntervalMinutes.toString())
             updateField(md, hb.source)
+            if (includeHeartbeatOsVersion) {
+                updateField(md, hb.osVersion)
+            }
         }
 
         return md.digest().joinToString("") { "%02x".format(it) }

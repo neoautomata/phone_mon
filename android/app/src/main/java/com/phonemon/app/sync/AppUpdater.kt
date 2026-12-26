@@ -155,23 +155,25 @@ object AppUpdater {
         var client: OkHttpClient? = null
         return try {
             client = buildClient(context, readTimeoutSec = 30, callTimeoutSec = 60)
-            val req = buildGetRequest(latestUrl, config)
-            client.newCall(req).execute().use { resp ->
-                val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
-                if (resp.code == 404) {
-                    return CheckResult.Unavailable("Server has no Android update available.")
-                }
-                if (!resp.isSuccessful) {
-                    val detail = SyncProtocol.truncateStatus(body)
-                    val msg = if (detail.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $detail"
-                    return CheckResult.Error(SyncProtocol.truncateStatus("Update check failed ($msg)."))
-                }
-                val meta = parseLatestMetadata(body)
-                    ?: return CheckResult.Error("Server returned invalid update metadata.")
-                if (isUpdateAvailable(currentVersion, meta.version)) {
-                    CheckResult.UpdateAvailable(meta)
-                } else {
-                    CheckResult.UpToDate(currentVersion = currentVersion, remoteVersion = meta.version)
+            SyncRunner.withNetworkLock {
+                val req = buildGetRequest(latestUrl, config)
+                client.newCall(req).execute().use { resp ->
+                    val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                    if (resp.code == 404) {
+                        return@withNetworkLock CheckResult.Unavailable("Server has no Android update available.")
+                    }
+                    if (!resp.isSuccessful) {
+                        val detail = SyncProtocol.truncateStatus(body)
+                        val msg = if (detail.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $detail"
+                        return@withNetworkLock CheckResult.Error(SyncProtocol.truncateStatus("Update check failed ($msg)."))
+                    }
+                    val meta = parseLatestMetadata(body)
+                        ?: return@withNetworkLock CheckResult.Error("Server returned invalid update metadata.")
+                    if (isUpdateAvailable(currentVersion, meta.version)) {
+                        CheckResult.UpdateAvailable(meta)
+                    } else {
+                        CheckResult.UpToDate(currentVersion = currentVersion, remoteVersion = meta.version)
+                    }
                 }
             }
         } catch (e: GeneralSecurityException) {
@@ -207,55 +209,57 @@ object AppUpdater {
         var client: OkHttpClient? = null
         return try {
             client = buildClient(context, readTimeoutSec = 120, callTimeoutSec = 180)
-            val req = buildGetRequest(downloadUrl, config)
-            client.newCall(req).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
-                    val detail = SyncProtocol.truncateStatus(body)
-                    val msg = if (detail.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $detail"
-                    return DownloadResult.Error(SyncProtocol.truncateStatus("Download failed ($msg)."))
-                }
-                val headerHash = resp.header(HEADER_APK_SHA256)?.trim()?.lowercase()
-                if (!headerHash.isNullOrEmpty() && headerHash != metadata.sha256.lowercase()) {
-                    return DownloadResult.Error("Server APK digest changed during download. Check for updates again.")
-                }
-                val bodyStream = resp.body?.byteStream()
-                    ?: return DownloadResult.Error("Server returned an empty APK response.")
-
-                val md = MessageDigest.getInstance("SHA-256")
-                var totalBytes = 0L
-                FileOutputStream(tmpFile).use { out ->
-                    val buf = ByteArray(16 * 1024)
-                    while (true) {
-                        val read = bodyStream.read(buf)
-                        if (read <= 0) break
-                        totalBytes += read
-                        if (totalBytes > MAX_APK_BYTES) {
-                            throw IOException("Downloaded APK exceeds the 100 MiB size limit.")
-                        }
-                        md.update(buf, 0, read)
-                        out.write(buf, 0, read)
+            SyncRunner.withNetworkLock {
+                val req = buildGetRequest(downloadUrl, config)
+                client.newCall(req).execute().use { resp ->
+                    if (!resp.isSuccessful) {
+                        val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                        val detail = SyncProtocol.truncateStatus(body)
+                        val msg = if (detail.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $detail"
+                        return@withNetworkLock DownloadResult.Error(SyncProtocol.truncateStatus("Download failed ($msg)."))
                     }
-                    out.fd.sync()
+                    val headerHash = resp.header(HEADER_APK_SHA256)?.trim()?.lowercase()
+                    if (!headerHash.isNullOrEmpty() && headerHash != metadata.sha256.lowercase()) {
+                        return@withNetworkLock DownloadResult.Error("Server APK digest changed during download. Check for updates again.")
+                    }
+                    val bodyStream = resp.body?.byteStream()
+                        ?: return@withNetworkLock DownloadResult.Error("Server returned an empty APK response.")
+
+                    val md = MessageDigest.getInstance("SHA-256")
+                    var totalBytes = 0L
+                    FileOutputStream(tmpFile).use { out ->
+                        val buf = ByteArray(16 * 1024)
+                        while (true) {
+                            val read = bodyStream.read(buf)
+                            if (read <= 0) break
+                            totalBytes += read
+                            if (totalBytes > MAX_APK_BYTES) {
+                                throw IOException("Downloaded APK exceeds the 100 MiB size limit.")
+                            }
+                            md.update(buf, 0, read)
+                            out.write(buf, 0, read)
+                        }
+                        out.fd.sync()
+                    }
+                    if (totalBytes != metadata.sizeBytes) {
+                        tmpFile.delete()
+                        return@withNetworkLock DownloadResult.Error("Downloaded APK size does not match server metadata.")
+                    }
+                    val actualSha = bytesToHex(md.digest())
+                    if (actualSha != metadata.sha256.lowercase()) {
+                        tmpFile.delete()
+                        return@withNetworkLock DownloadResult.Error("Downloaded APK failed SHA-256 integrity verification.")
+                    }
+                    if (finalFile.exists() && !finalFile.delete()) {
+                        tmpFile.delete()
+                        return@withNetworkLock DownloadResult.Error("Cannot replace previous cached APK file.")
+                    }
+                    if (!tmpFile.renameTo(finalFile)) {
+                        tmpFile.delete()
+                        return@withNetworkLock DownloadResult.Error("Cannot finalize downloaded APK file.")
+                    }
+                    DownloadResult.Success(finalFile, metadata)
                 }
-                if (totalBytes != metadata.sizeBytes) {
-                    tmpFile.delete()
-                    return DownloadResult.Error("Downloaded APK size does not match server metadata.")
-                }
-                val actualSha = bytesToHex(md.digest())
-                if (actualSha != metadata.sha256.lowercase()) {
-                    tmpFile.delete()
-                    return DownloadResult.Error("Downloaded APK failed SHA-256 integrity verification.")
-                }
-                if (finalFile.exists() && !finalFile.delete()) {
-                    tmpFile.delete()
-                    return DownloadResult.Error("Cannot replace previous cached APK file.")
-                }
-                if (!tmpFile.renameTo(finalFile)) {
-                    tmpFile.delete()
-                    return DownloadResult.Error("Cannot finalize downloaded APK file.")
-                }
-                DownloadResult.Success(finalFile, metadata)
             }
         } catch (e: GeneralSecurityException) {
             tmpFile.delete()

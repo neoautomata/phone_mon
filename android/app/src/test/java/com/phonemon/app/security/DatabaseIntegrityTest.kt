@@ -149,6 +149,65 @@ class DatabaseIntegrityTest {
     }
 
     @Test
+    fun computeStateDigestSupportsLegacyV6ModeWithoutHeartbeatOsVersion() {
+        val hbWithOs = listOf(
+            HeartbeatRecord(
+                timestampMs = 62_000L,
+                usageAccessGranted = true,
+                notificationAccessGranted = true,
+                accessibilityEnabled = true,
+                batteryOptIgnored = true,
+                appVersion = "1.0.0",
+                androidSdk = 35,
+                deviceModel = "Pixel",
+                osVersion = "Android 15"
+            )
+        )
+        val hbWithoutOs = listOf(hbWithOs[0].copy(osVersion = ""))
+
+        val v6DigestA = DatabaseIntegrity.computeStateDigest(
+            seq = 2L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = emptyList(),
+            hotspots = emptyList(),
+            heartbeats = hbWithOs,
+            includeMediaMetadata = true,
+            includeHeartbeatOsVersion = false
+        )
+        val v6DigestB = DatabaseIntegrity.computeStateDigest(
+            seq = 2L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = emptyList(),
+            hotspots = emptyList(),
+            heartbeats = hbWithoutOs,
+            includeMediaMetadata = true,
+            includeHeartbeatOsVersion = false
+        )
+        assertEquals(v6DigestA, v6DigestB)
+
+        val v7DigestWithOs = DatabaseIntegrity.computeStateDigest(
+            seq = 2L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = emptyList(),
+            hotspots = emptyList(),
+            heartbeats = hbWithOs
+        )
+        val v7DigestTamperedOs = DatabaseIntegrity.computeStateDigest(
+            seq = 2L,
+            apps = emptyList(),
+            pips = emptyList(),
+            media = emptyList(),
+            hotspots = emptyList(),
+            heartbeats = listOf(hbWithOs[0].copy(osVersion = "Android 14"))
+        )
+        assertNotEquals(v7DigestWithOs, v7DigestTamperedOs)
+        assertNotEquals(v6DigestA, v7DigestWithOs)
+    }
+
+    @Test
     fun rejectsInvalidSequenceNullKeyInvalidDerAndFingerprintMismatch() {
         val kp = generateKeyPair()
         val seq = 3L

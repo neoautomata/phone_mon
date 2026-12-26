@@ -129,9 +129,29 @@ func ResolveLatest(updatesDir, target string) (Release, error) {
 		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 
-	raw, err := os.ReadFile(manifestPath)
+	f, err := os.Open(manifestPath)
+	if err != nil {
+		return Release{}, fmt.Errorf("open latest.json: %w", err)
+	}
+	defer func() {
+		// Ignore close error on this read-only file handle because the manifest read already completed.
+		_ = f.Close()
+	}()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return Release{}, fmt.Errorf("stat open latest.json: %w", err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return Release{}, errors.New("latest.json must be a regular file")
+	}
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
 	if err != nil {
 		return Release{}, fmt.Errorf("read latest.json: %w", err)
+	}
+	if len(raw) == 0 || len(raw) > maxManifestBytes {
+		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 	var m manifestFile
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -286,6 +306,7 @@ func ResolveArtifact(updatesDir, target, artifactName string) (Release, Artifact
 }
 
 func validateDirNoSymlink(dir string) error {
+	dir = filepath.Clean(dir)
 	info, err := os.Lstat(dir)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {

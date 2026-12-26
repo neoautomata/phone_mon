@@ -9,6 +9,7 @@ import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 /**
  * Stores user-configured endpoint settings, pairing state, unlock verification state, and sync state.
@@ -327,6 +328,7 @@ class AppConfig(context: Context) {
         synchronized(configLock) {
             commitOrThrow(prefs.edit().clear())
             persistentStore.delete()
+            mirrorRestored.set(false)
         }
     }
 
@@ -367,8 +369,14 @@ class AppConfig(context: Context) {
     }
 
     private fun restoreFromPersistentMirrorIfNeeded() {
+        if (mirrorRestored.get()) return
         synchronized(configLock) {
-            val disk = persistentStore.load() ?: return
+            if (mirrorRestored.get()) return
+            val disk = persistentStore.load()
+            if (disk == null) {
+                mirrorRestored.set(true)
+                return
+            }
             val prefUrl = prefs.getString(KEY_INGEST_URL, "").orEmpty()
             val prefPaired = prefs.getBoolean(KEY_IS_PAIRED, false)
             val prefSeq = prefs.getLong(KEY_LAST_SEQ, 0L)
@@ -392,7 +400,10 @@ class AppConfig(context: Context) {
                 missingAlerts ||
                 missingClockBaseline
 
-            if (!needsRestore) return
+            if (!needsRestore) {
+                mirrorRestored.set(true)
+                return
+            }
 
             val editor = prefs.edit()
             if (prefUrl.isBlank() && disk.ingestBaseUrl.isNotBlank()) {
@@ -458,7 +469,9 @@ class AppConfig(context: Context) {
                 editor.putLong(KEY_CLOCK_ELAPSED_MS, disk.clockBaselineElapsedMs)
                 editor.putInt(KEY_CLOCK_BOOT_COUNT, disk.clockBaselineBootCount)
             }
-            if (!editor.commit()) {
+            if (editor.commit()) {
+                mirrorRestored.set(true)
+            } else {
                 Log.w(TAG, "Cannot commit restored configuration to SharedPreferences.")
             }
         }
@@ -551,6 +564,7 @@ class AppConfig(context: Context) {
         const val DEFAULT_KEY_ALIAS = "phonemon_device_signing_key"
         private const val TAG = "AppConfig"
         private val configLock = Any()
+        private val mirrorRestored = AtomicBoolean(false)
         private const val PREFS_NAME = "phonemon_config"
         private const val PERSISTENT_FILE_NAME = "phonemon_persistent_config.json"
         private const val KEY_INGEST_URL = "ingest_base_url"

@@ -2,9 +2,9 @@
 set -euo pipefail
 CDPATH=""
 
-# Verify that changes to the Android app increment versionCode in android/app/build.gradle.kts.
+# Check that changes to the Android app increment versionCode in android/app/build.gradle.kts.
 # Copy this script into .git/hooks/ (never symlink it into the repository) so repository edits
-# cannot modify host Git hooks.
+# cannot change host Git hooks.
 # Supports both Jujutsu (jj) and Git (pre-commit / pre-push).
 # Set PHONEMON_SKIP_VERSION_CODE_CHECK=1 to bypass this check in exceptional cases.
 

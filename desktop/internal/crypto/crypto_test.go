@@ -86,3 +86,35 @@ func TestLoadOrCreateSoftwareSignerPersistsAndRejectsSymlink(t *testing.T) {
 		t.Fatalf("key file mode = %o, want 0600", info.Mode().Perm())
 	}
 }
+
+func TestSignPayloadHashTokenAndCanonicalPairPayload(t *testing.T) {
+	signer, err := NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+
+	tokenHash := HashToken("  my-secret-token \n")
+	wantHash := SHA256Hex([]byte("my-secret-token"))
+	if tokenHash != wantHash {
+		t.Fatalf("HashToken = %q, want %q", tokenHash, wantHash)
+	}
+
+	spkiHash := SHA256Hex(signer.PublicKeySPKI())
+	payload := CanonicalPairPayload("pc-linux-alex", "ABCDEF", 1700000000000, "1234ABCD")
+	wantPayload := "pair-v1\npc-linux-alex\nabcdef\n1700000000000\n1234abcd"
+	if string(payload) != wantPayload {
+		t.Fatalf("CanonicalPairPayload = %q, want %q", string(payload), wantPayload)
+	}
+
+	pairPayload := CanonicalPairPayload("pc-linux-alex", tokenHash, 1700000000000, spkiHash)
+	sig, err := signer.SignPayload(pairPayload)
+	if err != nil {
+		t.Fatalf("SignPayload: %v", err)
+	}
+	if !VerifySignature(signer.PublicKeySPKI(), pairPayload, sig) {
+		t.Fatalf("VerifySignature returned false for valid SignPayload signature")
+	}
+	if VerifySignature(signer.PublicKeySPKI(), append(pairPayload, '!'), sig) {
+		t.Fatalf("VerifySignature returned true for modified payload")
+	}
+}

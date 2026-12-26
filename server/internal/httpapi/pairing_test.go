@@ -1491,3 +1491,179 @@ func TestIngestAppUpdateSignedEnforcement(t *testing.T) {
 		t.Fatalf("expected 200 and exact APK payload for signed /app/download, got %d", dlRec.Code)
 	}
 }
+
+func TestUpdateEndpointsFailClosedWhenRequireDeviceSigTrue(t *testing.T) {
+	store, err := storage.OpenSQLite(filepath.Join(t.TempDir(), "test.db"))
+	if err != nil {
+		t.Fatalf("OpenSQLite: %v", err)
+	}
+	defer func() {
+		if cerr := store.Close(); cerr != nil {
+			t.Errorf("close store: %v", cerr)
+		}
+	}()
+
+	updatesDir := t.TempDir()
+	androidDir := filepath.Join(updatesDir, "android")
+	linuxDir := filepath.Join(updatesDir, "linux-amd64")
+	if err := os.MkdirAll(androidDir, 0o700); err != nil {
+		t.Fatalf("mkdir android: %v", err)
+	}
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir linux: %v", err)
+	}
+
+	apkPayload := append([]byte{'P', 'K', 0x03, 0x04}, []byte("shared-cn-apk-bytes")...)
+	if err := os.WriteFile(filepath.Join(androidDir, "phonemon-2026.12.26_0900-abc1234.apk"), apkPayload, 0o600); err != nil {
+		t.Fatalf("write apk: %v", err)
+	}
+	agentPayload := []byte("elf-agentd-binary")
+	if err := os.WriteFile(filepath.Join(linuxDir, "phonemon-agentd"), agentPayload, 0o600); err != nil {
+		t.Fatalf("write agentd: %v", err)
+	}
+	manifest := `{"version":"2026.12.26_0900-abc1234","target":"linux-amd64","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd"}]}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	nowMs := int64(1700000000000)
+	signedHandler := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		UpdatesDir:        updatesDir,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	pairDevice := func(devID, certCN string) *ecdsa.PrivateKey {
+		t.Helper()
+		rawStart, err := json.Marshal(map[string]string{"device_id": devID})
+		if err != nil {
+			t.Fatalf("marshal start pairing: %v", err)
+		}
+		startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader(rawStart))
+		startReq.Header.Set("Content-Type", "application/json")
+		startRec := httptest.NewRecorder()
+		signedHandler.ServeHTTP(startRec, startReq)
+		if startRec.Code != http.StatusOK {
+			t.Fatalf("start pairing %s: %d %s", devID, startRec.Code, startRec.Body.String())
+		}
+		var startResp struct {
+			PairingToken string `json:"pairing_token"`
+		}
+		if err := json.Unmarshal(startRec.Body.Bytes(), &startResp); err != nil {
+			t.Fatalf("decode start pairing: %v", err)
+		}
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			t.Fatalf("generate key: %v", err)
+		}
+		spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+		if err != nil {
+			t.Fatalf("marshal spki: %v", err)
+		}
+		pairCanonical := deviceauth.CanonicalPairPayload(devID, deviceauth.HashToken(startResp.PairingToken), nowMs, deviceauth.SHA256Hex(spki))
+		pairDigest := sha256.Sum256(pairCanonical)
+		pairSig, err := ecdsa.SignASN1(rand.Reader, priv, pairDigest[:])
+		if err != nil {
+			t.Fatalf("sign pair: %v", err)
+		}
+		pairBody, err := json.Marshal(map[string]any{
+			"device_id":           devID,
+			"device_label":        devID,
+			"pairing_token":       startResp.PairingToken,
+			"public_key_spki_b64": base64.StdEncoding.EncodeToString(spki),
+			"timestamp_ms":        nowMs,
+			"signature_b64":       base64.StdEncoding.EncodeToString(pairSig),
+			"hardware_backed":     true,
+		})
+		if err != nil {
+			t.Fatalf("marshal pair request: %v", err)
+		}
+		pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+		pairReq.Header.Set("Content-Type", "application/json")
+		pairReq.Header.Set("X-Client-Cert-CN", certCN)
+		pairRec := httptest.NewRecorder()
+		signedHandler.ServeHTTP(pairRec, pairReq)
+		if pairRec.Code != http.StatusOK {
+			t.Fatalf("pair %s failed: %d %s", devID, pairRec.Code, pairRec.Body.String())
+		}
+		return priv
+	}
+
+	// Pair two devices under the same client cert CN to mirror production shared-CN mTLS.
+	priv1 := pairDevice("shared-dev-1", "shared-family-cert")
+	_ = pairDevice("shared-dev-2", "shared-family-cert")
+
+	updatePaths := []string{
+		"/ingest/v1/app/latest",
+		"/ingest/v1/app/download",
+		"/ingest/v1/client/linux-amd64/latest",
+		"/ingest/v1/client/linux-amd64/download/phonemon-agentd",
+	}
+
+	// 1. Unsigned requests fail closed with 401 on shared CN, unknown CN, and unpaired query device_id.
+	for _, path := range updatePaths {
+		for _, tc := range []struct {
+			name   string
+			url    string
+			certCN string
+		}{
+			{name: "shared_cn", url: path, certCN: "shared-family-cert"},
+			{name: "unknown_cn", url: path, certCN: "unknown-cert"},
+			{name: "unpaired_query_id", url: path + "?device_id=unpaired-dev", certCN: "unknown-cert"},
+		} {
+			req := httptest.NewRequest(http.MethodGet, tc.url, nil)
+			req.Header.Set("X-Client-Cert-CN", tc.certCN)
+			rec := httptest.NewRecorder()
+			signedHandler.ServeHTTP(rec, req)
+			if rec.Code != http.StatusUnauthorized {
+				t.Fatalf("unsigned %s (%s): got %d (%s), want 401", path, tc.name, rec.Code, rec.Body.String())
+			}
+		}
+	}
+
+	// 2. Signed requests succeed on all 4 update endpoints when RequireDeviceSig is true.
+	for i, path := range updatePaths {
+		seq := uint64(i + 1)
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Client-Cert-CN", "shared-family-cert")
+		canonical := deviceauth.CanonicalRequestPayload(http.MethodGet, req.URL.Path, "shared-dev-1", nowMs, seq, deviceauth.SHA256Hex(nil))
+		d := sha256.Sum256(canonical)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv1, d[:])
+		if err != nil {
+			t.Fatalf("sign %s: %v", path, err)
+		}
+		req.Header.Set("X-PhoneMon-Device-Id", "shared-dev-1")
+		req.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+		req.Header.Set("X-PhoneMon-Seq", strconv.FormatUint(seq, 10))
+		req.Header.Set("X-PhoneMon-Signature", base64.StdEncoding.EncodeToString(sig))
+		rec := httptest.NewRecorder()
+		signedHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("signed %s: got %d (%s), want 200", path, rec.Code, rec.Body.String())
+		}
+	}
+
+	// 3. Unsigned requests still work when RequireDeviceSig is false.
+	unsignedHandler := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		UpdatesDir:        updatesDir,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+	for _, path := range updatePaths {
+		req := httptest.NewRequest(http.MethodGet, path, nil)
+		req.Header.Set("X-Client-Cert-CN", "unknown-cert")
+		rec := httptest.NewRecorder()
+		unsignedHandler.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("unsigned with RequireDeviceSig=false %s: got %d (%s), want 200", path, rec.Code, rec.Body.String())
+		}
+	}
+}

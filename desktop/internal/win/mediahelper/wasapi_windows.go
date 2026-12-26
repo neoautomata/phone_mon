@@ -68,26 +68,43 @@ type propertyKey struct {
 	PID   uint32
 }
 
-// propVariant matches the 64-bit Windows PROPVARIANT layout (24 bytes on amd64/arm64).
-type propVariant struct {
+// propVariantUint32 matches the 64-bit Windows PROPVARIANT layout for VT_UI4 values.
+type propVariantUint32 struct {
 	VT         uint16
 	Reserved1  uint16
 	Reserved2  uint16
 	Reserved3  uint16
-	Val        uintptr
+	Val        uint32
+	Reserved4  uint32
 	ValPadding uintptr
 }
 
-func comVtableSlot(obj uintptr, index uintptr) uintptr {
-	vtable := *(*uintptr)(unsafe.Pointer(obj))
-	return *(*uintptr)(unsafe.Pointer(vtable + index*unsafe.Sizeof(uintptr(0))))
+// propVariantLPWSTR matches the 64-bit Windows PROPVARIANT layout for VT_LPWSTR values.
+type propVariantLPWSTR struct {
+	VT         uint16
+	Reserved1  uint16
+	Reserved2  uint16
+	Reserved3  uint16
+	Val        *uint16
+	ValPadding uintptr
 }
 
-func comRelease(obj uintptr) {
-	if obj == 0 {
+type comVTable [16]uintptr
+
+type comObject struct {
+	vtable *comVTable
+}
+
+func comVtableSlot(obj *comObject, index uintptr) uintptr {
+	return obj.vtable[index]
+}
+
+func comRelease(obj *comObject) {
+	if obj == nil {
 		return
 	}
-	_, _, _ = syscall.SyscallN(comVtableSlot(obj, 2), obj)
+	// Ignore COM Release reference count return value.
+	_, _, _ = syscall.SyscallN(comVtableSlot(obj, 2), uintptr(unsafe.Pointer(obj)))
 }
 
 // queryDefaultAudioOutput queries the active default WASAPI multimedia render endpoint
@@ -96,15 +113,18 @@ func queryDefaultAudioOutput() string {
 	runtime.LockOSThread()
 	defer runtime.UnlockOSThread()
 
+	// CoInitializeEx returns an HRESULT in hr and does not set GetLastError.
 	hr, _, _ := procCoInitializeEx.Call(0, coinitMultithreaded)
-	// S_OK (0) or S_FALSE (1) require a matching CoUninitialize; RPC_E_CHANGED_MODE (0x80010106) does not.
+	// S_OK (0) or S_FALSE (1) require a matching CoUninitialize call. RPC_E_CHANGED_MODE does not.
 	if hr == 0 || hr == 1 {
 		defer func() {
+			// CoUninitialize returns void so secondary return values have no meaning.
 			_, _, _ = procCoUninitialize.Call()
 		}()
 	}
 
-	var enumerator uintptr
+	var enumerator *comObject
+	// CoCreateInstance returns an HRESULT in hr and does not set GetLastError.
 	hr, _, _ = procCoCreateInstance.Call(
 		uintptr(unsafe.Pointer(&clsidMMDeviceEnumerator)),
 		0,
@@ -112,34 +132,34 @@ func queryDefaultAudioOutput() string {
 		uintptr(unsafe.Pointer(&iidIMMDeviceEnumerator)),
 		uintptr(unsafe.Pointer(&enumerator)),
 	)
-	if hr != 0 || enumerator == 0 {
+	if hr != 0 || enumerator == nil {
 		return "speaker"
 	}
 	defer comRelease(enumerator)
 
-	// IMMDeviceEnumerator::GetDefaultAudioEndpoint (vtable slot 4)
-	var device uintptr
+	var device *comObject
+	// GetDefaultAudioEndpoint (vtable slot 4) returns an HRESULT in hr and does not set GetLastError.
 	hr, _, _ = syscall.SyscallN(
 		comVtableSlot(enumerator, 4),
-		enumerator,
+		uintptr(unsafe.Pointer(enumerator)),
 		eRender,
 		eMultimedia,
 		uintptr(unsafe.Pointer(&device)),
 	)
-	if hr != 0 || device == 0 {
+	if hr != 0 || device == nil {
 		return "speaker"
 	}
 	defer comRelease(device)
 
-	// IMMDevice::OpenPropertyStore (vtable slot 4)
-	var store uintptr
+	var store *comObject
+	// OpenPropertyStore (vtable slot 4) returns an HRESULT in hr and does not set GetLastError.
 	hr, _, _ = syscall.SyscallN(
 		comVtableSlot(device, 4),
-		device,
+		uintptr(unsafe.Pointer(device)),
 		stgmRead,
 		uintptr(unsafe.Pointer(&store)),
 	)
-	if hr != 0 || store == 0 {
+	if hr != 0 || store == nil {
 		return "speaker"
 	}
 	defer comRelease(store)
@@ -149,12 +169,12 @@ func queryDefaultAudioOutput() string {
 	return classify.AudioOutput(instanceID, int(formFactor))
 }
 
-func readPropUint32(store uintptr, key *propertyKey) uint32 {
-	var pv propVariant
+func readPropUint32(store *comObject, key *propertyKey) uint32 {
+	var pv propVariantUint32
 	// IPropertyStore::GetValue (vtable slot 5)
 	hr, _, _ := syscall.SyscallN(
 		comVtableSlot(store, 5),
-		store,
+		uintptr(unsafe.Pointer(store)),
 		uintptr(unsafe.Pointer(key)),
 		uintptr(unsafe.Pointer(&pv)),
 	)
@@ -162,20 +182,21 @@ func readPropUint32(store uintptr, key *propertyKey) uint32 {
 		return 0
 	}
 	defer func() {
+		// Ignore PropVariantClear HRESULT after reading the property value.
 		_, _, _ = procPropVariantClear.Call(uintptr(unsafe.Pointer(&pv)))
 	}()
 	if pv.VT == vtUI4 {
-		return uint32(pv.Val)
+		return pv.Val
 	}
 	return 0
 }
 
-func readPropString(store uintptr, key *propertyKey) string {
-	var pv propVariant
+func readPropString(store *comObject, key *propertyKey) string {
+	var pv propVariantLPWSTR
 	// IPropertyStore::GetValue (vtable slot 5)
 	hr, _, _ := syscall.SyscallN(
 		comVtableSlot(store, 5),
-		store,
+		uintptr(unsafe.Pointer(store)),
 		uintptr(unsafe.Pointer(key)),
 		uintptr(unsafe.Pointer(&pv)),
 	)
@@ -183,10 +204,11 @@ func readPropString(store uintptr, key *propertyKey) string {
 		return ""
 	}
 	defer func() {
+		// Ignore PropVariantClear HRESULT after copying the property string.
 		_, _, _ = procPropVariantClear.Call(uintptr(unsafe.Pointer(&pv)))
 	}()
-	if pv.VT == vtLPWSTR && pv.Val != 0 {
-		return windows.UTF16PtrToString((*uint16)(unsafe.Pointer(pv.Val)))
+	if pv.VT == vtLPWSTR && pv.Val != nil {
+		return windows.UTF16PtrToString(pv.Val)
 	}
 	return ""
 }

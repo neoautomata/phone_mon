@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"strings"
 	"sync"
 	"time"
 
@@ -357,9 +358,67 @@ func (c *Coordinator) HandleLifecycleTransition(
 	return c.syncUserLocked(syncCtx, user)
 }
 
+func isCriticalAlert(alert string) bool {
+	return alert == "db_integrity_seal_mismatch" ||
+		alert == "clock_edit_detected" ||
+		strings.HasPrefix(alert, "bios_clock_jump_backward") ||
+		strings.HasPrefix(alert, "clock_jump_backward") ||
+		strings.HasPrefix(alert, "clock_jump_forward") ||
+		strings.Contains(alert, "_seal_") ||
+		strings.Contains(alert, "_clock_")
+}
+
 func trimAlerts(in []string, maxCount int) []string {
-	if len(in) <= maxCount {
-		return in
+	if maxCount <= 0 || len(in) == 0 {
+		return nil
 	}
-	return in[len(in)-maxCount:]
+	seen := make(map[string]struct{}, len(in))
+	deduped := make([]string, 0, len(in))
+	for _, raw := range in {
+		a := strings.TrimSpace(raw)
+		if a == "" {
+			continue
+		}
+		if _, dup := seen[a]; dup {
+			continue
+		}
+		seen[a] = struct{}{}
+		deduped = append(deduped, a)
+	}
+	if len(deduped) <= maxCount {
+		return deduped
+	}
+
+	var criticalIdx []int
+	var otherIdx []int
+	for i, a := range deduped {
+		if isCriticalAlert(a) {
+			criticalIdx = append(criticalIdx, i)
+		} else {
+			otherIdx = append(otherIdx, i)
+		}
+	}
+
+	keep := make([]bool, len(deduped))
+	if len(criticalIdx) >= maxCount {
+		for _, idx := range criticalIdx[len(criticalIdx)-maxCount:] {
+			keep[idx] = true
+		}
+	} else {
+		for _, idx := range criticalIdx {
+			keep[idx] = true
+		}
+		rem := maxCount - len(criticalIdx)
+		for _, idx := range otherIdx[len(otherIdx)-rem:] {
+			keep[idx] = true
+		}
+	}
+
+	out := make([]string, 0, maxCount)
+	for i, a := range deduped {
+		if keep[i] {
+			out = append(out, a)
+		}
+	}
+	return out
 }

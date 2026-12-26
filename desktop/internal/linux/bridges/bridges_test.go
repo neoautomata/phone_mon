@@ -35,4 +35,13 @@ func TestInstallAllWritesAllBridges(t *testing.T) {
 	if !strings.Contains(string(dconfBytes), "disabled-extensions=@as []") {
 		t.Fatalf("expected GVariant typed empty array in 00-phonemon, got:\n%s", string(dconfBytes))
 	}
+
+	unitBytes, err := os.ReadFile(filepath.Join(root, "etc/systemd/system/phonemon-agentd.service"))
+	if err != nil {
+		t.Fatalf("read systemd unit: %v", err)
+	}
+	unitText := string(unitBytes)
+	if !strings.Contains(unitText, "/etc/dconf/db ") || strings.Contains(unitText, "/etc/dconf/db/local.d") {
+		t.Fatalf("expected ReadWritePaths to grant /etc/dconf/db for dconf update, got:\n%s", unitText)
+	}
 }

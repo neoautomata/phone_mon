@@ -3,6 +3,7 @@ package runner
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -325,5 +326,136 @@ func TestCoordinatorAdoptsServerReportInterval(t *testing.T) {
 	})
 	if got := coord2.EffectiveReportInterval(user.DeviceID); got != 1 {
 		t.Fatalf("restarted Coordinator EffectiveReportInterval = %d, want 1", got)
+	}
+}
+
+func TestTrimAlertsDeduplicatesAndRetainsCriticalTamperAlerts(t *testing.T) {
+	t.Run("deduplicates while preserving order", func(t *testing.T) {
+		in := []string{"poll_a", "poll_b", "poll_a", " ", "db_integrity_seal_mismatch", "poll_b", "poll_c"}
+		got := trimAlerts(in, 16)
+		want := []string{"poll_a", "poll_b", "db_integrity_seal_mismatch", "poll_c"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("trimAlerts = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("repetitive poll alerts cannot evict tamper alerts when capped at 16", func(t *testing.T) {
+		critical := []string{
+			"db_integrity_seal_mismatch",
+			"bios_clock_jump_backward:-7200s",
+			"clock_jump_backward:-300s",
+			"clock_edit_detected",
+			"custom_seal_check_failed",
+			"server_clock_drift:900s",
+		}
+		var in []string
+		in = append(in, critical...)
+		for i := 0; i < 25; i++ {
+			in = append(in, fmt.Sprintf("poll_helper_unavailable_%02d", i))
+			in = append(in, "poll_helper_unavailable_dup")
+		}
+
+		got := trimAlerts(in, 16)
+		if len(got) != 16 {
+			t.Fatalf("len(trimAlerts) = %d, want 16", len(got))
+		}
+		for _, wantAlert := range critical {
+			if !slices.Contains(got, wantAlert) {
+				t.Fatalf("critical alert %q was evicted; got %v", wantAlert, got)
+			}
+		}
+		// Order of critical alerts must stay intact at the front.
+		if !slices.Equal(got[:len(critical)], critical) {
+			t.Fatalf("critical alert order changed: got %v, want prefix %v", got[:len(critical)], critical)
+		}
+	})
+
+	t.Run("handles more than maxCount critical alerts and empty bounds", func(t *testing.T) {
+		var manyCritical []string
+		for i := 0; i < 20; i++ {
+			manyCritical = append(manyCritical, fmt.Sprintf("clock_jump_backward:-%ds", i+1))
+		}
+		got := trimAlerts(manyCritical, 16)
+		if len(got) != 16 {
+			t.Fatalf("len(trimAlerts) = %d, want 16", len(got))
+		}
+		if got[0] != "clock_jump_backward:-5s" || got[15] != "clock_jump_backward:-20s" {
+			t.Fatalf("unexpected tail of critical alerts: first=%q last=%q", got[0], got[15])
+		}
+		if got := trimAlerts(nil, 16); got != nil {
+			t.Fatalf("trimAlerts(nil, 16) = %v, want nil", got)
+		}
+		if got := trimAlerts([]string{"a"}, 0); got != nil {
+			t.Fatalf("trimAlerts([a], 0) = %v, want nil", got)
+		}
+	})
+}
+
+func TestHandleLifecycleTransitionClosesSessionFlushesAndUploads(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(":memory:")
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	cfg := config.Config{
+		ReportIntervalMinutes: 15,
+		MonitoredUsers:        []config.MonitoredUser{user},
+	}
+	clk := &fakeClock{wallMs: 1700000000000, bootMs: 10_000, bootID: "boot-1"}
+	eng := tracker.NewEngine(map[string]string{"1001": "pc-linux-alex"})
+	tr := &fakeTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: clk.wallMs, PairedVerified: true},
+	}
+	coord := New(cfg, PlatformInfo{AppVersion: "2026.12.24_1400", Platform: "linux"}, clk, eng, st, tr, map[string]crypto.Signer{
+		"pc-linux-alex": signer,
+	})
+	health := HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: true, ServiceWatchdogOK: true}
+
+	for _, source := range []string{"shutdown", "sleep", "user_logout"} {
+		t.Run(source, func(t *testing.T) {
+			eng.SetScreenActive(user.AccountID, true, clk.wallMs)
+			eng.SetForeground(user.AccountID, "org.mozilla.firefox", "Firefox", clk.wallMs)
+
+			clk.wallMs += 5 * 60 * 1000
+			clk.bootMs += 5 * 60 * 1000
+			tr.pingResp.ServerTimeMs = clk.wallMs
+			prevUploads := tr.uploadCnt
+
+			if err := coord.HandleLifecycleTransition(ctx, user, source, health); err != nil {
+				t.Fatalf("HandleLifecycleTransition(%s): %v", source, err)
+			}
+			if tr.uploadCnt != prevUploads+1 {
+				t.Fatalf("uploadCnt = %d, want %d", tr.uploadCnt, prevUploads+1)
+			}
+			if len(tr.lastBatch.Heartbeats) != 1 || tr.lastBatch.Heartbeats[0].Source != source {
+				t.Fatalf("unexpected heartbeats: %+v", tr.lastBatch.Heartbeats)
+			}
+			if len(tr.lastBatch.AppSessions) < 2 {
+				t.Fatalf("expected closed screen_on and foreground sessions, got %+v", tr.lastBatch.AppSessions)
+			}
+			pending, maxID, err := st.LoadPending(ctx, user.DeviceID, signer)
+			if err != nil {
+				t.Fatalf("LoadPending: %v", err)
+			}
+			if maxID != 0 || len(pending.Heartbeats) != 0 {
+				t.Fatalf("expected pending queue acked after upload, got maxID=%d pending=%+v", maxID, pending)
+			}
+		})
 	}
 }

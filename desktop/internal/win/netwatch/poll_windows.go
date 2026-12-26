@@ -58,6 +58,9 @@ func listAdapters() []AdapterInfo {
 		if err != syscall.ERROR_BUFFER_OVERFLOW {
 			return nil
 		}
+		if size == 0 || size > 4*1024*1024 {
+			return nil
+		}
 	}
 	if !ok || len(buf) == 0 {
 		return nil

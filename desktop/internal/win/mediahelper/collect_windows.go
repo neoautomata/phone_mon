@@ -8,11 +8,17 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"os"
 	"os/exec"
+	"path/filepath"
 	"strings"
 	"syscall"
 	"time"
+
+	"golang.org/x/sys/windows"
 )
+
+const maxMediaStderrBytes = 16 * 1024
 
 const psMediaPollScript = `
 $ErrorActionPreference = 'SilentlyContinue'
@@ -58,23 +64,52 @@ type rawPSMedia struct {
 	Artist    string `json:"artist"`
 }
 
-// Run polls Windows WinRT GSMTC media playback and audio output in the current user session
-// and writes newline-delimited JSON Event records to w until ctx is canceled.
+type limitedStderrWriter struct {
+	dst       io.Writer
+	remaining int
+}
+
+func (w *limitedStderrWriter) Write(p []byte) (int, error) {
+	if w.remaining <= 0 {
+		return len(p), nil
+	}
+	chunk := p
+	if len(chunk) > w.remaining {
+		chunk = chunk[:w.remaining]
+	}
+	w.remaining -= len(chunk)
+	// Ignore stderr write errors because media telemetry does not depend on stderr forwarding.
+	_, _ = w.dst.Write(chunk)
+	return len(p), nil
+}
+
+func powershellPath() string {
+	root, err := windows.GetSystemWindowsDirectory()
+	if err != nil || strings.TrimSpace(root) == "" {
+		root = `C:\Windows`
+	}
+	return filepath.Join(root, "System32", "WindowsPowerShell", "v1.0", "powershell.exe")
+}
+
+// Run polls Windows WinRT GSMTC media playback and audio output in the user session.
+// It writes newline-delimited JSON Event records to w until the caller cancels ctx.
 func Run(ctx context.Context, w io.Writer) error {
 	enc := json.NewEncoder(w)
 	if err := enc.Encode(Event{Type: "keepalive", TSMs: time.Now().UnixMilli()}); err != nil {
 		return err
 	}
 
+	// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- The path comes from GetSystemWindowsDirectory and psMediaPollScript is a compile-time constant.
 	cmd := exec.CommandContext(
 		ctx,
-		"powershell.exe",
+		powershellPath(),
 		"-NoProfile",
 		"-NonInteractive",
 		"-WindowStyle", "Hidden",
 		"-Command", psMediaPollScript,
 	)
 	cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true}
+	cmd.Stderr = &limitedStderrWriter{dst: os.Stderr, remaining: maxMediaStderrBytes}
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
 		return fmt.Errorf("create media powershell pipe: %w", err)
@@ -82,10 +117,16 @@ func Run(ctx context.Context, w io.Writer) error {
 	if err := cmd.Start(); err != nil {
 		return fmt.Errorf("start media powershell helper: %w", err)
 	}
+	waited := false
 	defer func() {
+		if waited {
+			return
+		}
 		if cmd.Process != nil {
+			// Ignore kill error because the PowerShell process may already have exited.
 			_ = cmd.Process.Kill()
 		}
+		// Ignore wait error during early exit because the caller already returns an encode error.
 		_ = cmd.Wait()
 	}()
 
@@ -117,8 +158,14 @@ func Run(ctx context.Context, w io.Writer) error {
 			return fmt.Errorf("encode media event: %w", err)
 		}
 	}
-	if err := scanner.Err(); err != nil && ctx.Err() == nil {
-		return fmt.Errorf("read media helper output: %w", err)
+	scanErr := scanner.Err()
+	waited = true
+	waitErr := cmd.Wait()
+	if scanErr != nil && ctx.Err() == nil {
+		return fmt.Errorf("read media helper output: %w", scanErr)
+	}
+	if waitErr != nil && ctx.Err() == nil {
+		return fmt.Errorf("media powershell helper exited: %w", waitErr)
 	}
 	return nil
 }

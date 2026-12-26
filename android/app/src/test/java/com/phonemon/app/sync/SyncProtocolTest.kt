@@ -1,6 +1,5 @@
 package com.phonemon.app.sync
 
-import com.phonemon.app.storage.ConfigValidator
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
@@ -8,69 +7,6 @@ import org.junit.Test
 import java.io.ByteArrayInputStream
 
 class SyncProtocolTest {
-    @Test
-    fun validatesAndNormalizesIngestBaseUrl() {
-        val validCases = listOf(
-            "https://mon.example.com/ingest/v1" to "https://mon.example.com/ingest/v1",
-            "  https://mon.example.com/ingest/v1///  " to "https://mon.example.com/ingest/v1",
-            "HTTPS://MON.EXAMPLE.COM:8443/ingest/v1/" to "https://mon.example.com:8443/ingest/v1",
-            "https://mon.example.com" to "https://mon.example.com"
-        )
-        for ((raw, expected) in validCases) {
-            val result = ConfigValidator.validateIngestBaseUrl(raw)
-            assertTrue("Expected valid URL for '$raw'", result is ConfigValidator.ValidationResult.Valid)
-            assertEquals(expected, (result as ConfigValidator.ValidationResult.Valid).normalized)
-        }
-
-        val invalidCases = listOf(
-            "",
-            "   ",
-            "http://mon.example.com/ingest/v1",
-            "ftp://mon.example.com/ingest/v1",
-            "not-a-url",
-            "https://user:pass@mon.example.com/ingest/v1",
-            "https://user@mon.example.com/ingest/v1",
-            "https://mon.example.com/ingest/v1?token=1",
-            "https://mon.example.com/ingest/v1?",
-            "https://mon.example.com/ingest/v1#section",
-            "https://mon.example.com/ingest/v1#"
-        )
-        for (raw in invalidCases) {
-            val result = ConfigValidator.validateIngestBaseUrl(raw)
-            assertTrue("Expected invalid URL for '$raw'", result is ConfigValidator.ValidationResult.Invalid)
-        }
-    }
-
-    @Test
-    fun validatesDeviceId() {
-        val validIds = listOf(
-            "a",
-            "android-1234abcd",
-            "kid.pixel_7a-01",
-            "A".repeat(64),
-            "  device_1  "
-        )
-        for (raw in validIds) {
-            val result = ConfigValidator.validateDeviceId(raw)
-            assertTrue("Expected valid device ID for '$raw'", result is ConfigValidator.ValidationResult.Valid)
-            assertEquals(raw.trim(), (result as ConfigValidator.ValidationResult.Valid).normalized)
-        }
-
-        val invalidIds = listOf(
-            "",
-            "   ",
-            "A".repeat(65),
-            "device with spaces",
-            "device/slash",
-            "device@host",
-            "device\$id"
-        )
-        for (raw in invalidIds) {
-            val result = ConfigValidator.validateDeviceId(raw)
-            assertTrue("Expected invalid device ID for '$raw'", result is ConfigValidator.ValidationResult.Invalid)
-        }
-    }
-
     @Test
     fun parsesServerReportAck() {
         val accepted = SyncProtocol.parseReportAck("""{"status":"accepted","batch_id":"b1"}""")
@@ -166,25 +102,55 @@ class SyncProtocolTest {
     }
 
     @Test
-    fun validatesReportIntervalMinutes() {
-        val valid5 = ConfigValidator.validateReportIntervalMinutes("5")
-        assertTrue(valid5 is ConfigValidator.ValidationResult.Valid)
-        assertEquals("5", (valid5 as ConfigValidator.ValidationResult.Valid).normalized)
+    fun classifiesQuarantinableReportRejections() {
+        // Row-level rejections are eligible for quarantine.
+        assertTrue(SyncProtocol.isQuarantinableReportRejection(400, """{"error":"invalid payload"}"""))
+        assertTrue(SyncProtocol.isQuarantinableReportRejection(422, """{"error":"invalid session"}"""))
+        assertTrue(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"report contains past data before the most recently reported point"}"""
+            )
+        )
+        assertTrue(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"report contains future data beyond the 5-minute limit"}"""
+            )
+        )
 
-        val valid15 = ConfigValidator.validateReportIntervalMinutes("15")
-        assertTrue(valid15 is ConfigValidator.ValidationResult.Valid)
-        assertEquals("15", (valid15 as ConfigValidator.ValidationResult.Valid).normalized)
+        // Request-level 409 conflicts must not quarantine local telemetry rows.
+        assertFalse(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"request sequence number repeats or decreases"}"""
+            )
+        )
+        assertFalse(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"report sent_at_ms exceeds 5-minute clock drift limit"}"""
+            )
+        )
+        assertFalse(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"signed timestamp outside allowed clock skew"}"""
+            )
+        )
+        assertFalse(
+            SyncProtocol.isQuarantinableReportRejection(
+                409,
+                """{"error":"replay detected"}"""
+            )
+        )
 
-        val valid60 = ConfigValidator.validateReportIntervalMinutes(" 60 ")
-        assertTrue(valid60 is ConfigValidator.ValidationResult.Valid)
-        assertEquals("60", (valid60 as ConfigValidator.ValidationResult.Valid).normalized)
-
-        val validMax = ConfigValidator.validateReportIntervalMinutes("1440")
-        assertTrue(validMax is ConfigValidator.ValidationResult.Valid)
-
-        for (bad in listOf("", "0", "4", "1441", "-5", "abc")) {
-            val res = ConfigValidator.validateReportIntervalMinutes(bad)
-            assertTrue("Expected invalid for '$bad'", res is ConfigValidator.ValidationResult.Invalid)
+        // Auth, rate-limit, and server errors must never quarantine rows.
+        for (code in listOf(401, 403, 404, 429, 500, 503)) {
+            assertFalse(
+                "Expected non-quarantinable for HTTP $code",
+                SyncProtocol.isQuarantinableReportRejection(code, """{"error":"failure"}""")
+            )
         }
     }
 

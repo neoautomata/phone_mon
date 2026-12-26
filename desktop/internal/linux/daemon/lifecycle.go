@@ -7,8 +7,104 @@ import (
 	"context"
 	"os/exec"
 	"strings"
+	"sync"
 	"time"
 )
+
+const maxPendingAlertsPerDevice = 64
+
+// userSessionSummary aggregates all logind sessions belonging to one monitored UID.
+type userSessionSummary struct {
+	UID                string
+	AnyActive          bool
+	AnyUnlocked        bool
+	HasGraphical       bool
+	HasActiveGraphical bool
+	GraphicalPIDs      []int
+	ActiveTTYType      string
+}
+
+// aggregateUserSessions combines all logind sessions per monitored UID.
+func aggregateUserSessions(sessions []activeSession, isMonitored func(uid string) bool) map[string]userSessionSummary {
+	out := make(map[string]userSessionSummary)
+	for _, sess := range sessions {
+		if !isMonitored(sess.UID) {
+			continue
+		}
+		agg := out[sess.UID]
+		agg.UID = sess.UID
+		if sess.Active {
+			agg.AnyActive = true
+		}
+		if sess.Active && !sess.Locked {
+			agg.AnyUnlocked = true
+		}
+		if sess.Type == "wayland" || sess.Type == "x11" {
+			agg.HasGraphical = true
+			if sess.Active {
+				agg.HasActiveGraphical = true
+			}
+			if sess.LeaderPID > 0 {
+				agg.GraphicalPIDs = append(agg.GraphicalPIDs, sess.LeaderPID)
+			}
+		} else if sess.Active && (sess.Type == "tty" || sess.Type == "unspecified") {
+			if agg.ActiveTTYType == "" {
+				agg.ActiveTTYType = sess.Type
+			}
+		}
+		out[sess.UID] = agg
+	}
+	return out
+}
+
+// alertQueue deduplicates pending security alerts per device and bounds memory use.
+type alertQueue struct {
+	mu     sync.Mutex
+	maxCap int
+	items  map[string][]string
+	seen   map[string]map[string]struct{}
+}
+
+func newAlertQueue(maxCap int) *alertQueue {
+	if maxCap <= 0 {
+		maxCap = maxPendingAlertsPerDevice
+	}
+	return &alertQueue{
+		maxCap: maxCap,
+		items:  make(map[string][]string),
+		seen:   make(map[string]map[string]struct{}),
+	}
+}
+
+func (q *alertQueue) Add(deviceID, alert string) {
+	if deviceID == "" || alert == "" {
+		return
+	}
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	devSeen := q.seen[deviceID]
+	if devSeen == nil {
+		devSeen = make(map[string]struct{})
+		q.seen[deviceID] = devSeen
+	}
+	if _, dup := devSeen[alert]; dup {
+		return
+	}
+	if len(q.items[deviceID]) >= q.maxCap {
+		return
+	}
+	devSeen[alert] = struct{}{}
+	q.items[deviceID] = append(q.items[deviceID], alert)
+}
+
+func (q *alertQueue) Drain(deviceID string) []string {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	out := q.items[deviceID]
+	delete(q.items, deviceID)
+	delete(q.seen, deviceID)
+	return out
+}
 
 // parseLogindSignalLine parses gdbus monitor lines for systemd-logind Manager signals.
 func parseLogindSignalLine(line string) (string, bool) {

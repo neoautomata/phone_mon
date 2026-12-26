@@ -1422,6 +1422,8 @@ func (s *SQLiteStore) queryMediaSessionsLocked(
 
 // Close closes the underlying SQLite database handle.
 func (s *SQLiteStore) Close() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
 	return s.db.Close()
 }
 

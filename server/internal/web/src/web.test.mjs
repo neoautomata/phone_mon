@@ -347,6 +347,67 @@ test("aggregateProfileFreshness computes worst severity and device counts across
 	assert.equal(phonePlusOffDesktop.staleCount, 0);
 });
 
+test("freshness helpers fall back to device report_interval_minutes when heartbeat omits it", () => {
+	const now = 1_700_000_000_000;
+	const min = 60_000;
+
+	// With a 60-minute device interval (stale > 65m), 40m ago is ok even without a heartbeat interval.
+	const aggDeviceInterval = H.aggregateProfileFreshness(
+		[
+			{
+				last_seen_ms: now - 40 * min,
+				paired: true,
+				report_interval_minutes: 60,
+			},
+		],
+		now,
+	);
+	assert.equal(aggDeviceInterval.freshness, "ok");
+
+	// Heartbeat interval takes precedence over device-level interval when present.
+	const aggHbWins = H.aggregateProfileFreshness(
+		[
+			{
+				last_seen_ms: now - 40 * min,
+				paired: true,
+				report_interval_minutes: 60,
+				latest_heartbeat: { report_interval_minutes: 15 },
+			},
+		],
+		now,
+	);
+	assert.equal(aggHbWins.freshness, "stale");
+
+	// When neither heartbeat nor device specifies an interval, default 15m applies (40m ago is stale).
+	const aggDefault = H.aggregateProfileFreshness(
+		[
+			{
+				last_seen_ms: now - 40 * min,
+				paired: true,
+			},
+		],
+		now,
+	);
+	assert.equal(aggDefault.freshness, "stale");
+
+	// buildCombinedHealthRollup also falls back to device report_interval_minutes.
+	const rollup = H.buildCombinedHealthRollup(
+		[
+			{
+				device_id: "dev-60m",
+				device_label: "Long Interval Device",
+				last_seen_ms: now - 40 * min,
+				paired: true,
+				report_interval_minutes: 60,
+			},
+		],
+		now,
+	);
+	assert.equal(rollup.totalDevices, 1);
+	assert.equal(rollup.healthyCount, 1);
+	assert.equal(rollup.issues.length, 0);
+});
+
 test("isEmptyFutureBucket returns true only for empty future buckets", () => {
 	const now = 1_700_000_000_000;
 	const futureStart = now + 60_000;

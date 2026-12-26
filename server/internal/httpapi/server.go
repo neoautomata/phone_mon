@@ -770,17 +770,10 @@ func authenticateIngestAppRequest(
 		return true
 	}
 
-	if requireDeviceSig && resolvedDeviceID != "" {
-		_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
-		if keyErr == nil {
-			recordTamperBestEffort(r, store, resolvedDeviceID, endpoint+"_unsigned", "paired device sent unsigned update request", nowMs)
-			writeJSONError(w, http.StatusUnauthorized, "paired device requires a signed request")
-			return false
-		}
-		if !errors.Is(keyErr, storage.ErrNotFound) {
-			writeJSONError(w, http.StatusInternalServerError, "server failed to load device key")
-			return false
-		}
+	if requireDeviceSig {
+		recordTamperBestEffort(r, store, auditDeviceID(resolvedDeviceID, cn), endpoint+"_unsigned", "update request lacks device signature headers", nowMs)
+		writeJSONError(w, http.StatusUnauthorized, "update endpoint requires a signed request")
+		return false
 	}
 	return true
 }
@@ -1725,8 +1718,8 @@ func handleSetDeviceCheckinMode(store storage.Store) http.HandlerFunc {
 			return
 		}
 		req.DeviceID = strings.TrimSpace(req.DeviceID)
-		if req.DeviceID == "" {
-			writeJSONError(w, http.StatusBadRequest, "device_id is required")
+		if !model.ValidDeviceID(req.DeviceID) {
+			writeJSONError(w, http.StatusBadRequest, "device_id must match [a-zA-Z0-9._-]{1,64}")
 			return
 		}
 		if err := store.SetDeviceIrregularCheckins(r.Context(), req.DeviceID, req.IrregularCheckins); err != nil {
@@ -1985,9 +1978,19 @@ func isMutatingMethod(method string) bool {
 	}
 }
 
+func forwardedProtoHasHTTPS(r *http.Request) bool {
+	for _, raw := range r.Header.Values("X-Forwarded-Proto") {
+		for _, part := range strings.Split(raw, ",") {
+			if strings.EqualFold(strings.TrimSpace(part), "https") {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func validateSameOrigin(r *http.Request, trusted []netip.Prefix) string {
-	requireHTTPS := r.TLS != nil ||
-		(len(trusted) > 0 && strings.EqualFold(strings.TrimSpace(r.Header.Get("X-Forwarded-Proto")), "https"))
+	requireHTTPS := r.TLS != nil || (len(trusted) > 0 && forwardedProtoHasHTTPS(r))
 	sfsVals := r.Header.Values("Sec-Fetch-Site")
 	if len(sfsVals) > 0 {
 		if len(sfsVals) > 1 {
@@ -2025,6 +2028,7 @@ func validateSameOrigin(r *http.Request, trusted []netip.Prefix) string {
 			if err != nil ||
 				(refURL.Scheme != "http" && refURL.Scheme != "https") ||
 				(requireHTTPS && refURL.Scheme != "https") ||
+				refURL.User != nil ||
 				refURL.Host == "" ||
 				!strings.EqualFold(refURL.Host, r.Host) {
 				return "server rejects mismatched origin"

@@ -6,17 +6,24 @@ import (
 )
 
 func TestAudioOutput(t *testing.T) {
-	if got := AudioOutput(`SWD\MMDEVAPI\{0.0.0.0}\BTHENUM\DEV_1234`, FormFactorHeadphones); got != "earphones_bt" {
-		t.Fatalf("got %q, want earphones_bt", got)
+	cases := []struct {
+		instanceID string
+		formFactor int
+		want       string
+	}{
+		{`SWD\MMDEVAPI\{0.0.0.0}\BTHENUM\DEV_1234`, FormFactorHeadphones, "earphones_bt"},
+		{`SWD\MMDEVAPI\BTHENUM\DEV_5678`, FormFactorSpeakers, "speaker"},
+		{`SWD\MMDEVAPI\BTHHFENUM\DEV_9999`, FormFactorHeadset, "earphones_bt"},
+		{`SWD\MMDEVAPI\BTHHFENUM\DEV_9999`, FormFactorSpeakers, "speaker"},
+		{`HDAUDIO\FUNC_01`, FormFactorHeadset, "earphones_wired"},
+		{`HDAUDIO\FUNC_01`, FormFactorDigitalAudioDisplayDevice, "speaker"},
+		{`HDAUDIO\FUNC_01`, 0, "other"},
+		{`USB\VID_1234&PID_5678`, 99, "other"},
 	}
-	if got := AudioOutput(`SWD\MMDEVAPI\BTHENUM\DEV_5678`, FormFactorSpeakers); got != "speaker" {
-		t.Fatalf("got %q, want speaker", got)
-	}
-	if got := AudioOutput(`HDAUDIO\FUNC_01`, FormFactorHeadset); got != "earphones_wired" {
-		t.Fatalf("got %q, want earphones_wired", got)
-	}
-	if got := AudioOutput(`HDAUDIO\FUNC_01`, FormFactorDigitalAudioDisplayDevice); got != "speaker" {
-		t.Fatalf("got %q, want speaker", got)
+	for _, tc := range cases {
+		if got := AudioOutput(tc.instanceID, tc.formFactor); got != tc.want {
+			t.Errorf("AudioOutput(%q, %d) = %q, want %q", tc.instanceID, tc.formFactor, got, tc.want)
+		}
 	}
 }
 
@@ -44,6 +51,40 @@ func TestIsPiPWindowFiltersCloakedAndOversized(t *testing.T) {
 	if IsPiPWindow(oversized) {
 		t.Fatalf("oversized window must not match PiP")
 	}
+
+	// Document PiP and UWP CompactOverlay boundary checks with arbitrary titles.
+	docPiP := WindowInfo{
+		ProcessName: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		Title:       "YouTube - Custom Document Player",
+		Visible:     true,
+		Topmost:     true,
+		Width:       700,
+		Height:      500, // 350,000 / 1,000,000 = 35% (boundary inclusive)
+		MonitorArea: 1_000_000,
+	}
+	if !IsPiPWindow(docPiP) {
+		t.Fatalf("expected 35%% Document PiP window to match")
+	}
+	docPiPTooLarge := docPiP
+	docPiPTooLarge.Width = 701 // 350,500 / 1,000,000 = 35.05% (> 35% cap for non-PiP title)
+	if IsPiPWindow(docPiPTooLarge) {
+		t.Fatalf("expected >35%% Document PiP window without PiP title to be rejected")
+	}
+	docPiPNoMonitorArea := docPiP
+	docPiPNoMonitorArea.MonitorArea = 0
+	if IsPiPWindow(docPiPNoMonitorArea) {
+		t.Fatalf("expected Document PiP without MonitorArea to be rejected")
+	}
+	tooSmall := base
+	tooSmall.Width = 119
+	if IsPiPWindow(tooSmall) {
+		t.Fatalf("expected narrow window (<120px) to be rejected")
+	}
+	nonCandidate := base
+	nonCandidate.ProcessName = `C:\Windows\System32\notepad.exe`
+	if IsPiPWindow(nonCandidate) {
+		t.Fatalf("expected non-candidate process to be rejected")
+	}
 }
 
 func TestEvaluateEvent4616AndHotspot(t *testing.T) {
@@ -70,6 +111,16 @@ func TestEvaluateEvent4616AndHotspot(t *testing.T) {
 	}, allowed, 5*minMs)
 	if !ok || !strings.HasPrefix(alert, "win_ntp_corrected_bios_drift:") {
 		t.Fatalf("got (%q, %v), want win_ntp_corrected_bios_drift", alert, ok)
+	}
+
+	// Unmonitored parent/admin SID is ignored to protect parent privacy.
+	if alert, ok := EvaluateEvent4616(Event4616{
+		SubjectUserSID: "S-1-5-21-9999",
+		ProcessName:    `C:\Windows\System32\timedate.cpl`,
+		PreviousTimeMs: base,
+		NewTimeMs:      base + 60*minMs,
+	}, allowed, 0); ok || alert != "" {
+		t.Fatalf("unmonitored SID must not alert, got (%q, %v)", alert, ok)
 	}
 
 	// Miracast brings up Wi-Fi Direct without 192.168.137.x ICS IP. It must not trigger hotspot.

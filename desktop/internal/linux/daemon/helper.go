@@ -14,6 +14,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"phone_mon/desktop/internal/linux/ipc"
 	"phone_mon/desktop/internal/linux/pipewire"
@@ -22,7 +23,28 @@ import (
 const (
 	bridgeMaxConcurrent = 8
 	bridgeReadTimeout   = 5 * time.Second
+	bridgeMaxLineBytes  = 16 * 1024
+	helperMaxFieldBytes = 512
 )
+
+func truncateUTF8(s string, maxBytes int) string {
+	if maxBytes <= 0 || len(s) <= maxBytes {
+		return s
+	}
+	n := maxBytes
+	for n > 0 && !utf8.RuneStart(s[n]) {
+		n--
+	}
+	return s[:n]
+}
+
+func sanitizeHelperEvent(ev ipc.HelperEvent) ipc.HelperEvent {
+	ev.AppID = truncateUTF8(ev.AppID, helperMaxFieldBytes)
+	ev.WMClass = truncateUTF8(ev.WMClass, helperMaxFieldBytes)
+	ev.MediaTitle = truncateUTF8(ev.MediaTitle, helperMaxFieldBytes)
+	ev.MediaArtist = truncateUTF8(ev.MediaArtist, helperMaxFieldBytes)
+	return ev
+}
 
 // RunHelper runs the unprivileged per-session user helper for phonemon-agentd.
 // It streams GNOME bridge focus events from $XDG_RUNTIME_DIR/phonemon-bridge.sock,
@@ -43,6 +65,7 @@ func RunHelper(ctx context.Context) error {
 
 	var writeMu sync.Mutex
 	send := func(ev ipc.HelperEvent) {
+		ev = sanitizeHelperEvent(ev)
 		ev.TimestampMs = time.Now().UnixMilli()
 		raw, err := json.Marshal(ev)
 		if err != nil {
@@ -74,6 +97,15 @@ func RunHelper(ctx context.Context) error {
 	if runtimeDir := os.Getenv("XDG_RUNTIME_DIR"); runtimeDir != "" {
 		go serveBridgeSocket(helperCtx, filepath.Join(runtimeDir, "phonemon-bridge.sock"), send)
 	}
+
+	// 2b. Listen on the session D-Bus for KDE Plasma 6 KWin ReportFocus calls.
+	go watchKWinDBus(helperCtx, send)
+
+	// 2c. Watch active X11 windows when DISPLAY is set and Wayland is absent.
+	go watchX11Focus(helperCtx, send)
+
+	// 2d. Watch wlroots (Hyprland or Sway) active windows when WAYLAND_DISPLAY is set.
+	go watchWlrootsFocus(helperCtx, send)
 
 	// 3. Stream PipeWire audio playback and sink classification via pw-dump -m.
 	go watchPipeWire(helperCtx, send)
@@ -130,13 +162,14 @@ func serveBridgeSocket(ctx context.Context, sockPath string, send func(ipc.Helpe
 				return
 			}
 			sc := bufio.NewScanner(c)
+			sc.Buffer(make([]byte, 0, 4*1024), bridgeMaxLineBytes)
 			for sc.Scan() {
 				var ev ipc.HelperEvent
 				if err := json.Unmarshal(sc.Bytes(), &ev); err == nil {
 					if ev.Type == "" {
 						ev.Type = "focus"
 					}
-					send(ev)
+					send(sanitizeHelperEvent(ev))
 				}
 			}
 		}(conn)

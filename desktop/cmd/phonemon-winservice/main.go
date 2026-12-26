@@ -172,6 +172,9 @@ func runPair(args []string) error {
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
 		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
 	}
+	if *interval < config.MinReportIntervalMinutes || *interval > config.MaxReportIntervalMinutes {
+		return usageError{msg: fmt.Sprintf("interval must be between %d and %d", config.MinReportIntervalMinutes, config.MaxReportIntervalMinutes)}
+	}
 	usr, err := user.Lookup(*username)
 	if err != nil {
 		return fmt.Errorf("lookup Windows user %q: %w", *username, err)
@@ -188,18 +191,73 @@ func runPair(args []string) error {
 		*deviceLabel = fmt.Sprintf("%s (%s)", host, *username)
 	}
 
-	signer, err := tpm.LoadOrCreateSigner(*stateDir, *deviceID)
+	// Load and validate the updated config before calling Pair so invalid inputs
+	// never consume a one-time pairing token.
+	hasExistingCfg := true
+	cfg, err := config.Load(*cfgPath)
 	if err != nil {
-		return err
+		if !errors.Is(err, os.ErrNotExist) {
+			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
+		}
+		hasExistingCfg = false
+		cfg = config.Config{
+			IngestURL:             *ingestURL,
+			ClientCertPEM:         *certPEM,
+			ClientKeyPEM:          *keyPEM,
+			CustomCAPEM:           *caPEM,
+			ReportIntervalMinutes: *interval,
+			StateDir:              *stateDir,
+		}
+	} else if !strings.EqualFold(filepath.Clean(cfg.StateDir), filepath.Clean(*stateDir)) {
+		return fmt.Errorf("state-dir %q does not match existing config state_dir %q", *stateDir, cfg.StateDir)
 	}
+
+	entry := config.MonitoredUser{
+		Username:    usr.Username,
+		AccountID:   usr.Uid, // On Windows, os/user.User.Uid holds the account SID string.
+		DeviceID:    *deviceID,
+		DeviceLabel: *deviceLabel,
+	}
+	filtered := make([]config.MonitoredUser, 0, len(cfg.MonitoredUsers)+1)
+	for _, existing := range cfg.MonitoredUsers {
+		if existing.AccountID == usr.Uid || existing.DeviceID == *deviceID {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	cfg.MonitoredUsers = append(filtered, entry)
+	if err := cfg.Validate(); err != nil {
+		return fmt.Errorf("validate config: %w", err)
+	}
+
+	effCertPEM := *certPEM
+	effKeyPEM := *keyPEM
+	effCAPEM := *caPEM
+	if hasExistingCfg {
+		if effCertPEM == "" {
+			effCertPEM = cfg.ClientCertPEM
+		}
+		if effKeyPEM == "" {
+			effKeyPEM = cfg.ClientKeyPEM
+		}
+		if effCAPEM == "" {
+			effCAPEM = cfg.CustomCAPEM
+		}
+	}
+
 	client, err := syncclient.New(syncclient.Options{
 		IngestURL:     *ingestURL,
-		ClientCertPEM: *certPEM,
-		ClientKeyPEM:  *keyPEM,
-		CustomCAPEM:   *caPEM,
+		ClientCertPEM: effCertPEM,
+		ClientKeyPEM:  effKeyPEM,
+		CustomCAPEM:   effCAPEM,
 		AppVersion:    version.String(),
 		Platform:      "windows",
 	})
+	if err != nil {
+		return err
+	}
+
+	signer, err := tpm.LoadOrCreateSigner(cfg.StateDir, *deviceID)
 	if err != nil {
 		return err
 	}
@@ -211,40 +269,8 @@ func runPair(args []string) error {
 		return fmt.Errorf("pair device: %w", err)
 	}
 
-	cfg, err := config.Load(*cfgPath)
-	if err != nil {
-		if !errors.Is(err, os.ErrNotExist) {
-			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
-		}
-		initialInterval := *interval
-		if resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
-			initialInterval = resp.ReportIntervalMinutes
-		}
-		cfg = config.Config{
-			IngestURL:             *ingestURL,
-			ClientCertPEM:         *certPEM,
-			ClientKeyPEM:          *keyPEM,
-			CustomCAPEM:           *caPEM,
-			ReportIntervalMinutes: initialInterval,
-			StateDir:              *stateDir,
-		}
-	}
-	entry := config.MonitoredUser{
-		Username:    usr.Username,
-		AccountID:   usr.Uid, // On Windows, os/user.User.Uid holds the account SID string.
-		DeviceID:    *deviceID,
-		DeviceLabel: *deviceLabel,
-	}
-	updated := false
-	for i, existing := range cfg.MonitoredUsers {
-		if existing.AccountID == usr.Uid || existing.DeviceID == *deviceID {
-			cfg.MonitoredUsers[i] = entry
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		cfg.MonitoredUsers = append(cfg.MonitoredUsers, entry)
+	if !hasExistingCfg && resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
+		cfg.ReportIntervalMinutes = resp.ReportIntervalMinutes
 	}
 	if err := config.Save(*cfgPath, cfg); err != nil {
 		return fmt.Errorf("save config: %w", err)
@@ -273,6 +299,8 @@ func runUpdate(args []string) error {
 		ClientCertPEM: cfg.ClientCertPEM,
 		ClientKeyPEM:  cfg.ClientKeyPEM,
 		CustomCAPEM:   cfg.CustomCAPEM,
+		AppVersion:    version.String(),
+		Platform:      "windows",
 	})
 	if err != nil {
 		return err

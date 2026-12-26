@@ -1953,7 +1953,7 @@ func TestDeviceReportIntervalAndMetadataPersistence(t *testing.T) {
 	if err := store.UpdateDeviceMetadata(ctx, "linux-1", "2026.12.24_1500-def5678", "", ""); err != nil {
 		t.Fatalf("UpdateDeviceMetadata: %v", err)
 	}
-	// Latest heartbeat still has older version; a newer heartbeat updates it.
+	// The latest heartbeat still has the older version. A newer heartbeat updates it.
 	b2 := sampleBatch("linux-1", "batch-linux-2", base+300000)
 	b2.AppSessions = nil
 	b2.PipSessions = nil
@@ -1973,5 +1973,102 @@ func TestDeviceReportIntervalAndMetadataPersistence(t *testing.T) {
 	devs, err = store.ListDevices(ctx)
 	if err != nil || len(devs) != 1 || devs[0].AppVersion != "2026.12.24_1500-def5678" {
 		t.Fatalf("ListDevices after version update = %+v err=%v", devs, err)
+	}
+}
+
+func TestSQLiteStorePing(t *testing.T) {
+	ctx := context.Background()
+	store, err := OpenSQLite(":memory:")
+	if err != nil {
+		t.Fatalf("OpenSQLite(:memory:) failed: %v", err)
+	}
+
+	if err := store.Ping(ctx); err != nil {
+		t.Fatalf("Ping on live database failed: %v", err)
+	}
+	if err := store.Close(); err != nil {
+		t.Fatalf("Close failed: %v", err)
+	}
+	if err := store.Ping(ctx); err == nil {
+		t.Fatalf("Ping on closed database returned nil, want error")
+	}
+}
+
+func TestRecordSignedRejection(t *testing.T) {
+	ctx := context.Background()
+	store := openTestStore(t)
+	base := int64(1700000000000)
+
+	// Unpaired or unknown device returns ErrNotFound and inserts no tamper events.
+	err := store.RecordSignedRejection(ctx, "unknown-dev", 1, "backdated_report", "too old", []string{"alert-1"}, base)
+	if !errors.Is(err, ErrNotFound) {
+		t.Fatalf("RecordSignedRejection(unknown) = %v, want ErrNotFound", err)
+	}
+	events, err := store.ListTamperEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListTamperEvents: %v", err)
+	}
+	if len(events) != 0 {
+		t.Fatalf("expected 0 tamper events after ErrNotFound, got %d", len(events))
+	}
+
+	// Pair a device so it has a device_keys row starting at last_seq = 0.
+	if err := store.CreatePairingToken(ctx, "tok-rej", "dev-rej", base, base+60000); err != nil {
+		t.Fatalf("CreatePairingToken: %v", err)
+	}
+	if err := store.CompletePairing(ctx, "tok-rej", "dev-rej", "Device Rej", "cn-rej", []byte("spki"), "fp-rej", true, "", base+100); err != nil {
+		t.Fatalf("CompletePairing: %v", err)
+	}
+
+	// Happy path advances last_seq and inserts both integrity alerts and the rejection event.
+	if err := store.RecordSignedRejection(
+		ctx,
+		"dev-rej",
+		5,
+		"backdated_report",
+		"batch predates last point",
+		[]string{"  integrity alert A  ", "integrity alert B"},
+		base+200,
+	); err != nil {
+		t.Fatalf("RecordSignedRejection happy path failed: %v", err)
+	}
+
+	keyRec, err := store.GetDeviceKey(ctx, "dev-rej")
+	if err != nil {
+		t.Fatalf("GetDeviceKey: %v", err)
+	}
+	if keyRec.LastSeq != 5 {
+		t.Fatalf("LastSeq = %d, want 5", keyRec.LastSeq)
+	}
+
+	events, err = store.ListTamperEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListTamperEvents: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected 3 tamper events, got %d: %+v", len(events), events)
+	}
+
+	// Replay (seq == 5), rollback (seq == 4), and zero (seq == 0) must return ErrSequenceReplay and roll back.
+	for _, badSeq := range []uint64{0, 4, 5, uint64(math.MaxInt64) + 1} {
+		err := store.RecordSignedRejection(ctx, "dev-rej", badSeq, "backdated_report", "replayed", []string{"should-not-persist"}, base+300)
+		if !errors.Is(err, ErrSequenceReplay) {
+			t.Fatalf("RecordSignedRejection(seq=%d) = %v, want ErrSequenceReplay", badSeq, err)
+		}
+	}
+
+	keyRec, err = store.GetDeviceKey(ctx, "dev-rej")
+	if err != nil {
+		t.Fatalf("GetDeviceKey after replay: %v", err)
+	}
+	if keyRec.LastSeq != 5 {
+		t.Fatalf("LastSeq after replay = %d, want 5", keyRec.LastSeq)
+	}
+	events, err = store.ListTamperEvents(ctx, 10)
+	if err != nil {
+		t.Fatalf("ListTamperEvents after replay: %v", err)
+	}
+	if len(events) != 3 {
+		t.Fatalf("expected tamper event count to remain 3 after replay rollback, got %d", len(events))
 	}
 }

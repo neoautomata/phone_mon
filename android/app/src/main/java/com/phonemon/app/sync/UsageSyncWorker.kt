@@ -131,6 +131,9 @@ object SyncScheduler {
     }
 
     fun scheduleNextFastTick(context: Context, appendAfterCurrent: Boolean = false) {
+        if (!appendAfterCurrent && fastWorkerRunning.get()) {
+            return
+        }
         val config = AppConfig(context)
         val intervalMinutes = config.reportIntervalMinutes.toLong()
         if (intervalMinutes >= WORKMANAGER_MIN_PERIODIC_MIN) {
@@ -275,6 +278,10 @@ object SyncRunner {
     private const val HOTSPOT_BATCH_LIMIT = 250
     private const val HEARTBEAT_BATCH_LIMIT = 500
     private const val MAX_PAGES_PER_RUN = 20
+
+    internal fun <T> withNetworkLock(block: () -> T): T = synchronized(networkLock) {
+        block()
+    }
 
     fun recordLocalHeartbeat(
         context: Context,
@@ -820,8 +827,9 @@ object SyncRunner {
                         pendingMedia.isNotEmpty() ||
                         pendingHotspots.isNotEmpty() ||
                         pendingHeartbeats.isNotEmpty()
-                    if ((httpCode == 409 || httpCode == 400 || httpCode == 422) && hasBatchRows) {
-                        // Quarantine rejected rows so one bad batch cannot deadlock future syncs.
+                    if (SyncProtocol.isQuarantinableReportRejection(httpCode, responseBody) && hasBatchRows) {
+                        // Quarantine at most one rejected page per run so one bad batch cannot deadlock sync
+                        // without wiping an entire catch-up backlog on a systemic error.
                         db.markSyncedAndPrune(
                             appIds = pendingApps.map { it.id },
                             pipIds = pendingPips.map { it.id },
@@ -834,9 +842,13 @@ object SyncRunner {
                             "Server rejected telemetry batch (HTTP $httpCode). PhoneMon quarantined rejected rows to resume sync."
                         config.addPendingIntegrityAlert(quarantineAlert)
                         if (pageLimitMs != null) {
-                            // Do not send a now-stamped fallback heartbeat while older catch-up pages remain,
-                            // or the server high-water mark would jump to now and reject remaining pages.
-                            continue
+                            // Stop after quarantining one catch-up page. Do not send a now-stamped heartbeat
+                            // that would advance the server high-water mark past remaining older pages.
+                            val msg = SyncProtocol.truncateStatus(
+                                "Quarantined one rejected catch-up page (HTTP $httpCode). Remaining pages will retry."
+                            )
+                            config.lastSyncStatus = msg
+                            return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
                         }
                         val alertsToSend = config.getPendingIntegrityAlerts()
                         val freshNowMs = System.currentTimeMillis()

@@ -6,6 +6,6 @@
     <string name="notification_listener_label">PhoneMon Media Monitor</string>
     <string name="qr_default_prompt">Point the camera at the PhoneMon QR code</string>
     <string name="qr_cancel">Cancel</string>
-    <string name="qr_camera_permission_denied">Camera permission is required to scan QR codes.</string>
+    <string name="qr_camera_permission_denied">PhoneMon needs camera permission to scan QR codes.</string>
     <string name="qr_camera_unavailable">Camera is not available on this device.</string>
 </resources>

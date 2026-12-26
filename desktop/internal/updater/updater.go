@@ -1,4 +1,4 @@
-// Package updater checks, downloads, verifies, and installs desktop client updates.
+// Package updater checks, downloads, and installs desktop client updates.
 package updater
 
 import (
@@ -85,7 +85,7 @@ func IsUpdateAvailable(currentVersion, remoteVersion string) bool {
 	return remTrim != curTrim
 }
 
-// ParseManifest validates a JSON release manifest from /client/{target}/latest.
+// ParseManifest checks a JSON release manifest from /client/{target}/latest.
 func ParseManifest(raw []byte, expectedTarget string) (Manifest, error) {
 	var m Manifest
 	if err := json.Unmarshal(raw, &m); err != nil {
@@ -102,14 +102,20 @@ func ParseManifest(raw []byte, expectedTarget string) (Manifest, error) {
 	if len(m.Artifacts) == 0 {
 		return Manifest{}, errors.New("update manifest contains no artifacts")
 	}
+	seenNames := make(map[string]struct{}, len(m.Artifacts))
 	for i := range m.Artifacts {
 		a := &m.Artifacts[i]
 		a.Name = strings.TrimSpace(a.Name)
 		a.Filename = strings.TrimSpace(a.Filename)
 		a.SHA256 = strings.ToLower(strings.TrimSpace(a.SHA256))
-		if a.Name == "" || a.Name != filepath.Base(a.Name) || strings.ContainsAny(a.Name, `/\`) || strings.Contains(a.Name, "..") {
+		if a.Name == "" || a.Name == "." || a.Name != filepath.Base(a.Name) || strings.ContainsAny(a.Name, `/\`) || strings.Contains(a.Name, "..") {
 			return Manifest{}, fmt.Errorf("update manifest artifact name %q is invalid", a.Name)
 		}
+		nameKey := strings.ToLower(a.Name)
+		if _, dup := seenNames[nameKey]; dup {
+			return Manifest{}, fmt.Errorf("update manifest contains duplicate artifact name %q", a.Name)
+		}
+		seenNames[nameKey] = struct{}{}
 		if a.SizeBytes <= 0 || a.SizeBytes > maxArtifactBytes {
 			return Manifest{}, fmt.Errorf("update manifest artifact %q size %d is out of range", a.Name, a.SizeBytes)
 		}
@@ -156,8 +162,8 @@ func CheckLatest(
 	return manifest, true, nil
 }
 
-// Apply downloads, SHA-256 verifies, and atomically installs all artifacts in manifest into installDir.
-// When renameSwap is true (Windows), existing binaries are renamed to <name>.old before moving the new binary into place.
+// Apply downloads, checks SHA-256 digests, and atomically installs all artifacts in manifest into installDir.
+// When renameSwap is true (Windows), Apply renames existing binaries to <name>.old before moving the new binary into place.
 func Apply(
 	ctx context.Context,
 	client *syncclient.Client,
@@ -188,12 +194,18 @@ func Apply(
 		}
 	}
 
-	// Download and verify every artifact before replacing any binary on disk.
+	// Download and check every artifact before replacing any binary on disk.
 	for _, art := range manifest.Artifacts {
 		dstPath := filepath.Join(installDir, art.Name)
-		if dstInfo, statErr := os.Lstat(dstPath); statErr == nil && dstInfo.Mode()&os.ModeSymlink != 0 {
-			cleanupStaged()
-			return fmt.Errorf("refusing to replace symlink %s", dstPath)
+		if dstInfo, statErr := os.Lstat(dstPath); statErr == nil {
+			if dstInfo.Mode()&os.ModeSymlink != 0 {
+				cleanupStaged()
+				return fmt.Errorf("refusing to replace symlink %s", dstPath)
+			}
+			if dstInfo.IsDir() {
+				cleanupStaged()
+				return fmt.Errorf("refusing to replace directory %s", dstPath)
+			}
 		}
 
 		tmpPath, err := downloadAndVerify(ctx, client, manifest.Target, art, installDir, auth)
@@ -228,7 +240,7 @@ func Apply(
 	return nil
 }
 
-// CleanupOldBinaries deletes leftover *.old binaries created during previous Windows rename-swaps.
+// CleanupOldBinaries removes leftover *.old binaries created during previous Windows rename-swaps.
 func CleanupOldBinaries(installDir string) {
 	entries, err := os.ReadDir(installDir)
 	if err != nil {
@@ -281,23 +293,30 @@ func downloadAndVerify(
 	keep := false
 	defer func() {
 		if !keep {
-			// Ignore remove error because the temp file may already be deleted.
+			// Ignore remove error because the temp file may already be absent.
 			_ = os.Remove(tmpPath)
 		}
 	}()
 
 	h := sha256.New()
 	n, copyErr := io.Copy(io.MultiWriter(tmp, h), io.LimitReader(body, maxArtifactBytes+1))
-	syncErr := tmp.Sync()
-	closeErr := tmp.Close()
 	if copyErr != nil {
+		// Ignore close error because the stream error takes precedence.
+		_ = tmp.Close()
 		return "", fmt.Errorf("stream %s: %w", art.Name, copyErr)
 	}
-	if syncErr != nil {
-		return "", fmt.Errorf("sync %s: %w", art.Name, syncErr)
+	if err := tmp.Chmod(0o755); err != nil {
+		// Ignore close error because the chmod error takes precedence.
+		_ = tmp.Close()
+		return "", fmt.Errorf("chmod %s: %w", art.Name, err)
 	}
-	if closeErr != nil {
-		return "", fmt.Errorf("close %s: %w", art.Name, closeErr)
+	if err := tmp.Sync(); err != nil {
+		// Ignore close error because the sync error takes precedence.
+		_ = tmp.Close()
+		return "", fmt.Errorf("sync %s: %w", art.Name, err)
+	}
+	if err := tmp.Close(); err != nil {
+		return "", fmt.Errorf("close %s: %w", art.Name, err)
 	}
 	if n != art.SizeBytes {
 		return "", fmt.Errorf("download %s: got %d bytes, want %d", art.Name, n, art.SizeBytes)
@@ -306,16 +325,16 @@ func downloadAndVerify(
 	if actualHash != art.SHA256 {
 		return "", fmt.Errorf("download %s: sha256 mismatch", art.Name)
 	}
-	if err := os.Chmod(tmpPath, 0o755); err != nil {
-		return "", fmt.Errorf("chmod %s: %w", art.Name, err)
-	}
 	keep = true
 	return tmpPath, nil
 }
 
 func installFile(tmpPath, dstPath string, renameSwap bool) error {
 	if !renameSwap {
-		return os.Rename(tmpPath, dstPath)
+		if err := os.Rename(tmpPath, dstPath); err != nil {
+			return err
+		}
+		return syncDir(filepath.Dir(dstPath))
 	}
 
 	oldPath := dstPath + ".old"
@@ -335,5 +354,22 @@ func installFile(tmpPath, dstPath string, renameSwap bool) error {
 		}
 		return fmt.Errorf("move updated binary into place: %w", err)
 	}
-	return nil
+	return syncDir(filepath.Dir(dstPath))
+}
+
+func syncDir(dir string) error {
+	if runtime.GOOS == "windows" {
+		// Windows FlushFileBuffers rejects directory handles with ERROR_ACCESS_DENIED.
+		return nil
+	}
+	d, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	syncErr := d.Sync()
+	closeErr := d.Close()
+	if syncErr != nil {
+		return syncErr
+	}
+	return closeErr
 }

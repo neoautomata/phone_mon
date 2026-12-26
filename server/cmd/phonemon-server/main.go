@@ -112,7 +112,8 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	if cfg.listenAddr == "" {
 		return serverConfig{}, usageError{err: errors.New("listen address must not be empty")}
 	}
-	if _, _, err := net.SplitHostPort(cfg.listenAddr); err != nil {
+	listenHost, _, err := net.SplitHostPort(cfg.listenAddr)
+	if err != nil {
 		return serverConfig{}, usageError{err: fmt.Errorf("listen address must use host:port format: %w", err)}
 	}
 	cfg.dbPath = strings.TrimSpace(cfg.dbPath)
@@ -127,10 +128,24 @@ func parseConfig(args []string, getenv func(string) (string, bool), errOut io.Wr
 	if err != nil {
 		return serverConfig{}, usageError{err: err}
 	}
+	if cfg.requireCertHeader && len(trustedProxies) == 0 && !isLoopbackListenHost(listenHost) {
+		return serverConfig{}, usageError{err: errors.New("non-loopback listen address requires trusted-proxies when require-cert-header is true")}
+	}
 	cfg.trustedProxies = trustedProxies
 	cfg.apkDir = strings.TrimSpace(cfg.apkDir)
 	cfg.updatesDir = strings.TrimSpace(cfg.updatesDir)
 	return cfg, nil
+}
+
+func isLoopbackListenHost(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil {
+		return false
+	}
+	return addr.Unmap().IsLoopback()
 }
 
 func parseTrustedProxies(raw string) ([]netip.Prefix, error) {

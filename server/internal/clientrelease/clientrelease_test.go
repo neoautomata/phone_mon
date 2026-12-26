@@ -136,7 +136,7 @@ func TestResolveLatestSortsArtifactsByFilename(t *testing.T) {
 	}
 	writeBinary(t, filepath.Join(linuxDir, "phonemon-agentd"), []byte("agentd"))
 	writeBinary(t, filepath.Join(linuxDir, "phonemonctl"), []byte("ctl"))
-	// List phonemonctl before phonemon-agentd in manifest JSON; output must be sorted A-Z by filename.
+	// List phonemonctl before phonemon-agentd in manifest JSON. ResolveLatest sorts output A-Z by filename.
 	manifest := `{
 		"version": "2026.12.23_1000",
 		"target": "linux-amd64",
@@ -158,5 +158,33 @@ func TestResolveLatestSortsArtifactsByFilename(t *testing.T) {
 	}
 	if rel.Artifacts[0].Filename != "phonemon-agentd" || rel.Artifacts[1].Filename != "phonemonctl" {
 		t.Fatalf("unexpected artifact order: %+v", rel.Artifacts)
+	}
+}
+
+func TestResolveLatestRejectsSymlinkDirectoriesWithTrailingSlash(t *testing.T) {
+	realRoot := t.TempDir()
+	linuxDir := filepath.Join(realRoot, "linux-amd64")
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir: %v", err)
+	}
+	writeBinary(t, filepath.Join(linuxDir, "phonemon-agentd"), []byte("agentd"))
+	manifest := `{
+		"version": "2026.12.23_1000",
+		"target": "linux-amd64",
+		"artifacts": [{"name": "phonemon-agentd", "filename": "phonemon-agentd"}]
+	}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write manifest: %v", err)
+	}
+
+	linkRoot := filepath.Join(t.TempDir(), "updates-link")
+	if err := os.Symlink(realRoot, linkRoot); err != nil {
+		t.Fatalf("symlink updates root: %v", err)
+	}
+	if _, err := ResolveLatest(linkRoot, "linux-amd64"); err == nil {
+		t.Fatalf("expected error for symlink updates directory")
+	}
+	if _, err := ResolveLatest(linkRoot+string(os.PathSeparator), "linux-amd64"); err == nil {
+		t.Fatalf("expected error for symlink updates directory with trailing slash")
 	}
 }

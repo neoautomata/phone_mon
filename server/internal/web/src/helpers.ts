@@ -13,6 +13,7 @@ interface ProfileDeviceFreshnessInput {
 	last_seen_ms: number;
 	paired: boolean;
 	irregular_checkins?: boolean;
+	report_interval_minutes?: number;
 	latest_heartbeat?: {
 		report_interval_minutes?: number;
 		device_class?: string;
@@ -405,8 +406,7 @@ interface Window {
 		return 5;
 	}
 
-	const BUILD_VERSION_RE =
-		/^(\d{4}\.\d{2}\.\d{2}_\d{4})(?:-([0-9a-fA-F]+))?$/;
+	const BUILD_VERSION_RE = /^(\d{4}\.\d{2}\.\d{2}_\d{4})(?:-([0-9a-fA-F]+))?$/;
 	const SEMVER_RE = /^(\d+)\.(\d+)(?:\.(\d+))?(?:[-+].*)?$/;
 
 	function resolveDeviceVersion(device?: {
@@ -518,7 +518,9 @@ interface Window {
 					? "ok"
 					: classifyReportFreshness(
 							d.last_seen_ms,
-							d.latest_heartbeat?.report_interval_minutes || 15,
+							d.latest_heartbeat?.report_interval_minutes ||
+								d.report_interval_minutes ||
+								15,
 							nowMs,
 						);
 			if (freshnessRank(f) > freshnessRank(worst)) {
@@ -585,7 +587,7 @@ interface Window {
 					? "ok"
 					: classifyReportFreshness(
 							d.last_seen_ms,
-							hb?.report_interval_minutes || 15,
+							hb?.report_interval_minutes || d.report_interval_minutes || 15,
 							nowMs,
 						);
 

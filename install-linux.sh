@@ -9,6 +9,31 @@ CDPATH=""
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 INSTALL_BIN_DIR="${PHONEMON_LINUX_BIN_DIR:-/usr/local/bin}"
+if [[ "$INSTALL_BIN_DIR" != /* ]]; then
+  echo "Error: PHONEMON_LINUX_BIN_DIR must be an absolute path." >&2
+  exit 2
+fi
+while [[ "$INSTALL_BIN_DIR" != "/" && "$INSTALL_BIN_DIR" == */ ]]; do
+  INSTALL_BIN_DIR="${INSTALL_BIN_DIR%/}"
+done
+
+check_symlink_ancestors() {
+  local p="$1"
+  local parent=""
+  while [[ -n "$p" && "$p" != "/" ]]; do
+    if [[ -L "$p" ]]; then
+      echo "Error: Install path '$p' must not be a symlink." >&2
+      exit 1
+    fi
+    parent="$(dirname -- "$p")"
+    if [[ "$parent" == "$p" ]]; then
+      break
+    fi
+    p="$parent"
+  done
+}
+
+check_symlink_ancestors "$INSTALL_BIN_DIR"
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Error: Run install-linux.sh as root (for example: sudo ./install-linux.sh)." >&2
@@ -81,6 +106,11 @@ else
 
   BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
 
+  if [[ ! "$BUILD_VERSION" =~ ^[0-9A-Za-z._-]+$ ]]; then
+    echo "Error: BUILD_VERSION must match ^[0-9A-Za-z._-]+$." >&2
+    exit 2
+  fi
+
   echo "Building phonemon-agentd and phonemonctl (${BUILD_VERSION})..."
   (
     cd -- "$ROOT_DIR/desktop"
@@ -90,6 +120,15 @@ else
 fi
 chown root:root -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
 chmod 0755 -- "$STAGE_DIR/phonemon-agentd" "$STAGE_DIR/phonemonctl"
+
+check_symlink_ancestors "$INSTALL_BIN_DIR"
+for bin in phonemon-agentd phonemonctl; do
+  target="$INSTALL_BIN_DIR/$bin"
+  if [[ -L "$target" || -d "$target" ]]; then
+    echo "Error: Target path '$target' is a symlink or directory." >&2
+    exit 1
+  fi
+done
 
 mv -fT -- "$STAGE_DIR/phonemon-agentd" "$INSTALL_BIN_DIR/phonemon-agentd"
 mv -fT -- "$STAGE_DIR/phonemonctl" "$INSTALL_BIN_DIR/phonemonctl"
@@ -105,12 +144,12 @@ if systemctl is-active --quiet phonemon-agentd.service; then
   echo "Restarting running phonemon-agentd.service..."
   systemctl restart phonemon-agentd.service
 elif [[ -f /etc/phonemon/config.json ]]; then
-  echo "Existing /etc/phonemon/config.json detected; enabling and starting phonemon-agentd.service..."
+  echo "Found /etc/phonemon/config.json. Enabling and starting phonemon-agentd.service..."
   systemctl enable --now phonemon-agentd.service
 fi
 
 echo ""
-echo "PhoneMon Linux binaries and desktop bridges are installed."
+echo "Installed PhoneMon Linux binaries and desktop bridges."
 if [[ -f /etc/phonemon/config.json ]]; then
   echo "Existing pairing configuration preserved (/etc/phonemon/config.json)."
   echo "Check status with: sudo systemctl status phonemon-agentd.service"

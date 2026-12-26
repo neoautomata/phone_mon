@@ -7,8 +7,8 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"time"
 	"unsafe"
@@ -82,10 +82,15 @@ var (
 	// Allocate Win32 enumeration callbacks once at init to avoid leaking callback slots.
 	uwpChildEnumCB  = syscall.NewCallback(enumUWPChildProc)
 	pipWindowEnumCB = syscall.NewCallback(enumPiPWindowProc)
+
+	uwpChildEnumMu   sync.Mutex
+	uwpChildEnumCur  *uwpChildEnumState
+	pipWindowEnumMu  sync.Mutex
+	pipWindowEnumCur *pipWindowEnumState
 )
 
-// Run polls the interactive Windows session for foreground application and PiP window changes
-// and writes newline-delimited JSON Event records to w until ctx is canceled.
+// Run polls the interactive Windows session for foreground application and PiP window changes.
+// It writes newline-delimited JSON Event records to w until the caller cancels ctx.
 func Run(ctx context.Context, w io.Writer) error {
 	enc := json.NewEncoder(w)
 
@@ -152,7 +157,7 @@ func sampleSession(nowMs int64) Event {
 		pid := windowProcessID(hwnd)
 		if pid != 0 {
 			exePath := processImagePath(pid)
-			// UWP apps are hosted by ApplicationFrameHost.exe; resolve the real child process PID.
+			// ApplicationFrameHost.exe hosts UWP apps. Resolve the child process PID.
 			if strings.EqualFold(winBase(exePath), "ApplicationFrameHost.exe") {
 				if childPID := findUWPChildPID(hwnd, pid); childPID != 0 {
 					if childPath := processImagePath(childPID); childPath != "" {
@@ -178,7 +183,7 @@ func sampleSession(nowMs int64) Event {
 
 func windowProcessID(hwnd uintptr) uint32 {
 	var pid uint32
-	// Win32 GetWindowThreadProcessId writes pid via out-parameter; return value is thread ID.
+	// Win32 GetWindowThreadProcessId writes pid via out-parameter. The return value is the thread ID.
 	_, _, _ = procGetWindowThreadProcID.Call(hwnd, uintptr(unsafe.Pointer(&pid)))
 	return pid
 }
@@ -201,9 +206,11 @@ func processImagePath(pid uint32) string {
 	return windows.UTF16ToString(buf[:size])
 }
 
-func enumUWPChildProc(childHwnd, lParam uintptr) uintptr {
-	//nolint:govet // Win32 EnumChildWindows passes the caller state pointer through lParam synchronously.
-	state := (*uwpChildEnumState)(unsafe.Pointer(lParam))
+func enumUWPChildProc(childHwnd, _ uintptr) uintptr {
+	state := uwpChildEnumCur
+	if state == nil {
+		return 0
+	}
 	cpid := windowProcessID(childHwnd)
 	if cpid != 0 && cpid != state.hostPID {
 		state.foundPID = cpid
@@ -213,16 +220,23 @@ func enumUWPChildProc(childHwnd, lParam uintptr) uintptr {
 }
 
 func findUWPChildPID(parentHwnd uintptr, hostPID uint32) uint32 {
-	state := uwpChildEnumState{hostPID: hostPID}
-	// Win32 EnumChildWindows returns 0 when stopped early by callback; result is in state.foundPID.
-	_, _, _ = procEnumChildWindows.Call(parentHwnd, uwpChildEnumCB, uintptr(unsafe.Pointer(&state)))
-	runtime.KeepAlive(&state)
+	uwpChildEnumMu.Lock()
+	defer uwpChildEnumMu.Unlock()
+	state := &uwpChildEnumState{hostPID: hostPID}
+	uwpChildEnumCur = state
+	defer func() {
+		uwpChildEnumCur = nil
+	}()
+	// Win32 EnumChildWindows returns 0 when the callback stops early. The result stays in state.foundPID.
+	_, _, _ = procEnumChildWindows.Call(parentHwnd, uwpChildEnumCB, 0)
 	return state.foundPID
 }
 
-func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
-	//nolint:govet // Win32 EnumWindows passes the caller state pointer through lParam synchronously.
-	state := (*pipWindowEnumState)(unsafe.Pointer(lParam))
+func enumPiPWindowProc(hwnd, _ uintptr) uintptr {
+	state := pipWindowEnumCur
+	if state == nil {
+		return 0
+	}
 	if hwnd == 0 || hwnd == state.fgHwnd {
 		return 1
 	}
@@ -237,7 +251,7 @@ func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
 		return 1
 	}
 	idx := int32(gwlExStyle)
-	// Win32 GetWindowLongW returns 0 on failure; topmost check below skips it.
+	// Win32 GetWindowLongW returns 0 on failure. The topmost check skips it.
 	exStyle, _, _ := procGetWindowLongW.Call(hwnd, uintptr(idx))
 	topmost := (exStyle & wsExTopmost) != 0
 	if !topmost {
@@ -250,7 +264,7 @@ func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
 
 	var cloaked uint32
 	if procDwmGetWindowAttribute.Find() == nil {
-		// Win32 DwmGetWindowAttribute returns HRESULT in hr; non-zero skips cloak check.
+		// Win32 DwmGetWindowAttribute returns HRESULT in hr. Non-zero skips the cloak check.
 		hr, _, _ := procDwmGetWindowAttribute.Call(
 			hwnd,
 			dwmwaCloaked,
@@ -263,7 +277,7 @@ func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
 	}
 
 	var rc winRect
-	// Win32 GetWindowRect returns 0 on failure; caller skips the window.
+	// Win32 GetWindowRect returns 0 on failure. The caller skips the window.
 	okRect, _, _ := procGetWindowRect.Call(hwnd, uintptr(unsafe.Pointer(&rc)))
 	if okRect == 0 {
 		return 1
@@ -277,7 +291,7 @@ func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
 	if hmon != 0 {
 		var mi monitorInfo
 		mi.Size = uint32(unsafe.Sizeof(mi))
-		// Win32 GetMonitorInfoW returns 0 on failure; monitorArea stays 0.
+		// Win32 GetMonitorInfoW returns 0 on failure. The monitorArea stays 0.
 		okMon, _, _ := procGetMonitorInfoW.Call(hmon, uintptr(unsafe.Pointer(&mi)))
 		if okMon != 0 {
 			mw := int(mi.Monitor.Right - mi.Monitor.Left)
@@ -311,17 +325,30 @@ func enumPiPWindowProc(hwnd, lParam uintptr) uintptr {
 		MonitorArea: monitorArea,
 	}
 	if classify.IsPiPWindow(info) {
-		state.pipPkg, state.pipLabel = NormalizeApp(exePath)
+		resolvedPath := exePath
+		if strings.EqualFold(winBase(exePath), "ApplicationFrameHost.exe") {
+			if childPID := findUWPChildPID(hwnd, pid); childPID != 0 {
+				if childPath := processImagePath(childPID); childPath != "" {
+					resolvedPath = childPath
+				}
+			}
+		}
+		state.pipPkg, state.pipLabel = NormalizeApp(resolvedPath)
 		return 0 // Stop enumeration.
 	}
 	return 1
 }
 
 func findPiPWindow(fgHwnd uintptr) (pipPkg, pipLabel string) {
-	state := pipWindowEnumState{fgHwnd: fgHwnd}
-	// Win32 EnumWindows returns 0 when stopped early by callback; result is in state.
-	_, _, _ = procEnumWindows.Call(pipWindowEnumCB, uintptr(unsafe.Pointer(&state)))
-	runtime.KeepAlive(&state)
+	pipWindowEnumMu.Lock()
+	defer pipWindowEnumMu.Unlock()
+	state := &pipWindowEnumState{fgHwnd: fgHwnd}
+	pipWindowEnumCur = state
+	defer func() {
+		pipWindowEnumCur = nil
+	}()
+	// Win32 EnumWindows returns 0 when the callback stops early. The result stays in state.
+	_, _, _ = procEnumWindows.Call(pipWindowEnumCB, 0)
 	return state.pipPkg, state.pipLabel
 }
 
@@ -338,7 +365,7 @@ func windowTitle(hwnd uintptr) string {
 func sessionIdleMs() int64 {
 	var lii lastInputInfo
 	lii.Size = uint32(unsafe.Sizeof(lii))
-	// Win32 GetLastInputInfo returns 0 on failure; fallback treats session as active.
+	// Win32 GetLastInputInfo returns 0 on failure. The fallback treats the session as active.
 	ok, _, _ := procGetLastInputInfo.Call(uintptr(unsafe.Pointer(&lii)))
 	if ok == 0 {
 		return 0

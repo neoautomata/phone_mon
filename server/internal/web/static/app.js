@@ -581,7 +581,7 @@ function renderSingleDeviceBadgesHtml(dev) {
     const isIrregular = Boolean(dev.irregular_checkins);
     const freshness = isCleanInactive || isIrregular
         ? "ok"
-        : classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || 15);
+        : classifyReportFreshness(dev.last_seen_ms, hb?.report_interval_minutes || dev.report_interval_minutes || 15);
     const seenText = formatLastSeenText(dev.last_seen_ms);
     const permPill = (ok, label) => {
         const cls = !ok ? "warn" : freshness === "warn" ? "stale" : "ok";
@@ -796,7 +796,9 @@ function renderProfileManager() {
     for (const d of devicesCache) {
         const tr = document.createElement("tr");
         const tdDev = document.createElement("td");
-        const platformRaw = (d.platform || d.latest_heartbeat?.platform || "").toLowerCase();
+        const platformRaw = (d.platform ||
+            d.latest_heartbeat?.platform ||
+            "").toLowerCase();
         const platformBadge = platformRaw === "android"
             ? "Android"
             : platformRaw === "linux"

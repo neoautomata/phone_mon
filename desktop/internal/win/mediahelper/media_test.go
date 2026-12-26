@@ -44,3 +44,64 @@ func TestNormalizeMediaSourceAndApplyEvent(t *testing.T) {
 		t.Fatalf("unexpected media session: %+v", m)
 	}
 }
+
+func TestApplyEventSwitchPackageFallbackAndUnlockedScreen(t *testing.T) {
+	const sid = "S-1-5-21-1002"
+	const devID = "pc-win-kid-2"
+	eng := tracker.NewEngine(map[string]string{sid: devID})
+
+	t0 := int64(1_700_000_000_000)
+
+	// Non-media keepalive leaves prevPkg unchanged.
+	if got := ApplyEvent(sid, false, Event{Type: "keepalive", TSMs: t0}, eng, t0, "win.prev.exe"); got != "win.prev.exe" {
+		t.Fatalf("keepalive changed prevPkg to %q", got)
+	}
+
+	// Start playback with empty SourceApp and empty AudioOutput while unlocked.
+	active := ApplyEvent(sid, false, Event{
+		Type:    "media",
+		TSMs:    t0,
+		Playing: true,
+		Title:   "Stream 1",
+	}, eng, t0, "")
+	if active != "win.media" {
+		t.Fatalf("empty SourceApp active = %q, want win.media", active)
+	}
+
+	// Switching to a different app closes the previous media session and opens the new one.
+	active = ApplyEvent(sid, false, Event{
+		Type:        "media",
+		TSMs:        t0 + 20_000,
+		Playing:     true,
+		SourceApp:   "Chrome",
+		Title:       "Video B",
+		AudioOutput: "earphones_wired",
+	}, eng, t0+20_000, active)
+	if active != "win.chrome.exe" {
+		t.Fatalf("switched active = %q, want win.chrome.exe", active)
+	}
+
+	// Stop the second session.
+	active = ApplyEvent(sid, false, Event{
+		Type:    "media",
+		TSMs:    t0 + 50_000,
+		Playing: false,
+	}, eng, t0+50_000, active)
+	if active != "" {
+		t.Fatalf("expected empty active after stop, got %q", active)
+	}
+
+	snap := eng.FlushAndChunk(devID, t0+60_000)
+	if len(snap.MediaSessions) != 2 {
+		t.Fatalf("MediaSessions len = %d, want 2", len(snap.MediaSessions))
+	}
+
+	first := snap.MediaSessions[0]
+	if first.PackageName != "win.media" || first.AppLabel != "Windows Media" || first.ScreenState != "screen_on" || first.AudioOutput != "speaker" {
+		t.Fatalf("unexpected first media session: %+v", first)
+	}
+	second := snap.MediaSessions[1]
+	if second.PackageName != "win.chrome.exe" || second.AppLabel != "Google Chrome" || second.ScreenState != "screen_on" || second.AudioOutput != "earphones_wired" {
+		t.Fatalf("unexpected second media session: %+v", second)
+	}
+}

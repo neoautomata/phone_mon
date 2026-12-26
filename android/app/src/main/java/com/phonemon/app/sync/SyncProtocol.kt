@@ -90,6 +90,28 @@ object SyncProtocol {
         return ReportResponseEvaluation(SyncOutcomeKind.SUCCESS, "Accepted (${ack.status}).")
     }
 
+    /**
+     * Reports whether a rejected /report response indicates bad batch rows that can be quarantined.
+     * Excludes request-level 409 conflicts such as sequence replays or clock drift.
+     */
+    fun isQuarantinableReportRejection(httpCode: Int, body: String): Boolean {
+        if (httpCode != 400 && httpCode != 409 && httpCode != 422) {
+            return false
+        }
+        if (httpCode == 409) {
+            val lower = body.lowercase()
+            if (lower.contains("sequence") ||
+                lower.contains("replay") ||
+                lower.contains("clock drift") ||
+                lower.contains("clock skew") ||
+                lower.contains("sent_at_ms")
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
     fun truncateStatus(message: String, maxChars: Int = MAX_STATUS_CHARS): String {
         if (maxChars <= 0) return ""
         val singleLine = message.replace(Regex("\\s+"), " ").trim()

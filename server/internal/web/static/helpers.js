@@ -248,7 +248,9 @@
         for (const d of devices) {
             const f = d.irregular_checkins || isDesktopInactiveHeartbeat(d.latest_heartbeat)
                 ? "ok"
-                : classifyReportFreshness(d.last_seen_ms, d.latest_heartbeat?.report_interval_minutes || 15, nowMs);
+                : classifyReportFreshness(d.last_seen_ms, d.latest_heartbeat?.report_interval_minutes ||
+                    d.report_interval_minutes ||
+                    15, nowMs);
             if (freshnessRank(f) > freshnessRank(worst)) {
                 worst = f;
             }
@@ -299,7 +301,7 @@
             const isIrregular = Boolean(d.irregular_checkins);
             const freshness = isCleanInactive || isIrregular
                 ? "ok"
-                : classifyReportFreshness(d.last_seen_ms, hb?.report_interval_minutes || 15, nowMs);
+                : classifyReportFreshness(d.last_seen_ms, hb?.report_interval_minutes || d.report_interval_minutes || 15, nowMs);
             const devIssues = [];
             if (freshness === "warn") {
                 devIssues.push({

@@ -2,6 +2,7 @@ package version
 
 import (
 	"errors"
+	"regexp"
 	"runtime/debug"
 	"testing"
 	"time"
@@ -128,5 +129,33 @@ func TestResolve(t *testing.T) {
 				t.Fatalf("Resolve() = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestExecutableModTime(t *testing.T) {
+	modTime, err := executableModTime()
+	if err != nil {
+		t.Fatalf("executableModTime() failed: %v", err)
+	}
+	if modTime.IsZero() {
+		t.Fatalf("executableModTime() returned zero time")
+	}
+	if modTime.Location() != time.UTC {
+		t.Fatalf("executableModTime() location = %v, want UTC", modTime.Location())
+	}
+}
+
+func TestString(t *testing.T) {
+	first := String()
+	if first == "" {
+		t.Fatalf("String() returned empty string")
+	}
+	pattern := regexp.MustCompile(`^\d{4}\.\d{2}\.\d{2}_\d{4}(?:-[0-9a-f]{1,7})?$`)
+	if !pattern.MatchString(first) {
+		t.Fatalf("String() = %q, does not match expected version format", first)
+	}
+	second := String()
+	if second != first {
+		t.Fatalf("String() is not cached consistently: first=%q second=%q", first, second)
 	}
 }

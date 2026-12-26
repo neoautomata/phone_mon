@@ -487,3 +487,55 @@ func TestReportBatchValidateExtended(t *testing.T) {
 		})
 	}
 }
+
+func TestHeartbeatIsDesktop(t *testing.T) {
+	cases := []struct {
+		name        string
+		platform    string
+		deviceClass string
+		want        bool
+	}{
+		{name: "empty fields", platform: "", deviceClass: "", want: false},
+		{name: "android mobile", platform: "android", deviceClass: "mobile", want: false},
+		{name: "desktop class alone", platform: "", deviceClass: "desktop", want: true},
+		{name: "linux platform alone", platform: "linux", deviceClass: "", want: true},
+		{name: "windows platform alone", platform: "windows", deviceClass: "", want: true},
+		{name: "linux desktop", platform: "linux", deviceClass: "desktop", want: true},
+		{name: "windows desktop", platform: "windows", deviceClass: "desktop", want: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			hb := Heartbeat{Platform: tc.platform, DeviceClass: tc.deviceClass}
+			if got := hb.IsDesktop(); got != tc.want {
+				t.Fatalf("Heartbeat{Platform:%q, DeviceClass:%q}.IsDesktop() = %v, want %v", tc.platform, tc.deviceClass, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestIsDesktopInactiveSource(t *testing.T) {
+	cases := []struct {
+		source string
+		want   bool
+	}{
+		{source: "shutdown", want: true},
+		{source: "sleep", want: true},
+		{source: "user_logout", want: true},
+		{source: "periodic", want: false},
+		{source: "wake", want: false},
+		{source: "user_login", want: false},
+		{source: "lock", want: false},
+		{source: "unlock", want: false},
+		{source: "boot", want: false},
+		{source: "", want: false},
+	}
+
+	for _, tc := range cases {
+		t.Run("source_"+tc.source, func(t *testing.T) {
+			if got := IsDesktopInactiveSource(tc.source); got != tc.want {
+				t.Fatalf("IsDesktopInactiveSource(%q) = %v, want %v", tc.source, got, tc.want)
+			}
+		})
+	}
+}

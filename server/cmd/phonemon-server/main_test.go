@@ -408,3 +408,71 @@ func TestParseConfigAPKDir(t *testing.T) {
 		t.Fatalf("expected flag to override env, got %q", cfg.apkDir)
 	}
 }
+
+func TestParseConfigNonLoopbackRequiresTrustedProxies(t *testing.T) {
+	loopbackAddrs := []string{
+		"127.0.0.1:8080",
+		"[::1]:8080",
+		"localhost:8080",
+		"LOCALHOST:8080",
+		"[::ffff:127.0.0.1]:8080",
+	}
+	for _, addr := range loopbackAddrs {
+		t.Run("loopback_allowed_"+addr, func(t *testing.T) {
+			cfg, err := parseConfig([]string{"-listen", addr}, mapGetenv(nil), io.Discard)
+			if err != nil {
+				t.Fatalf("expected loopback %q to succeed without trusted-proxies, got %v", addr, err)
+			}
+			if cfg.listenAddr != addr {
+				t.Fatalf("listenAddr = %q, want %q", cfg.listenAddr, addr)
+			}
+		})
+	}
+
+	nonLoopbackAddrs := []string{
+		"0.0.0.0:8080",
+		":8080",
+		"[::]:8080",
+		"192.168.1.10:8080",
+		"example.com:8080",
+	}
+	for _, addr := range nonLoopbackAddrs {
+		t.Run("non_loopback_rejected_"+addr, func(t *testing.T) {
+			_, err := parseConfig([]string{"-listen", addr, "-require-cert-header=true"}, mapGetenv(nil), io.Discard)
+			if err == nil {
+				t.Fatalf("expected error for non-loopback %q without trusted-proxies", addr)
+			}
+			var uErr usageError
+			if !errors.As(err, &uErr) {
+				t.Fatalf("expected usageError for %q, got %T: %v", addr, err, err)
+			}
+		})
+
+		t.Run("non_loopback_allowed_with_trusted_proxies_"+addr, func(t *testing.T) {
+			cfg, err := parseConfig([]string{
+				"-listen", addr,
+				"-require-cert-header=true",
+				"-trusted-proxies", "127.0.0.1/32",
+			}, mapGetenv(nil), io.Discard)
+			if err != nil {
+				t.Fatalf("expected non-loopback %q with trusted-proxies to succeed, got %v", addr, err)
+			}
+			if len(cfg.trustedProxies) != 1 {
+				t.Fatalf("expected 1 trusted proxy, got %d", len(cfg.trustedProxies))
+			}
+		})
+
+		t.Run("non_loopback_allowed_without_require_cert_header_"+addr, func(t *testing.T) {
+			cfg, err := parseConfig([]string{
+				"-listen", addr,
+				"-require-cert-header=false",
+			}, mapGetenv(nil), io.Discard)
+			if err != nil {
+				t.Fatalf("expected non-loopback %q with require-cert-header=false to succeed, got %v", addr, err)
+			}
+			if cfg.requireCertHeader {
+				t.Fatalf("expected requireCertHeader to be false")
+			}
+		})
+	}
+}

@@ -194,3 +194,35 @@ func TestStoreOpenRejectsSymlinks(t *testing.T) {
 		t.Fatalf("expected Open to reject symlinked WAL sidecar")
 	}
 }
+
+func TestStoreLoadAndSaveReportInterval(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(":memory:")
+	if err != nil {
+		t.Fatalf("Open: %v", err)
+	}
+	defer func() {
+		if err := st.Close(); err != nil {
+			t.Errorf("st.Close: %v", err)
+		}
+	}()
+
+	got, err := st.LoadReportInterval(ctx, "dev-1")
+	if err != nil || got != 0 {
+		t.Fatalf("LoadReportInterval unset = (%d, %v), want (0, nil)", got, err)
+	}
+	if err := st.SaveReportInterval(ctx, "dev-1", 5); err != nil {
+		t.Fatalf("SaveReportInterval 5: %v", err)
+	}
+	got, err = st.LoadReportInterval(ctx, "dev-1")
+	if err != nil || got != 5 {
+		t.Fatalf("LoadReportInterval after save 5 = (%d, %v), want (5, nil)", got, err)
+	}
+	if err := st.SaveReportInterval(ctx, "dev-1", 30); err != nil {
+		t.Fatalf("SaveReportInterval 30: %v", err)
+	}
+	got, err = st.LoadReportInterval(ctx, "dev-1")
+	if err != nil || got != 30 {
+		t.Fatalf("LoadReportInterval after update 30 = (%d, %v), want (30, nil)", got, err)
+	}
+}

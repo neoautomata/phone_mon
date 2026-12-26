@@ -12,6 +12,7 @@ import (
 	"os"
 	"runtime"
 	"sync"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/windows"
@@ -22,7 +23,10 @@ import (
 // ActivityPipeName is the Windows Named Pipe path for read-only local 7-day activity queries.
 const ActivityPipeName = `\\.\pipe\PhoneMonActivity`
 
-const maxConcurrentPipeClients = 8
+const (
+	maxConcurrentPipeClients = 8
+	pipeIOTimeout            = 5 * time.Second
+)
 
 var (
 	kernel32                = windows.NewLazySystemDLL("kernel32.dll")
@@ -36,12 +40,14 @@ var (
 )
 
 const (
-	pipeAccessDuplex       = 0x00000003
-	pipeTypeByte           = 0x00000000
-	pipeReadModeByte       = 0x00000000
-	pipeWait               = 0x00000000
-	pipeUnlimitedInstances = 255
-	errPipeConnected       = 535
+	pipeAccessDuplex          = 0x00000003
+	fileFlagFirstPipeInstance = 0x00080000
+	fileFlagOverlapped        = 0x40000000
+	pipeTypeByte              = 0x00000000
+	pipeReadModeByte          = 0x00000000
+	pipeWait                  = 0x00000000
+	pipeRejectRemoteClients   = 0x00000008
+	pipeUnlimitedInstances    = 255
 )
 
 type pipeHandle struct {
@@ -51,7 +57,7 @@ type pipeHandle struct {
 
 func (p *pipeHandle) close() {
 	p.once.Do(func() {
-		// Ignore close error during pipe shutdown or client teardown.
+		// Ignore close error during pipe shutdown or client disconnect.
 		_ = windows.CloseHandle(p.h)
 	})
 }
@@ -60,7 +66,7 @@ func (p *pipeHandle) close() {
 type ActivityProvider func(ctx context.Context, sidStr string) (store.LocalActivitySummary, bool, error)
 
 // ServeActivityPipe listens on ActivityPipeName and serves per-SID 7-day activity summaries.
-// It authenticates each caller using ImpersonateNamedPipeClient + OpenThreadToken so standard
+// It authenticates each caller using ImpersonateNamedPipeClient and OpenThreadToken so standard
 // users can read only their own activity.
 func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 	// Grant SYSTEM full control and Authenticated Users read/write so monitored users can connect.
@@ -74,15 +80,20 @@ func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 	}
 
 	sem := make(chan struct{}, maxConcurrentPipeClients)
+	firstInstance := true
 	for ctx.Err() == nil {
 		sa := windows.SecurityAttributes{
 			Length:             uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
 			SecurityDescriptor: sd,
 		}
+		openMode := uintptr(pipeAccessDuplex | fileFlagOverlapped)
+		if firstInstance {
+			openMode |= fileFlagFirstPipeInstance
+		}
 		hPipe, _, createErr := procCreateNamedPipeW.Call(
 			uintptr(unsafe.Pointer(pipeNamePtr)),
-			pipeAccessDuplex,
-			pipeTypeByte|pipeReadModeByte|pipeWait,
+			openMode,
+			pipeTypeByte|pipeReadModeByte|pipeWait|pipeRejectRemoteClients,
 			pipeUnlimitedInstances,
 			64*1024,
 			4096,
@@ -92,22 +103,10 @@ func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 		if windows.Handle(hPipe) == windows.InvalidHandle {
 			return fmt.Errorf("CreateNamedPipeW: %w", createErr)
 		}
+		firstInstance = false
 
 		ph := &pipeHandle{h: windows.Handle(hPipe)}
-
-		// Close the blocking pipe handle once when ctx is canceled.
-		doneWait := make(chan struct{})
-		go func(p *pipeHandle) {
-			select {
-			case <-ctx.Done():
-				p.close()
-			case <-doneWait:
-			}
-		}(ph)
-
-		r1, _, connErr := procConnectNamedPipe.Call(hPipe, 0)
-		close(doneWait)
-		if r1 == 0 && connErr != windows.Errno(errPipeConnected) {
+		if err := connectPipe(ctx, ph.h); err != nil {
 			ph.close()
 			if ctx.Err() != nil {
 				return nil
@@ -135,18 +134,120 @@ func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 	return nil
 }
 
+func connectPipe(ctx context.Context, h windows.Handle) error {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return fmt.Errorf("CreateEvent: %w", err)
+	}
+	defer func() {
+		// Ignore close error on the temporary overlapped connect event handle.
+		_ = windows.CloseHandle(ev)
+	}()
+
+	ov := &windows.Overlapped{HEvent: ev}
+	r1, _, connErr := procConnectNamedPipe.Call(uintptr(h), uintptr(unsafe.Pointer(ov)))
+	if r1 != 0 || connErr == windows.ERROR_PIPE_CONNECTED {
+		return nil
+	}
+	if connErr != windows.ERROR_IO_PENDING {
+		return connErr
+	}
+	_, err = waitOverlapped(ctx, h, ov)
+	return err
+}
+
+func waitOverlapped(ctx context.Context, h windows.Handle, ov *windows.Overlapped) (uint32, error) {
+	stopCancel := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			// Ignore CancelIoEx error when the overlapped operation already completed.
+			_ = windows.CancelIoEx(h, ov)
+		case <-stopCancel:
+		}
+	}()
+
+	event, waitErr := windows.WaitForSingleObject(ov.HEvent, windows.INFINITE)
+	close(stopCancel)
+	<-cancelDone
+	if waitErr != nil {
+		return 0, waitErr
+	}
+	if event != windows.WAIT_OBJECT_0 {
+		return 0, fmt.Errorf("WaitForSingleObject returned 0x%x", event)
+	}
+	var transferred uint32
+	if err := windows.GetOverlappedResult(h, ov, &transferred, true); err != nil {
+		return 0, err
+	}
+	return transferred, nil
+}
+
+func readPipeWithTimeout(ctx context.Context, h windows.Handle, buf []byte, timeout time.Duration) (uint32, error) {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() {
+		// Ignore close error on the temporary overlapped read event handle.
+		_ = windows.CloseHandle(ev)
+	}()
+
+	ov := &windows.Overlapped{HEvent: ev}
+	var n uint32
+	err = windows.ReadFile(h, buf, &n, ov)
+	if err == nil {
+		return n, nil
+	}
+	if err != windows.ERROR_IO_PENDING {
+		return 0, err
+	}
+	ioCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	return waitOverlapped(ioCtx, h, ov)
+}
+
+func writePipeWithTimeout(ctx context.Context, h windows.Handle, data []byte, timeout time.Duration) error {
+	ev, err := windows.CreateEvent(nil, 1, 0, nil)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// Ignore close error on the temporary overlapped write event handle.
+		_ = windows.CloseHandle(ev)
+	}()
+
+	ov := &windows.Overlapped{HEvent: ev}
+	var written uint32
+	err = windows.WriteFile(h, data, &written, ov)
+	if err == nil {
+		return nil
+	}
+	if err != windows.ERROR_IO_PENDING {
+		return err
+	}
+	ioCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+	_, err = waitOverlapped(ioCtx, h, ov)
+	return err
+}
+
 func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider ActivityProvider) {
 	// Win32 requires reading at least one byte from the pipe before calling ImpersonateNamedPipeClient.
 	var reqBuf [16]byte
-	var nRead uint32
-	if err := windows.ReadFile(hPipe, reqBuf[:], &nRead, nil); err != nil || nRead == 0 {
+	nRead, err := readPipeWithTimeout(ctx, hPipe, reqBuf[:], pipeIOTimeout)
+	if err != nil || nRead == 0 {
 		return
 	}
 	sidStr, err := impersonatedClientSID(hPipe)
 	if err != nil || sidStr == "" {
 		return
 	}
-	summary, ok, err := provider(ctx, sidStr)
+	clientCtx, cancel := context.WithTimeout(ctx, pipeIOTimeout)
+	defer cancel()
+	summary, ok, err := provider(clientCtx, sidStr)
 	if err != nil || !ok {
 		return
 	}
@@ -155,9 +256,8 @@ func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider Activi
 		return
 	}
 	raw = append(raw, '\n')
-	var written uint32
 	// Ignore write error if the client disconnected before reading the response.
-	_ = windows.WriteFile(hPipe, raw, &written, nil)
+	_ = writePipeWithTimeout(ctx, hPipe, raw, pipeIOTimeout)
 }
 
 func impersonatedClientSID(hPipe windows.Handle) (string, error) {

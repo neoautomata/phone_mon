@@ -11,10 +11,12 @@ import (
 	"flag"
 	"fmt"
 	"net"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -28,6 +30,8 @@ import (
 	"phone_mon/desktop/internal/updater"
 	"phone_mon/desktop/internal/version"
 )
+
+var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
 
 type usageError struct {
 	msg string
@@ -105,10 +109,19 @@ func runPair(args []string) error {
 		return usageError{msg: "pair accepts no positional arguments"}
 	}
 
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	pairURIHasInterval := false
 	if *pairURI != "" {
 		parsed, err := config.ParsePairingURI(*pairURI)
 		if err != nil {
 			return err
+		}
+		if u, err := url.Parse(strings.TrimSpace(*pairURI)); err == nil {
+			pairURIHasInterval = strings.TrimSpace(u.Query().Get("interval")) != ""
 		}
 		if *token == "" {
 			*token = parsed.Token
@@ -122,13 +135,19 @@ func runPair(args []string) error {
 		if *deviceLabel == "" {
 			*deviceLabel = parsed.DeviceLabel
 		}
-		if parsed.ReportIntervalMinutes >= config.MinReportIntervalMinutes {
+		if pairURIHasInterval && !visited["interval"] && parsed.ReportIntervalMinutes >= config.MinReportIntervalMinutes {
 			*interval = parsed.ReportIntervalMinutes
 		}
 	}
 
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
 		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
+	}
+	if !validDeviceIDRe.MatchString(*deviceID) {
+		return usageError{msg: "flag -device-id must match [a-zA-Z0-9._-]{1,64}"}
+	}
+	if *interval < config.MinReportIntervalMinutes || *interval > config.MaxReportIntervalMinutes {
+		return usageError{msg: fmt.Sprintf("flag -interval must be between %d and %d", config.MinReportIntervalMinutes, config.MaxReportIntervalMinutes)}
 	}
 	usr, err := user.Lookup(*username)
 	if err != nil {
@@ -174,7 +193,7 @@ func runPair(args []string) error {
 			return fmt.Errorf("load existing config %s: %w", *cfgPath, err)
 		}
 		initialInterval := *interval
-		if resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
+		if !visited["interval"] && !pairURIHasInterval && resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
 			initialInterval = resp.ReportIntervalMinutes
 		}
 		cfg = config.Config{
@@ -185,30 +204,62 @@ func runPair(args []string) error {
 			ReportIntervalMinutes: initialInterval,
 			StateDir:              *stateDir,
 		}
+	} else {
+		applyExplicitPairFlags(&cfg, visited, pairURIHasInterval, *ingestURL, *certPEM, *keyPEM, *caPEM, *stateDir, *interval, resp.ReportIntervalMinutes)
 	}
-	updated := false
 	entry := config.MonitoredUser{
 		Username:    usr.Username,
 		AccountID:   usr.Uid,
 		DeviceID:    *deviceID,
 		DeviceLabel: *deviceLabel,
 	}
-	for i, existing := range cfg.MonitoredUsers {
-		if existing.AccountID == usr.Uid || existing.DeviceID == *deviceID {
-			cfg.MonitoredUsers[i] = entry
-			updated = true
-			break
-		}
-	}
-	if !updated {
-		cfg.MonitoredUsers = append(cfg.MonitoredUsers, entry)
-	}
+	cfg.MonitoredUsers = upsertMonitoredUser(cfg.MonitoredUsers, entry)
 	if err := config.Save(*cfgPath, cfg); err != nil {
 		return fmt.Errorf("save config: %w", err)
 	}
 	fmt.Printf("Paired user %s (UID %s) as device %s (key %s, hardware_backed=%v).\n",
 		usr.Username, usr.Uid, *deviceID, resp.KeyFingerprint, resp.HardwareBacked)
 	return nil
+}
+
+func applyExplicitPairFlags(
+	cfg *config.Config,
+	visited map[string]bool,
+	pairURIHasInterval bool,
+	ingestURL, certPEM, keyPEM, caPEM, stateDir string,
+	interval, respInterval int,
+) {
+	if visited["url"] {
+		cfg.IngestURL = ingestURL
+	}
+	if visited["cert-pem"] {
+		cfg.ClientCertPEM = certPEM
+	}
+	if visited["key-pem"] {
+		cfg.ClientKeyPEM = keyPEM
+	}
+	if visited["ca-pem"] {
+		cfg.CustomCAPEM = caPEM
+	}
+	if visited["state-dir"] {
+		cfg.StateDir = stateDir
+	}
+	if visited["interval"] || pairURIHasInterval {
+		cfg.ReportIntervalMinutes = interval
+	} else if respInterval >= config.MinReportIntervalMinutes && respInterval <= config.MaxReportIntervalMinutes {
+		cfg.ReportIntervalMinutes = respInterval
+	}
+}
+
+func upsertMonitoredUser(users []config.MonitoredUser, entry config.MonitoredUser) []config.MonitoredUser {
+	filtered := make([]config.MonitoredUser, 0, len(users)+1)
+	for _, existing := range users {
+		if existing.AccountID == entry.AccountID || existing.DeviceID == entry.DeviceID {
+			continue
+		}
+		filtered = append(filtered, existing)
+	}
+	return append(filtered, entry)
 }
 
 func runInstallBridges(args []string) error {

@@ -26,11 +26,11 @@ function Assert-NoReparsePoints {
     }
     $rootItem = Get-Item -LiteralPath $TargetPath -Force
     if ($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-        throw "Refusing to modify ACLs on reparse point: $TargetPath"
+        throw "Refusing to operate on reparse point: $TargetPath"
     }
     Get-ChildItem -LiteralPath $TargetPath -Force -Recurse -ErrorAction Stop | ForEach-Object {
         if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to modify ACLs on reparse point: $($_.FullName)"
+            throw "Refusing to operate on reparse point: $($_.FullName)"
         }
     }
 }
@@ -64,13 +64,15 @@ if ($usePrebuilt) {
     }
 }
 
+Assert-NoReparsePoints -TargetPath $InstallDir
 Assert-NoReparsePoints -TargetPath $DataDir
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
+Assert-NoReparsePoints -TargetPath $InstallDir
 Assert-NoReparsePoints -TargetPath $DataDir
 
 # Lock C:\ProgramData\PhoneMon to SYSTEM and Administrators only (deny standard users).
-& icacls.exe $DataDir /inheritance:r /grant:r "SYSTEM:(OI)(CI)F" "Administrators:(OI)(CI)F" | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed with exit code $LASTEXITCODE" }
 
 $existing = Get-Service -Name "PhoneMonService" -ErrorAction SilentlyContinue
@@ -126,6 +128,9 @@ if ($usePrebuilt) {
     }
 
     $BuildVersion = Get-BuildVersion
+    if ($BuildVersion -notmatch '^[0-9A-Za-z._-]+$') {
+        throw "BUILD_VERSION must match ^[0-9A-Za-z._-]+$."
+    }
 
     Write-Host "Building phonemon-winservice.exe ($BuildVersion, GOOS=windows GOARCH=$Arch)..."
     Push-Location (Join-Path $RepoRoot "desktop")

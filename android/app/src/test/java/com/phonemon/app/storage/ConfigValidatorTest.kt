@@ -115,19 +115,4 @@ class ConfigValidatorTest {
             assertTrue("Expected Invalid for '$raw'", res is ConfigValidator.ValidationResult.Invalid)
         }
     }
-
-    @Test
-    fun checksFullConfigurationReadiness() {
-        fun isConfigReady(url: String, deviceId: String, interval: String): Boolean {
-            return ConfigValidator.validateIngestBaseUrl(url) is ConfigValidator.ValidationResult.Valid &&
-                ConfigValidator.validateDeviceId(deviceId) is ConfigValidator.ValidationResult.Valid &&
-                ConfigValidator.validateReportIntervalMinutes(interval) is ConfigValidator.ValidationResult.Valid
-        }
-
-        assertTrue(isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "5"))
-        assertTrue(isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "15"))
-        assertTrue(!isConfigReady("http://mon.example.com/ingest/v1", "alex-pixel", "15"))
-        assertTrue(!isConfigReady("https://mon.example.com/ingest/v1", "", "15"))
-        assertTrue(!isConfigReady("https://mon.example.com/ingest/v1", "alex-pixel", "4"))
-    }
 }

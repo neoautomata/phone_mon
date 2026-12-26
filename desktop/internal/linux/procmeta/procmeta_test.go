@@ -1,6 +1,7 @@
 package procmeta
 
 import (
+	"bytes"
 	"os"
 	"path/filepath"
 	"testing"
@@ -57,5 +58,40 @@ func TestAuditCompositorEnvAndShadowing(t *testing.T) {
 	shAlerts := CheckUserExtensionShadow(home, "phonemon@neoautomata.local", "phonemon")
 	if len(shAlerts) != 1 {
 		t.Fatalf("expected 1 shadow alert, got %v", shAlerts)
+	}
+}
+
+func TestReadProcEnvironAndFileCap(t *testing.T) {
+	env := ReadProcEnviron([]byte("FOO=bar\x00EMPTY=\x00=skip\x00MALFORMED\x00SNAP_NAME=firefox\x00"))
+	if env["FOO"] != "bar" || env["SNAP_NAME"] != "firefox" || env["EMPTY"] != "" {
+		t.Fatalf("unexpected parsed env: %v", env)
+	}
+	if _, ok := env[""]; ok {
+		t.Fatalf("expected empty key to be skipped")
+	}
+
+	// Build a file larger than maxProcEnvironBytes and confirm reads stop at the cap.
+	var buf bytes.Buffer
+	buf.WriteString("FIRST=ok\x00")
+	buf.WriteString("PAD=")
+	buf.Write(bytes.Repeat([]byte("a"), maxProcEnvironBytes))
+	buf.WriteString("\x00AFTER_CAP=should_not_appear\x00")
+
+	p := filepath.Join(t.TempDir(), "environ")
+	if err := os.WriteFile(p, buf.Bytes(), 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	got, err := ReadProcEnvironFile(p)
+	if err != nil {
+		t.Fatalf("ReadProcEnvironFile: %v", err)
+	}
+	if got["FIRST"] != "ok" {
+		t.Fatalf("expected FIRST=ok, got %q", got["FIRST"])
+	}
+	if _, exists := got["AFTER_CAP"]; exists {
+		t.Fatalf("expected entries past 256 KiB cap to be excluded")
+	}
+	if _, err := ReadProcEnvironFile(filepath.Join(t.TempDir(), "missing")); err == nil {
+		t.Fatalf("expected error for missing environ file")
 	}
 }

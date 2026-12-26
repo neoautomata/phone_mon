@@ -61,3 +61,47 @@ func TestServeActivityListenerAuthenticatesPeerUID(t *testing.T) {
 		t.Fatalf("ServeActivityListener returned error: %v", err)
 	}
 }
+
+func TestServeActivitySocketCreatesSocketAndServesUnmonitored(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "sub", "activity.sock")
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeActivitySocket(ctx, sockPath, func(_ context.Context, _ string) (store.LocalActivitySummary, bool, error) {
+			return store.LocalActivitySummary{}, false, nil
+		})
+	}()
+
+	var conn net.Conn
+	var dialErr error
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		conn, dialErr = net.DialTimeout("unix", sockPath, 200*time.Millisecond)
+		if dialErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if dialErr != nil {
+		t.Fatalf("dial ServeActivitySocket: %v", dialErr)
+	}
+	defer func() {
+		// Ignore close error during test teardown.
+		_ = conn.Close()
+	}()
+
+	var resp map[string]string
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if resp["status"] != "unmonitored" {
+		t.Fatalf("unexpected status response: %v", resp)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeActivitySocket returned error: %v", err)
+	}
+}

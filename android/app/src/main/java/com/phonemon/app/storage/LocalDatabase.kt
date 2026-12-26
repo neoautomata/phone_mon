@@ -27,6 +27,9 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
 
     @Volatile
     private var verifiedBeforeWrite = false
+
+    @Volatile
+    private var pendingReseal = false
     override fun onConfigure(db: SQLiteDatabase) {
         super.onConfigure(db)
         // Enable WAL mode for concurrent reads. SQLite uses the default journal mode if WAL fails.
@@ -105,6 +108,9 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.execSQL("ALTER TABLE media_sessions ADD COLUMN media_title TEXT NOT NULL DEFAULT ''")
             db.execSQL("ALTER TABLE media_sessions ADD COLUMN media_artist TEXT NOT NULL DEFAULT ''")
         }
+        if (oldVersion < 7) {
+            db.execSQL("ALTER TABLE heartbeats ADD COLUMN os_version TEXT NOT NULL DEFAULT ''")
+        }
     }
 
     private fun createIntegrityTable(db: SQLiteDatabase) {
@@ -160,6 +166,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 device_model TEXT NOT NULL,
                 report_interval_minutes INTEGER NOT NULL DEFAULT 15,
                 source TEXT NOT NULL DEFAULT 'periodic',
+                os_version TEXT NOT NULL DEFAULT '',
                 synced INTEGER NOT NULL DEFAULT 0
             )
             """.trimIndent()
@@ -380,6 +387,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                 put("device_model", hb.deviceModel)
                 put("report_interval_minutes", hb.reportIntervalMinutes)
                 put("source", hb.source)
+                put("os_version", hb.osVersion)
                 put("synced", 0)
             }
             db.insertWithOnConflict("heartbeats", null, cv, SQLiteDatabase.CONFLICT_REPLACE)
@@ -401,7 +409,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             """
             SELECT timestamp_ms, usage_access_granted, notification_access_granted,
                    accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
-                   device_model, report_interval_minutes, source
+                   device_model, report_interval_minutes, source, os_version
             FROM heartbeats
             WHERE synced = 0
             ORDER BY timestamp_ms ASC
@@ -421,7 +429,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                         androidSdk = c.getInt(6),
                         deviceModel = c.getString(7),
                         reportIntervalMinutes = c.getInt(8),
-                        source = c.getString(9)
+                        source = c.getString(9),
+                        osVersion = c.getString(10)
                     )
                 )
             }
@@ -695,40 +704,71 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         )
     }
 
+    private data class VerificationOutcome(
+        val result: DatabaseIntegrity.IntegrityResult,
+        val verifiedCryptographically: Boolean
+    )
+
     @Synchronized
     fun verifyIntegrity(): DatabaseIntegrity.IntegrityResult {
         val db = writableDatabase
-        val result = verifyIntegrityLocked(db)
-        verifiedBeforeWrite = true
-        return result
+        val outcome = verifyIntegrityLocked(db)
+        verifiedBeforeWrite = outcome.verifiedCryptographically
+        return outcome.result
     }
 
     private fun ensureVerifiedBeforeMutationLocked(db: SQLiteDatabase) {
         if (!verifiedBeforeWrite) {
-            verifyIntegrityLocked(db)
-            verifiedBeforeWrite = true
+            val outcome = verifyIntegrityLocked(db)
+            verifiedBeforeWrite = outcome.verifiedCryptographically
         }
     }
 
-    private fun verifyIntegrityLocked(db: SQLiteDatabase): DatabaseIntegrity.IntegrityResult {
+    private fun verifyIntegrityLocked(db: SQLiteDatabase): VerificationOutcome {
         val sealRow = readIntegrityRowLocked(db)
+        if (pendingReseal) {
+            // Local rows changed while Android Keystore was unavailable. Reseal cleanly when Keystore recovers.
+            val recoveredSeal = resealInTransactionLocked(db)
+            if (recoveredSeal == null) {
+                config.lastIntegrityStatus = "Keystore unavailable"
+                return VerificationOutcome(
+                    DatabaseIntegrity.IntegrityResult.Valid(sealRow?.seq ?: 0L),
+                    verifiedCryptographically = false
+                )
+            }
+            val hwTag = if (config.isPaired && config.pairedHardwareBacked) "HW key" else "Keystore"
+            config.lastIntegrityStatus = "Verified ($hwTag, seq=${recoveredSeal.seq})"
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Valid(recoveredSeal.seq),
+                verifiedCryptographically = true
+            )
+        }
+
         if (sealRow == null) {
             if (config.dbIntegritySeq > 0L) {
                 val reason = "The database integrity seal is missing."
                 config.addPendingIntegrityAlert(reason)
                 config.lastIntegrityStatus = "TAMPERED: $reason"
-                resealInTransactionLocked(db)
-                return DatabaseIntegrity.IntegrityResult.Tampered(reason)
+                val resealed = resealInTransactionLocked(db)
+                return VerificationOutcome(
+                    DatabaseIntegrity.IntegrityResult.Tampered(reason),
+                    verifiedCryptographically = (resealed != null)
+                )
             }
             // Create the initial hardware-signed seal for a fresh or newly upgraded v5 database.
             val initialSeal = resealInTransactionLocked(db)
             if (initialSeal == null) {
-                config.addPendingIntegrityAlert(KEYSTORE_VERIFY_ALERT)
                 config.lastIntegrityStatus = "Keystore unavailable"
-                return DatabaseIntegrity.IntegrityResult.Valid(0L)
+                return VerificationOutcome(
+                    DatabaseIntegrity.IntegrityResult.Valid(0L),
+                    verifiedCryptographically = false
+                )
             }
             config.lastIntegrityStatus = "Verified (seq=${initialSeal.seq})"
-            return DatabaseIntegrity.IntegrityResult.Valid(initialSeal.seq)
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Valid(initialSeal.seq),
+                verifiedCryptographically = true
+            )
         }
 
         val actualDigest = computeCurrentDigestLocked(db, sealRow.seq)
@@ -744,17 +784,26 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             Log.e(TAG, "Cannot load database signing key from keystore.", e)
             config.addPendingIntegrityAlert(KEYSTORE_VERIFY_ALERT)
             config.lastIntegrityStatus = "Keystore unavailable"
-            return DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq)
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq),
+                verifiedCryptographically = false
+            )
         } catch (e: IOException) {
             Log.e(TAG, "Cannot load database signing key from keystore.", e)
             config.addPendingIntegrityAlert(KEYSTORE_VERIFY_ALERT)
             config.lastIntegrityStatus = "Keystore unavailable"
-            return DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq)
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq),
+                verifiedCryptographically = false
+            )
         } catch (e: RuntimeException) {
             Log.e(TAG, "Cannot load database signing key from keystore.", e)
             config.addPendingIntegrityAlert(KEYSTORE_VERIFY_ALERT)
             config.lastIntegrityStatus = "Keystore unavailable"
-            return DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq)
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Valid(sealRow.seq),
+                verifiedCryptographically = false
+            )
         }
 
         val expectedSeq = config.dbIntegritySeq
@@ -766,8 +815,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             val reason = "The database seal digest does not match the recorded digest."
             config.addPendingIntegrityAlert(reason)
             config.lastIntegrityStatus = "TAMPERED: $reason"
-            resealInTransactionLocked(db)
-            return DatabaseIntegrity.IntegrityResult.Tampered(reason)
+            val resealed = resealInTransactionLocked(db)
+            return VerificationOutcome(
+                DatabaseIntegrity.IntegrityResult.Tampered(reason),
+                verifiedCryptographically = (resealed != null)
+            )
         }
 
         val result = DatabaseIntegrity.verifySeal(
@@ -783,40 +835,57 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             !sealRow.stateDigest.equals(actualDigest, ignoreCase = true) &&
             sealRow.seq == expectedSeq
         ) {
-            // Accept a valid v5 seal after upgrading to v6 media metadata columns and reseal cleanly.
-            val legacyDigest = computeCurrentDigestLocked(db, sealRow.seq, includeMediaMetadata = false)
-            val legacyResult = DatabaseIntegrity.verifySeal(
-                sealedSeq = sealRow.seq,
-                expectedMinSeq = expectedSeq,
-                sealedDigestHex = sealRow.stateDigest,
-                actualDigestHex = legacyDigest,
-                signatureDer = sigBytes,
-                publicKey = pubKey,
-                expectedKeyFingerprint = sealRow.keyFingerprint
-            )
-            if (legacyResult is DatabaseIntegrity.IntegrityResult.Valid) {
-                val upgradedSeal = resealInTransactionLocked(db)
-                val nextSeq = upgradedSeal?.seq ?: legacyResult.seq
-                val hwTag = if (config.isPaired && config.pairedHardwareBacked) "HW key" else "Keystore"
-                config.lastIntegrityStatus = "Verified ($hwTag, seq=$nextSeq)"
-                return DatabaseIntegrity.IntegrityResult.Valid(nextSeq)
+            // Accept valid v6 or v5 seals after schema upgrades and reseal cleanly with the v7 digest.
+            for ((incMedia, incOs) in listOf(true to false, false to false)) {
+                val legacyDigest = computeCurrentDigestLocked(
+                    db,
+                    sealRow.seq,
+                    includeMediaMetadata = incMedia,
+                    includeHeartbeatOsVersion = incOs
+                )
+                val legacyResult = DatabaseIntegrity.verifySeal(
+                    sealedSeq = sealRow.seq,
+                    expectedMinSeq = expectedSeq,
+                    sealedDigestHex = sealRow.stateDigest,
+                    actualDigestHex = legacyDigest,
+                    signatureDer = sigBytes,
+                    publicKey = pubKey,
+                    expectedKeyFingerprint = sealRow.keyFingerprint
+                )
+                if (legacyResult is DatabaseIntegrity.IntegrityResult.Valid) {
+                    val upgradedSeal = resealInTransactionLocked(db)
+                    if (upgradedSeal == null) {
+                        config.lastIntegrityStatus = "Keystore unavailable"
+                        return VerificationOutcome(
+                            DatabaseIntegrity.IntegrityResult.Valid(legacyResult.seq),
+                            verifiedCryptographically = false
+                        )
+                    }
+                    val hwTag = if (config.isPaired && config.pairedHardwareBacked) "HW key" else "Keystore"
+                    config.lastIntegrityStatus = "Verified ($hwTag, seq=${upgradedSeal.seq})"
+                    return VerificationOutcome(
+                        DatabaseIntegrity.IntegrityResult.Valid(upgradedSeal.seq),
+                        verifiedCryptographically = true
+                    )
+                }
             }
         }
-        when (result) {
+        return when (result) {
             is DatabaseIntegrity.IntegrityResult.Valid -> {
                 if (sealRow.seq > expectedSeq || expectedDigest.isEmpty()) {
                     recordSealAfterCommit(SealCommit(sealRow.seq, sealRow.stateDigest))
                 }
                 val hwTag = if (config.isPaired && config.pairedHardwareBacked) "HW key" else "Keystore"
                 config.lastIntegrityStatus = "Verified ($hwTag, seq=${result.seq})"
+                VerificationOutcome(result, verifiedCryptographically = true)
             }
             is DatabaseIntegrity.IntegrityResult.Tampered -> {
                 config.addPendingIntegrityAlert(result.reason)
                 config.lastIntegrityStatus = "TAMPERED: ${result.reason}"
-                resealInTransactionLocked(db)
+                val resealed = resealInTransactionLocked(db)
+                VerificationOutcome(result, verifiedCryptographically = (resealed != null))
             }
         }
-        return result
     }
 
     @Synchronized
@@ -840,10 +909,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             db.endTransaction()
         }
         if (reseal) {
-            verifiedBeforeWrite = true
+            verifiedBeforeWrite = (sealCommit != null)
             sealCommit?.let { recordSealAfterCommit(it) }
         } else {
             verifiedBeforeWrite = false
+            pendingReseal = false
         }
     }
 
@@ -897,6 +967,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     private fun recordSealAfterCommit(seal: SealCommit) {
+        pendingReseal = false
         try {
             config.recordDbIntegritySeal(seal.seq, seal.digest)
         } catch (e: IOException) {
@@ -928,7 +999,16 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             SealCommit(nextSeq, digest)
         } catch (e: Exception) {
             // Keep telemetry writes working when Android Keystore is temporarily unavailable.
+            // Mark pendingReseal so the next verify/write reseals cleanly instead of reporting tampering.
             Log.e(TAG, "Cannot sign local database integrity seal.", e)
+            pendingReseal = true
+            verifiedBeforeWrite = false
+            try {
+                config.addPendingIntegrityAlert(KEYSTORE_VERIFY_ALERT)
+                config.lastIntegrityStatus = "Keystore unavailable"
+            } catch (cfgErr: Exception) {
+                Log.e(TAG, "Cannot record keystore alert in AppConfig.", cfgErr)
+            }
             null
         }
     }
@@ -944,7 +1024,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun computeCurrentDigestLocked(
         db: SQLiteDatabase,
         seq: Long,
-        includeMediaMetadata: Boolean = true
+        includeMediaMetadata: Boolean = true,
+        includeHeartbeatOsVersion: Boolean = true
     ): String {
         val apps = queryUnsyncedAppsLocked(db)
         val pips = queryUnsyncedPipsLocked(db)
@@ -958,7 +1039,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             media = media,
             hotspots = hotspots,
             heartbeats = heartbeats,
-            includeMediaMetadata = includeMediaMetadata
+            includeMediaMetadata = includeMediaMetadata,
+            includeHeartbeatOsVersion = includeHeartbeatOsVersion
         )
     }
 
@@ -1059,7 +1141,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             """
             SELECT timestamp_ms, usage_access_granted, notification_access_granted,
                    accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
-                   device_model, report_interval_minutes, source
+                   device_model, report_interval_minutes, source, os_version
             FROM heartbeats
             WHERE synced = 0
             ORDER BY timestamp_ms ASC
@@ -1078,7 +1160,8 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                         androidSdk = c.getInt(6),
                         deviceModel = c.getString(7),
                         reportIntervalMinutes = c.getInt(8),
-                        source = c.getString(9)
+                        source = c.getString(9),
+                        osVersion = c.getString(10)
                     )
                 )
             }
@@ -1089,7 +1172,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     companion object {
         private const val TAG = "LocalDatabase"
         private const val DB_NAME = "phonemon_local.db"
-        private const val DB_VERSION = 6
+        private const val DB_VERSION = 7
         private const val UPDATE_CHUNK_SIZE = 500
         private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
         private const val KEYSTORE_VERIFY_ALERT =

@@ -6,6 +6,7 @@ import (
 	"bufio"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"log"
 	"os"
@@ -23,14 +24,19 @@ import (
 )
 
 var (
-	wtsapi32                  = windows.NewLazySystemDLL("wtsapi32.dll")
-	procWTSEnumerateSessionsW = wtsapi32.NewProc("WTSEnumerateSessionsW")
-	procWTSFreeMemory         = wtsapi32.NewProc("WTSFreeMemory")
+	wtsapi32                        = windows.NewLazySystemDLL("wtsapi32.dll")
+	procWTSEnumerateSessionsW       = wtsapi32.NewProc("WTSEnumerateSessionsW")
+	procWTSQuerySessionInformationW = wtsapi32.NewProc("WTSQuerySessionInformationW")
+	procWTSFreeMemory               = wtsapi32.NewProc("WTSFreeMemory")
 )
 
 const (
 	wtsCurrentServerHandle = 0
 	wtsActiveState         = 0 // WTSActive
+	wtsDisconnectedState   = 4 // WTSDisconnected
+	wtsSessionInfoEx       = 25
+	wtsSessionStateLock    = 0
+	wtsSessionStateUnlock  = 1
 	helperStaleMs          = 30 * 1000
 )
 
@@ -40,12 +46,50 @@ type wtsSessionInfoW struct {
 	State          uint32
 }
 
-// enumerateActiveSessions returns all currently active WTS session IDs (excluding Session 0)
-// and reports whether the WTS query succeeded.
-func enumerateActiveSessions() ([]uint32, bool) {
-	var pSessionInfo uintptr
+type wtsInfoExHeader struct {
+	Level        uint32
+	SessionID    uint32
+	SessionState uint32
+	SessionFlags int32
+}
+
+func querySessionLockState(sessionID uint32) sessionLockState {
+	var info *wtsInfoExHeader
+	var bytesReturned uint32
+	// Win32 WTSQuerySessionInformationW returns 0 on failure.
+	r1, _, _ := procWTSQuerySessionInformationW.Call(
+		wtsCurrentServerHandle,
+		uintptr(sessionID),
+		wtsSessionInfoEx,
+		uintptr(unsafe.Pointer(&info)),
+		uintptr(unsafe.Pointer(&bytesReturned)),
+	)
+	if r1 == 0 || info == nil {
+		return lockStateUnknown
+	}
+	defer func() {
+		// WTSFreeMemory has no error return value.
+		_, _, _ = procWTSFreeMemory.Call(uintptr(unsafe.Pointer(info)))
+	}()
+	if bytesReturned < uint32(unsafe.Sizeof(wtsInfoExHeader{})) || info.Level != 1 {
+		return lockStateUnknown
+	}
+	switch info.SessionFlags {
+	case wtsSessionStateLock:
+		return lockStateLocked
+	case wtsSessionStateUnlock:
+		return lockStateUnlocked
+	default:
+		return lockStateUnknown
+	}
+}
+
+// enumerateLiveSessions returns active and disconnected non-zero WTS sessions with their
+// live user SIDs and lock states. It reports whether the WTS query succeeded.
+func enumerateLiveSessions() ([]liveSession, bool) {
+	var pSessionInfo *wtsSessionInfoW
 	var count uint32
-	// Win32 WTSEnumerateSessionsW returns 0 on failure; caller checks the bool result.
+	// Win32 WTSEnumerateSessionsW returns 0 on failure. The caller checks the bool result.
 	r1, _, _ := procWTSEnumerateSessionsW.Call(
 		wtsCurrentServerHandle,
 		0,
@@ -56,23 +100,33 @@ func enumerateActiveSessions() ([]uint32, bool) {
 	if r1 == 0 {
 		return nil, false
 	}
-	if pSessionInfo == 0 || count == 0 {
+	if pSessionInfo == nil || count == 0 {
 		return nil, true
 	}
 	defer func() {
 		// WTSFreeMemory has no error return value.
-		_, _, _ = procWTSFreeMemory.Call(pSessionInfo)
+		_, _, _ = procWTSFreeMemory.Call(uintptr(unsafe.Pointer(pSessionInfo)))
 	}()
 
-	entries := unsafe.Slice((*wtsSessionInfoW)(unsafe.Pointer(pSessionInfo)), count)
-	var out []uint32
+	entries := unsafe.Slice(pSessionInfo, count)
+	var out []liveSession
 	for _, entry := range entries {
 		if entry.SessionID == 0 {
 			continue
 		}
-		if entry.State == wtsActiveState {
-			out = append(out, entry.SessionID)
+		if entry.State != wtsActiveState && entry.State != wtsDisconnectedState {
+			continue
 		}
+		sid, sidErr := sessionUserSID(entry.SessionID)
+		if sidErr != nil {
+			continue
+		}
+		out = append(out, liveSession{
+			SessionID: entry.SessionID,
+			SID:       sid,
+			Active:    entry.State == wtsActiveState,
+			LockState: querySessionLockState(entry.SessionID),
+		})
 	}
 	return out, true
 }
@@ -242,6 +296,12 @@ func (s *sessionSupervisor) superviseLoop(ctx context.Context, sessionID uint32,
 			return
 		}
 		if err := s.runOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+			var mismatch *sessionSIDMismatchError
+			if errors.As(err, &mismatch) {
+				log.Printf("PhoneMonService stopping ui-helper session %d (%s): %v", sessionID, deviceID, err)
+				s.StopSession(sessionID)
+				return
+			}
 			log.Printf("PhoneMonService ui-helper session %d (%s) exited: %v", sessionID, deviceID, err)
 		}
 		select {
@@ -253,6 +313,14 @@ func (s *sessionSupervisor) superviseLoop(ctx context.Context, sessionID uint32,
 }
 
 func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accountID, deviceID string) error {
+	liveSID, err := sessionUserSID(sessionID)
+	if err != nil {
+		return fmt.Errorf("query user SID for session %d: %w", sessionID, err)
+	}
+	if err := verifySessionSID(sessionID, accountID, liveSID); err != nil {
+		return err
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
@@ -488,6 +556,12 @@ func (s *sessionSupervisor) superviseMediaLoop(ctx context.Context, sessionID ui
 			return
 		}
 		if err := s.runMediaOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+			var mismatch *sessionSIDMismatchError
+			if errors.As(err, &mismatch) {
+				log.Printf("PhoneMonService stopping media-helper session %d (%s): %v", sessionID, deviceID, err)
+				s.StopSession(sessionID)
+				return
+			}
 			log.Printf("PhoneMonService media-helper session %d (%s) exited: %v", sessionID, deviceID, err)
 		}
 		select {
@@ -512,6 +586,14 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		// Ignore user token close error after process startup.
 		_ = userToken.Close()
 	}()
+
+	tu, err := userToken.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read user token SID for session %d: %w", sessionID, err)
+	}
+	if err := verifySessionSID(sessionID, accountID, tu.User.Sid.String()); err != nil {
+		return err
+	}
 
 	var primaryToken windows.Token
 	if err := windows.DuplicateTokenEx(

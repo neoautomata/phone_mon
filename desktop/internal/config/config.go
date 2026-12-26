@@ -158,16 +158,6 @@ func (c *Config) FindByAccountID(accountID string) (MonitoredUser, bool) {
 	return MonitoredUser{}, false
 }
 
-// FindByDeviceID returns the allowlisted user matching deviceID, if any.
-func (c *Config) FindByDeviceID(deviceID string) (MonitoredUser, bool) {
-	for _, u := range c.MonitoredUsers {
-		if u.DeviceID == deviceID {
-			return u, true
-		}
-	}
-	return MonitoredUser{}, false
-}
-
 // Load reads and validates configuration from path, rejecting symlinks and non-regular files.
 func Load(path string) (Config, error) {
 	info, err := os.Lstat(path)

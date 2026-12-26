@@ -867,7 +867,7 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 			? "ok"
 			: classifyReportFreshness(
 					dev.last_seen_ms,
-					hb?.report_interval_minutes || 15,
+					hb?.report_interval_minutes || dev.report_interval_minutes || 15,
 				);
 	const seenText = formatLastSeenText(dev.last_seen_ms);
 	const permPill = (ok: boolean, label: string): string => {
@@ -892,11 +892,7 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 	}
 	const devVersion = resolveDeviceVersion(dev);
 	if (devVersion) {
-		html += renderDeviceVersionBadgeHtml(
-			devVersion,
-			serverVersionCache,
-			false,
-		);
+		html += renderDeviceVersionBadgeHtml(devVersion, serverVersionCache, false);
 	}
 	if (hb) {
 		if (isDesktop) {
@@ -1120,7 +1116,11 @@ function renderProfileManager(): void {
 	for (const d of devicesCache) {
 		const tr = document.createElement("tr");
 		const tdDev = document.createElement("td");
-		const platformRaw = (d.platform || d.latest_heartbeat?.platform || "").toLowerCase();
+		const platformRaw = (
+			d.platform ||
+			d.latest_heartbeat?.platform ||
+			""
+		).toLowerCase();
 		const platformBadge =
 			platformRaw === "android"
 				? "Android"
@@ -1171,7 +1171,7 @@ function renderProfileManager(): void {
 			d.report_interval_minutes && d.report_interval_minutes > 0
 				? d.report_interval_minutes
 				: d.latest_heartbeat?.report_interval_minutes &&
-					  d.latest_heartbeat.report_interval_minutes > 0
+						d.latest_heartbeat.report_interval_minutes > 0
 					? d.latest_heartbeat.report_interval_minutes
 					: 15;
 		const ivControl = document.createElement("div");

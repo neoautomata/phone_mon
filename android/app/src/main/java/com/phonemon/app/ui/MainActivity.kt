@@ -49,12 +49,15 @@ import java.text.SimpleDateFormat
 import java.util.Calendar
 import java.util.Date
 import java.util.Locale
+import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
 
 class MainActivity : AppCompatActivity() {
     private lateinit var config: AppConfig
     private lateinit var certStore: ClientCertStore
     private val ioExecutor = Executors.newSingleThreadExecutor()
+    private val mutationExecutor: ExecutorService
+        get() = (application as PhoneMonApp).mutationExecutor
 
     private lateinit var activityScrollView: ScrollView
     private lateinit var settingsScrollView: ScrollView
@@ -358,7 +361,7 @@ class MainActivity : AppCompatActivity() {
                 return@setOnClickListener
             }
             txtResult.text = "Deleting saved certificates..."
-            ioExecutor.execute {
+            mutationExecutor.execute {
                 val message = try {
                     certStore.clearClientCertificate()
                     certStore.clearCustomCa()
@@ -430,7 +433,7 @@ class MainActivity : AppCompatActivity() {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Clear Local Data?")
                 .setMessage(
-                    "PhoneMon will delete all locally stored activity, PiP, media, hotspot, and heartbeat records on this device. Pairing, certificates, and server settings stay intact."
+                    "PhoneMon will delete all local activity records on this device. Pairing, certificates, and server settings stay intact."
                 )
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Clear Data") { _, _ ->
@@ -577,7 +580,7 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         unlockedUntilElapsedMs = 0L
-        ioExecutor.shutdownNow()
+        ioExecutor.shutdown()
         super.onDestroy()
     }
 
@@ -634,7 +637,7 @@ class MainActivity : AppCompatActivity() {
         setNetworkButtonsEnabled(false)
         txtResult.text = "Clearing local data..."
         val appContext = applicationContext
-        ioExecutor.execute {
+        mutationExecutor.execute {
             val message = try {
                 val db = (appContext as PhoneMonApp).database
                 db.clearAllTelemetry(reseal = true)
@@ -660,7 +663,7 @@ class MainActivity : AppCompatActivity() {
         setNetworkButtonsEnabled(false)
         txtResult.text = "Resetting all state..."
         val appContext = applicationContext
-        ioExecutor.execute {
+        mutationExecutor.execute {
             val message = try {
                 SyncScheduler.cancel(appContext)
                 val activeAlias = config.activeKeyAlias
@@ -746,7 +749,7 @@ class MainActivity : AppCompatActivity() {
         }
         setNetworkButtonsEnabled(false)
         txtResult.text = "Generating hardware key and pairing..."
-        ioExecutor.execute {
+        mutationExecutor.execute {
             val res = SyncRunner.pairDevice(applicationContext, token)
             runIfActive {
                 if (res.success) {
@@ -767,13 +770,22 @@ class MainActivity : AppCompatActivity() {
         val appContext = applicationContext
         ioExecutor.execute {
             val result = AppUpdater.checkForUpdate(appContext)
+            val verifiedCachedApk = if (result is AppUpdater.CheckResult.UpdateAvailable) {
+                val cached = AppUpdater.getDownloadedApk(appContext)
+                if (cached != null && AppUpdater.verifyFileSha256(cached, result.metadata.sha256)) {
+                    cached
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
             runIfActive {
                 when (result) {
                     is AppUpdater.CheckResult.UpdateAvailable -> {
                         availableUpdate = result.metadata
-                        val cached = AppUpdater.getDownloadedApk(appContext)
-                        val alreadyCached = cached != null && AppUpdater.verifyFileSha256(cached, result.metadata.sha256)
-                        downloadedApkFile = if (alreadyCached) cached else null
+                        downloadedApkFile = verifiedCachedApk
+                        val alreadyCached = verifiedCachedApk != null
                         val sizeText = AppUpdater.formatSize(result.metadata.sizeBytes)
                         txtUpdateStatus.text = "Update available: ${result.metadata.version} ($sizeText)."
                         btnDownloadInstallUpdate.text = if (alreadyCached) {
@@ -811,15 +823,27 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val existing = downloadedApkFile
-        if (existing != null && AppUpdater.verifyFileSha256(existing, meta.sha256)) {
-            launchApkInstaller(existing)
-            return
-        }
-
         setNetworkButtonsEnabled(false)
-        txtUpdateStatus.text = "Downloading ${meta.version} (${AppUpdater.formatSize(meta.sizeBytes)})..."
+        txtUpdateStatus.text = if (existing != null) {
+            "Verifying ${meta.version}..."
+        } else {
+            "Downloading ${meta.version} (${AppUpdater.formatSize(meta.sizeBytes)})..."
+        }
         val appContext = applicationContext
-        ioExecutor.execute {
+        mutationExecutor.execute {
+            if (existing != null && AppUpdater.verifyFileSha256(existing, meta.sha256)) {
+                runIfActive {
+                    setNetworkButtonsEnabled(true)
+                    txtUpdateStatus.text = "Verified ${meta.version}. Starting local installer..."
+                    launchApkInstaller(existing)
+                }
+                return@execute
+            }
+            if (existing != null) {
+                runIfActive {
+                    txtUpdateStatus.text = "Downloading ${meta.version} (${AppUpdater.formatSize(meta.sizeBytes)})..."
+                }
+            }
             val res = AppUpdater.downloadUpdate(appContext, meta)
             runIfActive {
                 setNetworkButtonsEnabled(true)
@@ -841,10 +865,10 @@ class MainActivity : AppCompatActivity() {
     private fun launchApkInstaller(apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             txtUpdateStatus.text =
-                "Allow unknown apps for PhoneMon (enable in Family Link if managed), then tap Install Downloaded Update."
+                "Allow unknown apps for PhoneMon, or enable it in Family Link. Then tap Install Downloaded Update."
             openSettings(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
-                "Allow unknown apps for PhoneMon in Android Settings, then tap Install Downloaded Update."
+                "Allow unknown apps for PhoneMon in Android Settings. Then tap Install Downloaded Update."
             )
             return
         }
@@ -926,7 +950,7 @@ class MainActivity : AppCompatActivity() {
         }
         val passChars = editP12Password.text.toString().toCharArray()
         txtResult.text = "Importing client certificate..."
-        ioExecutor.execute {
+        mutationExecutor.execute {
             val resultMessage = try {
                 val bytes = readBoundedUriBytes(uri)
                 certStore.saveClientCertificate(bytes, passChars)
@@ -956,7 +980,7 @@ class MainActivity : AppCompatActivity() {
             return
         }
         txtResult.text = "Importing custom CA..."
-        ioExecutor.execute {
+        mutationExecutor.execute {
             val resultMessage = try {
                 val bytes = readBoundedUriBytes(uri)
                 certStore.saveCustomCa(bytes)
