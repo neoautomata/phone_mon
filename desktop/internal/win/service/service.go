@@ -35,7 +35,9 @@ import (
 )
 
 const (
-	ServiceName = "PhoneMonService"
+	ServiceName     = "PhoneMonService"
+	helperReadyWait = 7 * time.Second
+	helperReadyPoll = 100 * time.Millisecond
 )
 
 // Handler implements svc.Handler for the Windows Service Control Manager.
@@ -233,12 +235,20 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		})
 	}
 
-	triggerLifecycleReport := func(u config.MonitoredUser, source string) {
+	triggerLifecycleReport := func(u config.MonitoredUser, source string, waitForHelpers bool) {
 		goTracked(func() {
-			evCtx, evCancel := context.WithTimeout(ctx, 15*time.Second)
+			evCtx, evCancel := context.WithTimeout(ctx, 20*time.Second)
 			defer evCancel()
+			var health runner.HealthStatus
+			if waitForHelpers {
+				health = runner.WaitForHealthy(evCtx, helperReadyWait, helperReadyPoll, func() runner.HealthStatus {
+					return healthForUser(u.AccountID)
+				})
+			} else {
+				health = healthForUser(u.AccountID)
+			}
 			alerts := sup.DrainAlerts(u.DeviceID)
-			if err := coord.FlushAndRecord(evCtx, u, source, healthForUser(u.AccountID), alerts); err != nil && ctx.Err() == nil {
+			if err := coord.FlushAndRecord(evCtx, u, source, health, alerts); err != nil && ctx.Err() == nil {
 				log.Printf("PhoneMonService %s flush %s failed: %v", source, u.DeviceID, err)
 				return
 			}
@@ -269,8 +279,19 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		activeSessions = res.ActiveAccounts
 		sessionStateMu.Unlock()
 
+		preStopHealth := make(map[string]runner.HealthStatus)
+		for _, tr := range res.Transitions {
+			if tr.Kind == transitionLogoff {
+				preStopHealth[tr.User.AccountID] = healthForUser(tr.User.AccountID)
+			}
+		}
+
 		for _, sessID := range res.StopSessionIDs {
 			sup.StopSession(sessID)
+		}
+
+		for _, ts := range res.StartSessions {
+			sup.StartSession(ctx, ts.SessionID, ts.AccountID, ts.DeviceID)
 		}
 
 		for _, tr := range res.Transitions {
@@ -278,10 +299,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 			switch tr.Kind {
 			case transitionLogoff:
 				eng.SetScreenActive(u.AccountID, false, nowMs)
+				logoutHealth := preStopHealth[u.AccountID]
 				goTracked(func() {
 					logoffCtx, logoffCancel := context.WithTimeout(ctx, 10*time.Second)
 					defer logoffCancel()
-					if err := coord.HandleLifecycleTransition(logoffCtx, u, "user_logout", healthForUser(u.AccountID)); err != nil && ctx.Err() == nil {
+					if err := coord.HandleLifecycleTransition(logoffCtx, u, "user_logout", logoutHealth); err != nil && ctx.Err() == nil {
 						log.Printf("PhoneMonService logout heartbeat %s failed: %v", u.DeviceID, err)
 					}
 				})
@@ -298,33 +320,30 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					eng.SetScreenActive(u.AccountID, true, nowMs)
 				}
 				if notifyLogin {
-					triggerLifecycleReport(u, "user_login")
+					triggerLifecycleReport(u, "user_login", true)
 				}
 			case transitionLock:
 				sup.SetSessionLocked(u.AccountID, true)
 				eng.SetScreenActive(u.AccountID, false, nowMs)
-				triggerLifecycleReport(u, "lock")
+				triggerLifecycleReport(u, "lock", false)
 			case transitionUnlock:
 				sup.SetSessionLocked(u.AccountID, false)
 				eng.SetScreenActive(u.AccountID, true, nowMs)
-				triggerLifecycleReport(u, "unlock")
+				triggerLifecycleReport(u, "unlock", false)
 			}
-		}
-
-		for _, ts := range res.StartSessions {
-			sup.StartSession(ctx, ts.SessionID, ts.AccountID, ts.DeviceID)
 		}
 	}
 
 	startMs := clk.WallNowMs()
 	reconcileActiveSessions(startMs, false, 0)
 
-	// Run a boot clock check for each allowlisted user to detect backward BIOS clock edits.
+	// Report startup for monitored users who already have a live session.
+	// Logged-out users stay silent until they log in so boot events do not leak host power-on times.
 	for _, u := range cfg.MonitoredUsers {
-		if err := coord.FlushAndRecord(ctx, u, "boot", healthForUser(u.AccountID), nil); err != nil {
-			log.Printf("PhoneMonService boot flush %s failed: %v", u.DeviceID, err)
+		if !isSessionActive(u.AccountID) {
+			continue
 		}
-		triggerAsyncSync(u, "boot")
+		triggerLifecycleReport(u, "boot", true)
 	}
 
 	scheduleTicker := time.NewTicker(10 * time.Second)
@@ -409,12 +428,23 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		case newVer := <-updateRestartCh:
 			log.Printf("PhoneMonService updated to %s. Exiting for SCM restart.", newVer)
 			changes <- svc.Status{State: svc.StopPending}
+			type activeSnapshot struct {
+				user   config.MonitoredUser
+				health runner.HealthStatus
+			}
+			var activeSnaps []activeSnapshot
+			for _, u := range cfg.MonitoredUsers {
+				if !isSessionActive(u.AccountID) {
+					continue
+				}
+				activeSnaps = append(activeSnaps, activeSnapshot{user: u, health: healthForUser(u.AccountID)})
+			}
 			sup.StopAll()
 			flushCtx, flushCancel := context.WithTimeout(context.Background(), 5*time.Second)
-			for _, u := range cfg.MonitoredUsers {
-				alerts := sup.DrainAlerts(u.DeviceID)
-				if err := coord.FlushAndRecord(flushCtx, u, "update", healthForUser(u.AccountID), alerts); err != nil {
-					log.Printf("PhoneMonService update flush %s failed: %v", u.DeviceID, err)
+			for _, snap := range activeSnaps {
+				alerts := sup.DrainAlerts(snap.user.DeviceID)
+				if err := coord.FlushAndRecord(flushCtx, snap.user, "update", snap.health, alerts); err != nil {
+					log.Printf("PhoneMonService update flush %s failed: %v", snap.user.DeviceID, err)
 				}
 			}
 			flushCancel()
@@ -432,11 +462,22 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				type activeSnapshot struct {
+					user   config.MonitoredUser
+					health runner.HealthStatus
+				}
+				var activeSnaps []activeSnapshot
+				for _, u := range cfg.MonitoredUsers {
+					if !isSessionActive(u.AccountID) {
+						continue
+					}
+					activeSnaps = append(activeSnaps, activeSnapshot{user: u, health: healthForUser(u.AccountID)})
+				}
 				sup.StopAll()
 				shutCtx, shutCancel := context.WithTimeout(context.Background(), 5*time.Second)
-				for _, u := range cfg.MonitoredUsers {
-					if err := coord.HandleLifecycleTransition(shutCtx, u, "shutdown", healthForUser(u.AccountID)); err != nil {
-						log.Printf("PhoneMonService shutdown heartbeat %s failed: %v", u.DeviceID, err)
+				for _, snap := range activeSnaps {
+					if err := coord.HandleLifecycleTransition(shutCtx, snap.user, "shutdown", snap.health); err != nil {
+						log.Printf("PhoneMonService shutdown heartbeat %s failed: %v", snap.user.DeviceID, err)
 					}
 				}
 				shutCancel()
@@ -447,6 +488,9 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				case 4:
 					sleepCtx, sleepCancel := context.WithTimeout(ctx, 5*time.Second)
 					for _, u := range cfg.MonitoredUsers {
+						if !isSessionActive(u.AccountID) {
+							continue
+						}
 						if err := coord.HandleLifecycleTransition(sleepCtx, u, "sleep", healthForUser(u.AccountID)); err != nil {
 							log.Printf("PhoneMonService sleep heartbeat %s failed: %v", u.DeviceID, err)
 						}
@@ -454,7 +498,10 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					sleepCancel()
 				case 18:
 					for _, u := range cfg.MonitoredUsers {
-						triggerLifecycleReport(u, "wake")
+						if !isSessionActive(u.AccountID) {
+							continue
+						}
+						triggerLifecycleReport(u, "wake", true)
 					}
 				}
 			case svc.SessionChange:

@@ -36,6 +36,40 @@ type HealthStatus struct {
 	ServiceWatchdogOK bool
 }
 
+// WaitForHealthy polls check until MediaHelperOK and WindowTrackerOK are both true,
+// timeout elapses, or ctx ends. It returns the last observed HealthStatus.
+func WaitForHealthy(
+	ctx context.Context,
+	timeout time.Duration,
+	pollInterval time.Duration,
+	check func() HealthStatus,
+) HealthStatus {
+	h := check()
+	if (h.MediaHelperOK && h.WindowTrackerOK) || timeout <= 0 {
+		return h
+	}
+	if pollInterval <= 0 {
+		pollInterval = 100 * time.Millisecond
+	}
+	deadline := time.NewTimer(timeout)
+	defer deadline.Stop()
+	ticker := time.NewTicker(pollInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return check()
+		case <-deadline.C:
+			return check()
+		case <-ticker.C:
+			h = check()
+			if h.MediaHelperOK && h.WindowTrackerOK {
+				return h
+			}
+		}
+	}
+}
+
 // SystemClock provides wall time, boot time (advancing during sleep/hibernate), and boot ID.
 type SystemClock interface {
 	WallNowMs() int64

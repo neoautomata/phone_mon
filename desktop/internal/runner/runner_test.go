@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"time"
 
 	_ "modernc.org/sqlite"
 
@@ -458,4 +459,51 @@ func TestHandleLifecycleTransitionClosesSessionFlushesAndUploads(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWaitForHealthy(t *testing.T) {
+	t.Run("returns immediately when already healthy", func(t *testing.T) {
+		calls := 0
+		got := WaitForHealthy(context.Background(), time.Second, 10*time.Millisecond, func() HealthStatus {
+			calls++
+			return HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: true, ServiceWatchdogOK: true}
+		})
+		if calls != 1 || !got.MediaHelperOK || !got.WindowTrackerOK {
+			t.Fatalf("calls=%d got=%+v, want 1 call and healthy", calls, got)
+		}
+	})
+
+	t.Run("waits until helpers become healthy", func(t *testing.T) {
+		calls := 0
+		got := WaitForHealthy(context.Background(), time.Second, 5*time.Millisecond, func() HealthStatus {
+			calls++
+			if calls < 3 {
+				return HealthStatus{SessionMonitorOK: true, MediaHelperOK: false, WindowTrackerOK: false, ServiceWatchdogOK: true}
+			}
+			return HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: true, ServiceWatchdogOK: true}
+		})
+		if calls != 3 || !got.MediaHelperOK || !got.WindowTrackerOK {
+			t.Fatalf("calls=%d got=%+v, want 3 calls and healthy", calls, got)
+		}
+	})
+
+	t.Run("returns unhealthy status on timeout", func(t *testing.T) {
+		got := WaitForHealthy(context.Background(), 30*time.Millisecond, 5*time.Millisecond, func() HealthStatus {
+			return HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: false, ServiceWatchdogOK: true}
+		})
+		if !got.MediaHelperOK || got.WindowTrackerOK {
+			t.Fatalf("got=%+v, want MediaHelperOK=true WindowTrackerOK=false", got)
+		}
+	})
+
+	t.Run("returns immediately when context cancels", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		got := WaitForHealthy(ctx, time.Second, 10*time.Millisecond, func() HealthStatus {
+			return HealthStatus{SessionMonitorOK: true, MediaHelperOK: false, WindowTrackerOK: false, ServiceWatchdogOK: true}
+		})
+		if got.MediaHelperOK || got.WindowTrackerOK {
+			t.Fatalf("got=%+v, want unhealthy status on canceled context", got)
+		}
+	})
 }

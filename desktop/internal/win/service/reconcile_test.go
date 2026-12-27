@@ -250,6 +250,25 @@ func TestReconcileSessions_FastUserSwitchingDisconnectAndReconnect(t *testing.T)
 	}
 }
 
+func TestReconcileSessions_StartsHelpersForDisconnectedSessionAtStartup(t *testing.T) {
+	monitored := testMonitoredUsers()
+	childSID := "S-1-5-21-1000-1001"
+
+	res := reconcileSessions(nil, []liveSession{
+		{SessionID: 2, SID: childSID, Active: false, LockState: lockStateUnknown},
+	}, monitored, 0)
+
+	if !res.ActiveAccounts[childSID] {
+		t.Fatalf("expected disconnected session account to be active")
+	}
+	if len(res.StartSessions) != 1 || res.StartSessions[0].SessionID != 2 || res.StartSessions[0].AccountID != childSID {
+		t.Fatalf("expected disconnected session 2 in StartSessions, got %+v", res.StartSessions)
+	}
+	if len(res.Transitions) != 1 || res.Transitions[0].Kind != transitionLogon {
+		t.Fatalf("expected initial logon transition, got %+v", res.Transitions)
+	}
+}
+
 func TestReconcileSessions_IgnoresSessionZeroAndEmptySID(t *testing.T) {
 	monitored := testMonitoredUsers()
 	res := reconcileSessions(nil, []liveSession{

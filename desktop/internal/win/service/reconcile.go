@@ -151,9 +151,7 @@ func reconcileSessions(
 			Locked:    locked,
 		}
 		next[ls.SessionID] = ts
-		if ls.Active {
-			startSessions = append(startSessions, ts)
-		}
+		startSessions = append(startSessions, ts)
 	}
 	sort.Slice(startSessions, func(i, j int) bool { return startSessions[i].SessionID < startSessions[j].SessionID })
 

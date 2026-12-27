@@ -42,6 +42,8 @@ import (
 
 const (
 	ActivitySockPath = "/run/phonemon/activity.sock"
+	helperReadyWait  = 7 * time.Second
+	helperReadyPoll  = 100 * time.Millisecond
 )
 
 type activeSession struct {
@@ -214,10 +216,145 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 	})
 
+	var sessionStateMu sync.RWMutex
+	activeByUID := make(map[string]bool)
+	lockedByUID := make(map[string]bool)
+	isUserActive := func(uid string) bool {
+		sessionStateMu.RLock()
+		active := activeByUID[uid]
+		sessionStateMu.RUnlock()
+		return active
+	}
+
+	triggerLifecycleReport := func(u config.MonitoredUser, source string, waitForHelpers bool) {
+		go func() {
+			evCtx, evCancel := context.WithTimeout(runCtx, 20*time.Second)
+			defer evCancel()
+			var health runner.HealthStatus
+			if waitForHelpers {
+				health = runner.WaitForHealthy(evCtx, helperReadyWait, helperReadyPoll, func() runner.HealthStatus {
+					return evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				})
+			} else {
+				health = evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+			}
+			alerts := drainAlerts(u.DeviceID)
+			if err := coord.FlushAndRecord(evCtx, u, source, health, alerts); err != nil && runCtx.Err() == nil {
+				log.Printf("%s flush %s failed: %v", source, u.DeviceID, err)
+				return
+			}
+			markReportedNow(u.DeviceID)
+			triggerAsyncSync(u, source)
+		}()
+	}
+
+	pollLogindSessions := func(notifyTransitions bool) {
+		nowMs := clk.WallNowMs()
+		sessions, sessErr := queryLogindSessions(runCtx)
+		if sessErr != nil {
+			if runCtx.Err() == nil {
+				log.Printf("query logind sessions failed: %v", sessErr)
+			}
+			return
+		}
+		dpmsOn := isAnyDisplayOn()
+		netSnap := netwatch.ScanSysfs("/sys/class/net")
+		isMonitored := func(uid string) bool {
+			_, ok := cfg.FindByAccountID(uid)
+			return ok
+		}
+
+		// Aggregate all sessions per UID so inactive SSH or tty sessions never override active Wayland or X11 state.
+		aggregated := aggregateUserSessions(sessions, isMonitored)
+		for uid, agg := range aggregated {
+			u, monitored := cfg.FindByAccountID(uid)
+			if !monitored {
+				continue
+			}
+			screenActiveMu.Lock()
+			userIdle := idleByUID[uid]
+			screenActive := agg.AnyUnlocked && dpmsOn && !userIdle
+			screenActiveByUID[uid] = screenActive
+			screenActiveMu.Unlock()
+			eng.SetScreenActive(uid, screenActive, nowMs)
+
+			// Gate network hotspot attribution on an active unlocked allowlisted user.
+			if agg.AnyUnlocked && netSnap.HotspotActive {
+				eng.SetHotspot(uid, true, netSnap.HotspotSource, nowMs)
+			} else {
+				eng.SetHotspot(uid, false, "", nowMs)
+			}
+			if agg.AnyActive && len(netSnap.VPNBypassIfaces) > 0 {
+				addAlert(u.DeviceID, "linux_vpn_bypass:"+strings.Join(netSnap.VPNBypassIfaces, ","))
+			}
+
+			// Audit compositor environment variables and user extension shadowing.
+			if agg.HasGraphical {
+				for _, pid := range agg.GraphicalPIDs {
+					for _, alert := range auditSessionLeaderEnv(pid) {
+						addAlert(u.DeviceID, alert)
+					}
+				}
+				if homeDir := lookupHomeDir(u.Username); homeDir != "" {
+					for _, sh := range procmeta.CheckUserExtensionShadow(homeDir, bridges.GNOMEExtensionUUID, bridges.KWinScriptID) {
+						addAlert(u.DeviceID, sh)
+					}
+				}
+				displayEnv := readSessionDisplayEnv(agg.GraphicalPIDs)
+				ensureHelperRunning(runCtx, &helpersMu, helpers, u, displayEnv, eng, isScreenActive, setUserIdle, addAlert, clk)
+			} else if !agg.HasActiveGraphical && agg.ActiveTTYType != "" {
+				eng.SetForeground(uid, "linux."+agg.ActiveTTYType, strings.ToUpper(agg.ActiveTTYType)+" Session", nowMs)
+			}
+		}
+
+		seenActive, seenLocked := aggregateSessionState(sessions, isMonitored)
+		sessionStateMu.Lock()
+		prevActive := activeByUID
+		prevLocked := lockedByUID
+		activeByUID = seenActive
+		lockedByUID = seenLocked
+		sessionStateMu.Unlock()
+
+		if !notifyTransitions {
+			return
+		}
+
+		transitions := evaluateSessionTransitions(prevActive, prevLocked, seenActive, seenLocked)
+		for uid, ev := range transitions {
+			u, ok := cfg.FindByAccountID(uid)
+			if !ok {
+				continue
+			}
+			switch ev {
+			case "user_logout":
+				screenActiveMu.Lock()
+				delete(idleByUID, uid)
+				delete(screenActiveByUID, uid)
+				screenActiveMu.Unlock()
+				health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
+				stopHelper(&helpersMu, helpers, uid)
+				go func(user config.MonitoredUser, h runner.HealthStatus) {
+					logoutCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
+					defer cancel()
+					if err := coord.HandleLifecycleTransition(logoutCtx, user, "user_logout", h); err != nil && runCtx.Err() == nil {
+						log.Printf("logout heartbeat %s failed: %v", user.DeviceID, err)
+					}
+				}(u, health)
+			case "user_login":
+				triggerLifecycleReport(u, "user_login", true)
+			case "lock", "unlock":
+				triggerLifecycleReport(u, ev, false)
+			}
+		}
+	}
+
 	// 2. Watch CLOCK_REALTIME jumps to detect manual clock edits and NTP corrections.
 	go func() {
 		if err := sysclock.WatchClockSet(runCtx, func() {
 			for _, u := range cfg.MonitoredUsers {
+				if !isUserActive(u.AccountID) {
+					continue
+				}
 				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
 				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, nil); err != nil {
 					log.Printf("clock-jump flush %s failed: %v", u.DeviceID, err)
@@ -238,6 +375,9 @@ func Run(ctx context.Context, cfgPath string) error {
 		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		for _, u := range cfg.MonitoredUsers {
+			if !isUserActive(u.AccountID) {
+				continue
+			}
 			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
 			if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
 				log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
@@ -251,6 +391,9 @@ func Run(ctx context.Context, cfgPath string) error {
 		case "sleep":
 			sleepCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
 			for _, u := range cfg.MonitoredUsers {
+				if !isUserActive(u.AccountID) {
+					continue
+				}
 				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
 				if err := coord.HandleLifecycleTransition(sleepCtx, u, "sleep", health); err != nil && runCtx.Err() == nil {
 					log.Printf("sleep heartbeat %s failed: %v", u.DeviceID, err)
@@ -259,33 +402,24 @@ func Run(ctx context.Context, cfgPath string) error {
 			cancel()
 		case "wake":
 			for _, u := range cfg.MonitoredUsers {
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
-				alerts := drainAlerts(u.DeviceID)
-				if err := coord.FlushAndRecord(runCtx, u, "wake", health, alerts); err != nil {
-					log.Printf("wake flush %s failed: %v", u.DeviceID, err)
+				if !isUserActive(u.AccountID) {
 					continue
 				}
-				markReportedNow(u.DeviceID)
-				triggerAsyncSync(u, "wake")
+				triggerLifecycleReport(u, "wake", true)
 			}
 		case "shutdown":
 			reportShutdownOnce()
 		}
 	})
 
-	// 3. Record and immediately report a boot check for each allowlisted user.
+	// 3. Discover any already-logged-in monitored users and report startup for them.
+	// Logged-out users stay silent until they log in so boot events do not leak host power-on times.
+	pollLogindSessions(false)
 	for _, u := range cfg.MonitoredUsers {
-		bootHealth := runner.HealthStatus{
-			SessionMonitorOK:  true,
-			MediaHelperOK:     false,
-			WindowTrackerOK:   false,
-			ServiceWatchdogOK: true,
-		}
-		if err := coord.FlushAndRecord(runCtx, u, "boot", bootHealth, nil); err != nil {
-			log.Printf("boot flush %s failed: %v", u.DeviceID, err)
+		if !isUserActive(u.AccountID) {
 			continue
 		}
-		triggerAsyncSync(u, "boot")
+		triggerLifecycleReport(u, "boot", true)
 	}
 
 	if err := sdNotify("READY=1\n"); err != nil {
@@ -305,14 +439,11 @@ func Run(ctx context.Context, cfgPath string) error {
 	scheduleTicker := time.NewTicker(10 * time.Second)
 	defer scheduleTicker.Stop()
 
-	activeByUID := make(map[string]bool)
-	lockedByUID := make(map[string]bool)
-
 	runDueReports := func() {
 		mainLoopHeartbeat.Store(time.Now().UnixNano())
 		now := time.Now()
 		for _, u := range cfg.MonitoredUsers {
-			if !activeByUID[u.AccountID] {
+			if !isUserActive(u.AccountID) {
 				// Skip periodic heartbeats while the user stays logged out.
 				// This prevents leaking parent PC power-on times into child timelines.
 				continue
@@ -346,99 +477,7 @@ func Run(ctx context.Context, cfgPath string) error {
 
 		case <-pollTicker.C:
 			mainLoopHeartbeat.Store(time.Now().UnixNano())
-			nowMs := clk.WallNowMs()
-			sessions, sessErr := queryLogindSessions(runCtx)
-			if sessErr != nil {
-				if runCtx.Err() == nil {
-					log.Printf("query logind sessions failed: %v", sessErr)
-				}
-				continue
-			}
-			dpmsOn := isAnyDisplayOn()
-			netSnap := netwatch.ScanSysfs("/sys/class/net")
-			isMonitored := func(uid string) bool {
-				_, ok := cfg.FindByAccountID(uid)
-				return ok
-			}
-
-			// Aggregate all sessions per UID so inactive SSH or tty sessions never override active Wayland or X11 state.
-			aggregated := aggregateUserSessions(sessions, isMonitored)
-			for uid, agg := range aggregated {
-				u, monitored := cfg.FindByAccountID(uid)
-				if !monitored {
-					continue
-				}
-				screenActiveMu.Lock()
-				userIdle := idleByUID[uid]
-				screenActive := agg.AnyUnlocked && dpmsOn && !userIdle
-				screenActiveByUID[uid] = screenActive
-				screenActiveMu.Unlock()
-				eng.SetScreenActive(uid, screenActive, nowMs)
-
-				// Gate network hotspot attribution on an active unlocked allowlisted user.
-				if agg.AnyUnlocked && netSnap.HotspotActive {
-					eng.SetHotspot(uid, true, netSnap.HotspotSource, nowMs)
-				} else {
-					eng.SetHotspot(uid, false, "", nowMs)
-				}
-				if agg.AnyActive && len(netSnap.VPNBypassIfaces) > 0 {
-					addAlert(u.DeviceID, "linux_vpn_bypass:"+strings.Join(netSnap.VPNBypassIfaces, ","))
-				}
-
-				// Audit compositor environment variables and user extension shadowing.
-				if agg.HasGraphical {
-					for _, pid := range agg.GraphicalPIDs {
-						for _, alert := range auditSessionLeaderEnv(pid) {
-							addAlert(u.DeviceID, alert)
-						}
-					}
-					if homeDir := lookupHomeDir(u.Username); homeDir != "" {
-						for _, sh := range procmeta.CheckUserExtensionShadow(homeDir, bridges.GNOMEExtensionUUID, bridges.KWinScriptID) {
-							addAlert(u.DeviceID, sh)
-						}
-					}
-					displayEnv := readSessionDisplayEnv(agg.GraphicalPIDs)
-					ensureHelperRunning(runCtx, &helpersMu, helpers, u, displayEnv, eng, isScreenActive, setUserIdle, addAlert, clk)
-				} else if !agg.HasActiveGraphical && agg.ActiveTTYType != "" {
-					eng.SetForeground(uid, "linux."+agg.ActiveTTYType, strings.ToUpper(agg.ActiveTTYType)+" Session", nowMs)
-				}
-			}
-
-			seenActive, seenLocked := aggregateSessionState(sessions, isMonitored)
-			transitions := evaluateSessionTransitions(activeByUID, lockedByUID, seenActive, seenLocked)
-			for uid, ev := range transitions {
-				u, ok := cfg.FindByAccountID(uid)
-				if !ok {
-					continue
-				}
-				switch ev {
-				case "user_logout":
-					screenActiveMu.Lock()
-					delete(idleByUID, uid)
-					delete(screenActiveByUID, uid)
-					screenActiveMu.Unlock()
-					health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
-					stopHelper(&helpersMu, helpers, uid)
-					go func(user config.MonitoredUser, h runner.HealthStatus) {
-						logoutCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
-						defer cancel()
-						if err := coord.HandleLifecycleTransition(logoutCtx, user, "user_logout", h); err != nil && runCtx.Err() == nil {
-							log.Printf("logout heartbeat %s failed: %v", user.DeviceID, err)
-						}
-					}(u, health)
-				case "user_login", "lock", "unlock":
-					health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
-					alerts := drainAlerts(u.DeviceID)
-					if err := coord.FlushAndRecord(runCtx, u, ev, health, alerts); err != nil {
-						log.Printf("%s flush %s failed: %v", ev, u.DeviceID, err)
-						continue
-					}
-					markReportedNow(u.DeviceID)
-					triggerAsyncSync(u, ev)
-				}
-			}
-			activeByUID = seenActive
-			lockedByUID = seenLocked
+			pollLogindSessions(true)
 			mainLoopHeartbeat.Store(time.Now().UnixNano())
 
 		case <-scheduleTicker.C:
