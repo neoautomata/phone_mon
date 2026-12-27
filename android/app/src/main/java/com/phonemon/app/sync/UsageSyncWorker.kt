@@ -443,7 +443,11 @@ object SyncRunner {
         }
     }
 
-    private fun collectLocalSnapshot(context: Context, source: String, nowMs: Long) {
+    fun collectLocalSnapshot(
+        context: Context,
+        source: String,
+        nowMs: Long = System.currentTimeMillis()
+    ) {
         synchronized(collectionLock) {
             (context.applicationContext as PhoneMonApp).database.verifyIntegrity()
             checkWallClockJump(context, AppConfig(context), nowMs)
