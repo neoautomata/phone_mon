@@ -2,52 +2,174 @@
 set -euo pipefail
 CDPATH=""
 
-# Run Go tests with the race detector, Android unit tests, and server smoke tests.
+# Run Go tests with the race detector, web checks, Android unit tests, and server smoke tests.
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-echo "=== 1. Go unit and mTLS integration tests (-race) ==="
-(
-  cd -- "$ROOT_DIR/server"
-  go test -race -count=1 -v ./...
-)
+RUN_GO=1
+RUN_WEB=1
+RUN_ANDROID=1
+RUN_SMOKE=1
+GRADLE_NO_DAEMON=0
+ONLY_SET=0
 
-echo "=== 1a. Desktop Go unit tests (-race) and Linux/Windows build checks ==="
-if [[ -d "$ROOT_DIR/desktop" ]]; then
+if [[ "${CI:-}" == "true" || "${CI:-}" == "1" ]]; then
+  GRADLE_NO_DAEMON=1
+fi
+
+usage() {
+  cat <<'EOF'
+Usage: ./tests.sh [options]
+
+Options:
+  --skip-go        Skip server and desktop Go tests and builds.
+  --skip-web       Skip TypeScript typecheck and Node web tests.
+  --skip-android   Skip Android Gradle unit tests.
+  --skip-smoke     Skip live server smoke tests.
+  --only-go        Run only Go tests and cross-OS builds.
+  --only-web       Run only TypeScript and Node web tests.
+  --only-android   Run only Android Gradle unit tests.
+  --only-smoke     Run only live server smoke tests.
+  --no-daemon      Pass --no-daemon to Gradle (default when CI=true).
+  -h, --help       Show this help text.
+EOF
+}
+
+enable_only_mode() {
+  if [[ "$ONLY_SET" -eq 0 ]]; then
+    RUN_GO=0
+    RUN_WEB=0
+    RUN_ANDROID=0
+    RUN_SMOKE=0
+    ONLY_SET=1
+  fi
+}
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --skip-go)
+      RUN_GO=0
+      ;;
+    --skip-web)
+      RUN_WEB=0
+      ;;
+    --skip-android)
+      RUN_ANDROID=0
+      ;;
+    --skip-smoke)
+      RUN_SMOKE=0
+      ;;
+    --only-go)
+      enable_only_mode
+      RUN_GO=1
+      ;;
+    --only-web)
+      enable_only_mode
+      RUN_WEB=1
+      ;;
+    --only-android)
+      enable_only_mode
+      RUN_ANDROID=1
+      ;;
+    --only-smoke)
+      enable_only_mode
+      RUN_SMOKE=1
+      ;;
+    --no-daemon)
+      GRADLE_NO_DAEMON=1
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown option: $1" >&2
+      usage >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
+# Route build caches off FUSE/virtiofs onto local storage to avoid slow metadata I/O.
+ROOT_FS_TYPE="$(stat -f -c %T -- "$ROOT_DIR" 2>/dev/null || true)"
+CACHE_BASE="${XDG_CACHE_HOME:-${HOME:-/tmp}/.cache}"
+if [[ "$ROOT_FS_TYPE" == "virtiofs" || "$ROOT_FS_TYPE" == fuse* ]]; then
+  LOCAL_TMP_CACHE="${TMPDIR:-/tmp}/phonemon-cache"
+  mkdir -p "$CACHE_BASE/go-build" "$LOCAL_TMP_CACHE/android-build" "$LOCAL_TMP_CACHE/gradle-project"
+  export GOCACHE="${GOCACHE:-$CACHE_BASE/go-build}"
+  export GOMODCACHE="${GOMODCACHE:-${HOME:-/tmp}/go/pkg/mod}"
+  export GRADLE_USER_HOME="${GRADLE_USER_HOME:-${HOME:-/tmp}/.gradle}"
+  export PHONEMON_ANDROID_BUILD_DIR="${PHONEMON_ANDROID_BUILD_DIR:-$LOCAL_TMP_CACHE/android-build}"
+  GRADLE_PROJECT_CACHE_DIR="${PHONEMON_GRADLE_PROJECT_CACHE_DIR:-$LOCAL_TMP_CACHE/gradle-project}"
+else
+  export GOCACHE="${GOCACHE:-$CACHE_BASE/go-build}"
+  GRADLE_PROJECT_CACHE_DIR="${PHONEMON_GRADLE_PROJECT_CACHE_DIR:-}"
+fi
+
+if [[ "$RUN_GO" -eq 1 ]]; then
+  echo "=== 1. Go unit and mTLS integration tests (-race) ==="
   (
-    cd -- "$ROOT_DIR/desktop"
-    go test -race -count=1 ./...
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-agentd
-    CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemonctl
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-agentd
-    CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemonctl
-    CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-winservice
-    CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-winservice
+    cd -- "$ROOT_DIR/server"
+    go test -race -count=1 -v ./...
   )
+
+  echo "=== 1a. Desktop Go unit tests (-race) and Linux/Windows build checks ==="
+  if [[ -d "$ROOT_DIR/desktop" ]]; then
+    (
+      cd -- "$ROOT_DIR/desktop"
+      go test -race -count=1 ./...
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-agentd
+      CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /dev/null ./cmd/phonemonctl
+      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-agentd
+      CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /dev/null ./cmd/phonemonctl
+      CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-winservice
+      CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-winservice
+    )
+  fi
 fi
 
-echo "=== 1b. TypeScript dashboard typecheck ==="
-if command -v tsc >/dev/null 2>&1; then
-  tsc --noEmit -p "$ROOT_DIR/server/internal/web/tsconfig.json"
-else
-  echo "Skipping TypeScript check: tsc not found."
+if [[ "$RUN_WEB" -eq 1 ]]; then
+  echo "=== 1b. TypeScript dashboard typecheck ==="
+  if command -v tsc >/dev/null 2>&1; then
+    tsc --noEmit -p "$ROOT_DIR/server/internal/web/tsconfig.json"
+  else
+    echo "Skipping TypeScript check: tsc not found."
+  fi
+
+  echo "=== 1c. Web helper unit tests ==="
+  if command -v node >/dev/null 2>&1; then
+    node --test "$ROOT_DIR/server/internal/web/src/web.test.mjs"
+  else
+    echo "Skipping web helper tests: node not found."
+  fi
 fi
 
-echo "=== 1c. Web helper unit tests ==="
-if command -v node >/dev/null 2>&1; then
-  node --test "$ROOT_DIR/server/internal/web/src/web.test.mjs"
-else
-  echo "Skipping web helper tests: node not found."
+if [[ "$RUN_ANDROID" -eq 1 ]]; then
+  echo "=== 2. Android unit and mTLS tests ==="
+  if [[ -x "$ROOT_DIR/android/gradlew" ]]; then
+    (
+      cd -- "$ROOT_DIR/android"
+      GRADLE_ARGS=(testDebugUnitTest)
+      if [[ "$GRADLE_NO_DAEMON" -eq 1 ]]; then
+        GRADLE_ARGS+=(--no-daemon)
+      fi
+      if [[ -n "$GRADLE_PROJECT_CACHE_DIR" ]]; then
+        GRADLE_ARGS+=(--project-cache-dir "$GRADLE_PROJECT_CACHE_DIR")
+      fi
+      # Use a stable default version during unit tests so BuildConfig does not bust Gradle cache every minute.
+      PHONEMON_VERSION="${PHONEMON_VERSION:-0.0.0-test}" \
+        ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}" \
+        ./gradlew "${GRADLE_ARGS[@]}"
+    )
+  else
+    echo "Skipping Android tests: gradlew not found."
+  fi
 fi
 
-echo "=== 2. Android unit and mTLS tests ==="
-if [[ -x "$ROOT_DIR/android/gradlew" ]]; then
-  (
-    cd -- "$ROOT_DIR/android"
-    ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}" ./gradlew testDebugUnitTest --no-daemon
-  )
-else
-  echo "Skipping Android tests: gradlew not found."
+if [[ "$RUN_SMOKE" -eq 0 ]]; then
+  echo "ALL SELECTED TESTS PASSED."
+  exit 0
 fi
 
 echo "=== 3. Live server smoke test ==="
