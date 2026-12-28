@@ -273,6 +273,8 @@ const {
 	parseDashboardSelection,
 	serializeDashboardSelection,
 	buildTimelineQueryParams,
+	parseDashboardUrlState,
+	buildDashboardUrl,
 } = H;
 
 let devicesCache: DeviceSummary[] = [];
@@ -281,6 +283,7 @@ let tamperCache: TamperEvent[] = [];
 let tamperError = "";
 let serverVersionCache = "";
 let currentSelection: DashboardSelection | null = null;
+let pendingUrlTarget = "";
 let healthDetailsExpanded = false;
 let directoryReqId = 0;
 let timelineAbort: AbortController | null = null;
@@ -688,6 +691,7 @@ function handleMultiDeviceCheckboxChange(): void {
 	}
 	syncDeviceSelectCustomOption();
 	syncMultiDeviceButton();
+	syncUrlState();
 	if (!currentSelection) {
 		renderHealthForSelection(null);
 		clearSummary();
@@ -744,9 +748,11 @@ async function loadDirectory(): Promise<void> {
 		tamperCache = tamperData.events ?? [];
 
 		const prev =
+			pendingUrlTarget ||
 			serializeDashboardSelection(currentSelection) ||
 			deviceSelect.value ||
 			readPref(PREF_SELECTED_TARGET);
+		pendingUrlTarget = "";
 		deviceSelect.innerHTML = "";
 
 		const validValues = new Set<string>();
@@ -808,6 +814,7 @@ async function loadDirectory(): Promise<void> {
 			syncDeviceSelectCustomOption();
 			renderMultiDevicePicker();
 			renderHealthForSelection(currentSelection);
+			syncUrlState();
 		}
 
 		renderProfileManager();
@@ -2042,6 +2049,7 @@ function renderSummary(data: TimelineSummary): void {
 			}
 			dateInput.value = prevDay;
 			syncDayNavButtons();
+			syncUrlState();
 			pendingPeriodNav = { mode: "prev", boundaryMs: current.start_ms };
 			void loadTimeline();
 			return "loading";
@@ -2073,6 +2081,7 @@ function renderSummary(data: TimelineSummary): void {
 		}
 		dateInput.value = nextDay;
 		syncDayNavButtons();
+		syncUrlState();
 		pendingPeriodNav = { mode: "next", boundaryMs: current.end_ms };
 		void loadTimeline();
 		return "loading";
@@ -2644,19 +2653,27 @@ function scheduleAutoRefresh(rawMinutes: number): void {
 	}
 }
 
-dateInput.value = todayLocalISO();
+const allowedBucketValues = Array.from(bucketSelect.options).map(
+	(o) => o.value,
+);
+const initialUrlState = parseDashboardUrlState(
+	window.location.search,
+	window.location.hash,
+	todayLocalISO(),
+	allowedBucketValues,
+);
+pendingUrlTarget = initialUrlState.target;
+
+dateInput.value = initialUrlState.date || todayLocalISO();
 syncDayNavButtons();
 
-// Restore saved dashboard preferences from localStorage.
-const savedRange = readPref(PREF_RANGE_DAYS);
+// Restore saved dashboard preferences from URL first, falling back to localStorage.
+const savedRange = initialUrlState.days || readPref(PREF_RANGE_DAYS);
 if (savedRange === "1" || savedRange === "7") {
 	rangeSelect.value = savedRange;
 }
-const savedBucket = readPref(PREF_BUCKET_MINUTES);
-if (
-	savedBucket &&
-	Array.from(bucketSelect.options).some((o) => o.value === savedBucket)
-) {
+const savedBucket = initialUrlState.bucket || readPref(PREF_BUCKET_MINUTES);
+if (savedBucket && allowedBucketValues.includes(savedBucket)) {
 	bucketSelect.value = savedBucket;
 }
 
@@ -2728,6 +2745,7 @@ deviceSelect.addEventListener("change", () => {
 	);
 	syncDeviceSelectCustomOption();
 	renderMultiDevicePicker();
+	syncUrlState();
 	void loadTimeline();
 });
 multiDeviceBtn.addEventListener("click", () => {
@@ -2763,6 +2781,7 @@ bindDayHoldButton(prevDayBtn, () => {
 	if (!prev) return false;
 	dateInput.value = prev;
 	syncDayNavButtons();
+	syncUrlState();
 	void loadTimeline();
 	return true;
 });
@@ -2774,6 +2793,7 @@ bindDayHoldButton(nextDayBtn, () => {
 	if (!next || next > today) return false;
 	dateInput.value = next;
 	syncDayNavButtons();
+	syncUrlState();
 	void loadTimeline();
 	return true;
 });
@@ -2784,21 +2804,25 @@ todayBtn.addEventListener("click", () => {
 	if (dateInput.value === today) return;
 	dateInput.value = today;
 	syncDayNavButtons();
+	syncUrlState();
 	void loadTimeline();
 });
 dateInput.addEventListener("change", () => {
 	pendingPeriodNav = null;
 	syncDayNavButtons();
+	syncUrlState();
 	void loadTimeline();
 });
 rangeSelect.addEventListener("change", () => {
 	pendingPeriodNav = null;
 	writePref(PREF_RANGE_DAYS, rangeSelect.value);
+	syncUrlState();
 	void loadTimeline();
 });
 bucketSelect.addEventListener("change", () => {
 	pendingPeriodNav = null;
 	writePref(PREF_BUCKET_MINUTES, bucketSelect.value);
+	syncUrlState();
 	void loadTimeline();
 });
 saveProfileBtn.addEventListener("click", () => {
@@ -2810,7 +2834,69 @@ generateTokenBtn.addEventListener("click", () => {
 generateUnlockBtn.addEventListener("click", () => {
 	void generateUnlockQr();
 });
-function setActiveView(view: "dashboard" | "settings", syncHash = true): void {
+function syncUrlState(push = false): void {
+	const nextUrl = buildDashboardUrl(window.location.pathname, {
+		view: settingsView.hidden ? "dashboard" : "settings",
+		target: serializeDashboardSelection(currentSelection) || pendingUrlTarget,
+		date: dateInput.value,
+		days: rangeSelect.value,
+		bucket: bucketSelect.value,
+	});
+	const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
+	if (nextUrl === curUrl) {
+		return;
+	}
+	try {
+		if (push) {
+			window.history.pushState(null, "", nextUrl);
+		} else {
+			window.history.replaceState(null, "", nextUrl);
+		}
+	} catch {
+		// Ignore history errors in restricted browser contexts.
+	}
+}
+
+function applyUrlStateFromLocation(): void {
+	const state = parseDashboardUrlState(
+		window.location.search,
+		window.location.hash,
+		todayLocalISO(),
+		allowedBucketValues,
+	);
+	setActiveView(state.view, false);
+
+	let timelineDirty = false;
+	if (state.date && state.date !== dateInput.value) {
+		dateInput.value = state.date;
+		syncDayNavButtons();
+		timelineDirty = true;
+	}
+	if (state.days && state.days !== rangeSelect.value) {
+		rangeSelect.value = state.days;
+		timelineDirty = true;
+	}
+	if (state.bucket && state.bucket !== bucketSelect.value) {
+		bucketSelect.value = state.bucket;
+		timelineDirty = true;
+	}
+	if (state.target) {
+		const curSerialized = serializeDashboardSelection(currentSelection);
+		if (state.target !== curSerialized) {
+			currentSelection = parseSelection(state.target);
+			syncDeviceSelectCustomOption();
+			renderMultiDevicePicker();
+			renderHealthForSelection(currentSelection);
+			timelineDirty = true;
+		}
+	}
+	if (timelineDirty) {
+		pendingPeriodNav = null;
+		void loadTimeline();
+	}
+}
+
+function setActiveView(view: "dashboard" | "settings", syncUrl = true): void {
 	const isSettings = view === "settings";
 	dashboardView.hidden = isSettings;
 	dashboardControls.hidden = isSettings;
@@ -2821,16 +2907,8 @@ function setActiveView(view: "dashboard" | "settings", syncHash = true): void {
 		"aria-label",
 		isSettings ? "Close settings" : "Open settings",
 	);
-	if (syncHash) {
-		if (isSettings && window.location.hash !== "#settings") {
-			window.location.hash = "#settings";
-		} else if (!isSettings && window.location.hash === "#settings") {
-			window.history.replaceState(
-				null,
-				"",
-				`${window.location.pathname}${window.location.search}`,
-			);
-		}
+	if (syncUrl) {
+		syncUrlState(true);
 	}
 }
 
@@ -2840,11 +2918,11 @@ settingsBtn.addEventListener("click", () => {
 backToDashboardBtn.addEventListener("click", () => {
 	setActiveView("dashboard");
 });
+window.addEventListener("popstate", () => {
+	applyUrlStateFromLocation();
+});
 window.addEventListener("hashchange", () => {
-	setActiveView(
-		window.location.hash === "#settings" ? "settings" : "dashboard",
-		false,
-	);
+	applyUrlStateFromLocation();
 });
 window.addEventListener("keydown", (e: KeyboardEvent) => {
 	if (e.key === "Escape" && !settingsView.hidden) {
@@ -2854,10 +2932,8 @@ window.addEventListener("keydown", (e: KeyboardEvent) => {
 		}
 	}
 });
-setActiveView(
-	window.location.hash === "#settings" ? "settings" : "dashboard",
-	false,
-);
+setActiveView(initialUrlState.view, false);
+syncUrlState(false);
 
 interface DashboardAndroidDownload {
 	version: string;

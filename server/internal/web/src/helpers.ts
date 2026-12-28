@@ -128,6 +128,14 @@ type DashboardSelection =
 	| { kind: "device"; id: string }
 	| { kind: "devices"; ids: string[] };
 
+interface DashboardUrlState {
+	view: "dashboard" | "settings";
+	target: string;
+	date: string;
+	days: string;
+	bucket: string;
+}
+
 interface PhoneMonHelpersModule {
 	classifyReportFreshness(
 		lastSeenMs: number,
@@ -217,6 +225,16 @@ interface PhoneMonHelpersModule {
 		startMs: number,
 		endMs: number,
 		bucketMinutes: string | number,
+	): string;
+	parseDashboardUrlState(
+		search: string,
+		hash: string,
+		todayIso?: string,
+		allowedBuckets?: readonly string[],
+	): DashboardUrlState;
+	buildDashboardUrl(
+		pathname: string,
+		state: Partial<DashboardUrlState>,
 	): string;
 }
 
@@ -1277,6 +1295,89 @@ interface Window {
 		};
 	}
 
+	function parseQueryString(search: string): Record<string, string> {
+		const out: Record<string, string> = {};
+		const raw = (search || "").replace(/^\?/, "");
+		if (!raw) return out;
+		for (const part of raw.split("&")) {
+			if (!part) continue;
+			const eq = part.indexOf("=");
+			const rawKey = eq >= 0 ? part.slice(0, eq) : part;
+			const rawVal = eq >= 0 ? part.slice(eq + 1) : "";
+			try {
+				const key = decodeURIComponent(rawKey.replace(/\+/g, " "));
+				const val = decodeURIComponent(rawVal.replace(/\+/g, " "));
+				if (key && !(key in out)) {
+					out[key] = val;
+				}
+			} catch {
+				// Ignore malformed percent-encoding.
+			}
+		}
+		return out;
+	}
+
+	function parseDashboardUrlState(
+		search: string,
+		hash: string,
+		todayIso = "",
+		allowedBuckets: readonly string[] = ["5", "15", "60"],
+	): DashboardUrlState {
+		const params = parseQueryString(search);
+		const view: "dashboard" | "settings" =
+			params.view === "settings" || hash === "#settings"
+				? "settings"
+				: "dashboard";
+
+		const parsedTarget = parseDashboardSelection(params.target ?? "");
+		const target = parsedTarget ? serializeDashboardSelection(parsedTarget) : "";
+
+		let date = "";
+		const rawDate = (params.date ?? "").trim();
+		if (rawDate && parseLocalDayRange(rawDate, 1) !== null) {
+			date = todayIso && rawDate > todayIso ? todayIso : rawDate;
+		}
+
+		const rawDays = (params.days ?? "").trim();
+		const days = rawDays === "1" || rawDays === "7" ? rawDays : "";
+
+		const rawBucket = (params.bucket ?? "").trim();
+		const bucket =
+			rawBucket && allowedBuckets.includes(rawBucket) ? rawBucket : "";
+
+		return { view, target, date, days, bucket };
+	}
+
+	function buildDashboardUrl(
+		pathname: string,
+		state: Partial<DashboardUrlState>,
+	): string {
+		const pairs: string[] = [];
+		const push = (k: string, v: string): void => {
+			pairs.push(`${encodeURIComponent(k)}=${encodeURIComponent(v)}`);
+		};
+		if (state.view === "settings") {
+			push("view", "settings");
+		}
+		if (state.target) {
+			const parsed = parseDashboardSelection(state.target);
+			if (parsed) {
+				push("target", serializeDashboardSelection(parsed));
+			}
+		}
+		if (state.date && parseLocalDayRange(state.date, 1) !== null) {
+			push("date", state.date);
+		}
+		if (state.days === "1" || state.days === "7") {
+			push("days", state.days);
+		}
+		if (state.bucket && /^\d+$/.test(state.bucket)) {
+			push("bucket", state.bucket);
+		}
+		const base = pathname || "/";
+		return pairs.length > 0 ? `${base}?${pairs.join("&")}` : base;
+	}
+
 	global.PhoneMonHelpers = {
 		classifyReportFreshness,
 		formatLastSeenText,
@@ -1305,5 +1406,7 @@ interface Window {
 		parseDashboardSelection,
 		serializeDashboardSelection,
 		buildTimelineQueryParams,
+		parseDashboardUrlState,
+		buildDashboardUrl,
 	};
 })(globalThis as typeof globalThis & Window);

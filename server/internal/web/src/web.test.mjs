@@ -1307,3 +1307,92 @@ test("buildCombinedHealthRollup reports only real device issues with native plat
 		},
 	]);
 });
+
+test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, days, and bucket", () => {
+	// Roundtrip full dashboard URL state (single profile).
+	const built = H.buildDashboardUrl("/", {
+		view: "dashboard",
+		target: "profile:alex",
+		date: "2026-12-27",
+		days: "7",
+		bucket: "15",
+	});
+	assert.equal(built, "/?target=profile%3Aalex&date=2026-12-27&days=7&bucket=15");
+	assert.deepEqual(
+		{
+			...H.parseDashboardUrlState(
+				built.slice(built.indexOf("?")),
+				"",
+				"2026-12-28",
+				["5", "15", "60"],
+			),
+		},
+		{
+			view: "dashboard",
+			target: "profile:alex",
+			date: "2026-12-27",
+			days: "7",
+			bucket: "15",
+		},
+	);
+
+	// Settings view is persisted via ?view=settings and preserves dashboard filters.
+	const settingsUrl = H.buildDashboardUrl("/", {
+		view: "settings",
+		target: "devices:win-1,pixel-7a",
+		date: "2026-12-28",
+		days: "1",
+		bucket: "5",
+	});
+	assert.equal(
+		settingsUrl,
+		"/?view=settings&target=devices%3Awin-1%2Cpixel-7a&date=2026-12-28&days=1&bucket=5",
+	);
+	assert.deepEqual(
+		{
+			...H.parseDashboardUrlState(
+				settingsUrl.slice(settingsUrl.indexOf("?")),
+				"",
+				"2026-12-28",
+				["5", "15", "60"],
+			),
+		},
+		{
+			view: "settings",
+			target: "devices:win-1,pixel-7a",
+			date: "2026-12-28",
+			days: "1",
+			bucket: "5",
+		},
+	);
+
+	// Legacy #settings hash still opens settings view.
+	assert.equal(
+		H.parseDashboardUrlState("", "#settings", "2026-12-28", ["5", "15", "60"])
+			.view,
+		"settings",
+	);
+
+	// Future dates clamp to todayIso; invalid params are ignored safely.
+	assert.deepEqual(
+		{
+			...H.parseDashboardUrlState(
+				"?view=unknown&target=bad&date=2099-01-01&days=30&bucket=999",
+				"",
+				"2026-12-28",
+				["5", "15", "60"],
+			),
+		},
+		{
+			view: "dashboard",
+			target: "",
+			date: "2026-12-28",
+			days: "",
+			bucket: "",
+		},
+	);
+	assert.equal(
+		H.parseDashboardUrlState("?date=2026-02-30", "", "2026-12-28").date,
+		"",
+	);
+});
