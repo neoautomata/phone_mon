@@ -152,6 +152,35 @@ class SyncProtocolTest {
                 SyncProtocol.isQuarantinableReportRejection(code, """{"error":"failure"}""")
             )
         }
+
+        // Detailed rejection classification for Option A + held-row flow.
+        assertEquals(ReportRejectionKind.HOLDABLE, SyncProtocol.classifyReportRejection(400, """{"error":"bad field"}"""))
+        assertEquals(ReportRejectionKind.HOLDABLE, SyncProtocol.classifyReportRejection(422, """{"error":"bad field"}"""))
+        assertEquals(
+            ReportRejectionKind.BACKDATED,
+            SyncProtocol.classifyReportRejection(409, """{"error":"report contains past data before the most recently reported point"}""")
+        )
+        assertEquals(
+            ReportRejectionKind.FUTURE,
+            SyncProtocol.classifyReportRejection(409, """{"error":"report contains future data beyond the 5-minute limit"}""")
+        )
+        assertEquals(
+            ReportRejectionKind.TRANSIENT,
+            SyncProtocol.classifyReportRejection(409, """{"error":"request sequence number repeats or decreases"}""")
+        )
+    }
+
+    @Test
+    fun parsesPingCursor() {
+        val parsed = SyncProtocol.parsePingCursor(
+            """{"status":"ok","server_time_ms":1760000100000,"last_reported_point_ms":1760000050000}"""
+        )
+        assertEquals(1760000100000L, parsed.serverTimeMs)
+        assertEquals(1760000050000L, parsed.lastReportedPointMs)
+
+        val empty = SyncProtocol.parsePingCursor("not json")
+        assertEquals(0L, empty.serverTimeMs)
+        assertEquals(0L, empty.lastReportedPointMs)
     }
 
     @Test

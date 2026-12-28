@@ -525,6 +525,10 @@ func handleIngestPing(
 			if unlockPubB64, err := getUnlockPublicKeyB64(r, store, now); err == nil && unlockPubB64 != "" {
 				resp["unlock_public_key_spki_b64"] = unlockPubB64
 			}
+			// Omit the optional report cursor on lookup failure because the ping already succeeded.
+			if lastReportedPointMs, err := store.GetDeviceLastReportedPoint(r.Context(), deviceID); err == nil && lastReportedPointMs > 0 {
+				resp["last_reported_point_ms"] = lastReportedPointMs
+			}
 		}
 		if resolvedDeviceID != "" && store != nil {
 			if configuredInterval, err := store.GetDeviceReportInterval(r.Context(), resolvedDeviceID); err == nil && configuredInterval > 0 {

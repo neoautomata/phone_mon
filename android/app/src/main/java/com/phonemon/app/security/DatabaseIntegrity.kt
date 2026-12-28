@@ -28,7 +28,8 @@ object DatabaseIntegrity {
         hotspots: List<HotspotSessionRecord>,
         heartbeats: List<HeartbeatRecord>,
         includeMediaMetadata: Boolean = true,
-        includeHeartbeatOsVersion: Boolean = true
+        includeHeartbeatOsVersion: Boolean = true,
+        heldRowKeys: List<String> = emptyList()
     ): String {
         val md = MessageDigest.getInstance("SHA-256")
         updateField(md, "db-state-v1")
@@ -93,6 +94,13 @@ object DatabaseIntegrity {
             updateField(md, hb.source)
             if (includeHeartbeatOsVersion) {
                 updateField(md, hb.osVersion)
+            }
+        }
+
+        if (heldRowKeys.isNotEmpty()) {
+            updateField(md, "held:${heldRowKeys.size}")
+            for (k in heldRowKeys.sorted()) {
+                updateField(md, k)
             }
         }
 

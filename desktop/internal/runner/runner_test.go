@@ -123,13 +123,13 @@ func TestCoordinatorBIOSClockJumpAndQuarantine(t *testing.T) {
 		t.Fatalf("expected BIOS clock jump alert in uploaded batch")
 	}
 
-	// Pending rows from the 409 batch were quarantined and replaced by a quarantine alert.
+	// Pending telemetry rows from the 409 batch were quarantined while preserving the BIOS clock jump alert.
 	pending, _, err := st.LoadPending(ctx, user.DeviceID, signer)
 	if err != nil {
 		t.Fatalf("LoadPending after quarantine: %v", err)
 	}
-	if len(pending.Heartbeats) != 0 || len(pending.Alerts) != 1 {
-		t.Fatalf("expected quarantined batch cleared with 1 quarantine alert, got %+v", pending)
+	if len(pending.Heartbeats) != 0 || !slices.Contains(pending.Alerts, "batch_quarantined_http_409") || len(pending.Alerts) < 2 {
+		t.Fatalf("expected quarantined telemetry cleared while preserving BIOS alert + quarantine alert, got %+v", pending)
 	}
 }
 

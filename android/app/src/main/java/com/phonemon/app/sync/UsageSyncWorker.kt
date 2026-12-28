@@ -24,7 +24,11 @@ import androidx.work.WorkerParameters
 import com.phonemon.app.BuildConfig
 import com.phonemon.app.PhoneMonApp
 import java.net.URLEncoder
+import com.phonemon.app.core.AppSessionRecord
 import com.phonemon.app.core.HeartbeatRecord
+import com.phonemon.app.core.HotspotSessionRecord
+import com.phonemon.app.core.MediaSessionRecord
+import com.phonemon.app.core.PipSessionRecord
 import com.phonemon.app.core.ReportBatchPayload
 import com.phonemon.app.core.UsageEventParser
 import com.phonemon.app.security.ClientCertStore
@@ -272,6 +276,7 @@ object SyncRunner {
     private val JSON_MEDIA = "application/json; charset=utf-8".toMediaType()
     private const val SEVEN_DAYS_MS = 7L * 24L * 60L * 60L * 1000L
     private const val INITIAL_LOOKBACK_MS = 24L * 60L * 60L * 1000L
+    private const val CLOCK_SKEW_WINDOW_MS = 5L * 60L * 1000L
     private const val APP_BATCH_LIMIT = 500
     private const val PIP_BATCH_LIMIT = 250
     private const val MEDIA_BATCH_LIMIT = 250
@@ -749,12 +754,147 @@ object SyncRunner {
             val db = (context.applicationContext as PhoneMonApp).database
             db.verifyIntegrity()
             client = buildHttpClient(context, shortTimeout = shortTimeout)
+            val reportUrl = "$baseUrl/report"
+
+            // 1. Fetch authoritative server_time_ms and last_reported_point_ms via /ping.
+            val pingCursor = fetchPingCursor(context, client, baseUrl, deviceId, config)
+
             var totalApps = 0
             var totalPips = 0
             var totalMedia = 0
             var totalHotspots = 0
             var totalHeartbeats = 0
 
+            // 2. Retry any held rows first (before new rows advance the server's last_reported_point_ms).
+            var heldRemainingApps = emptyList<AppSessionRecord>()
+            var heldRemainingPips = emptyList<PipSessionRecord>()
+            var heldRemainingMedia = emptyList<MediaSessionRecord>()
+            var heldRemainingHotspots = emptyList<HotspotSessionRecord>()
+            var heldRemainingHeartbeats = emptyList<HeartbeatRecord>()
+            var heldRejectHttpCode = 0
+            var heldRemains = false
+
+            val heldApps = db.getPendingAppSessions(APP_BATCH_LIMIT, com.phonemon.app.storage.LocalDatabase.SYNCED_HELD)
+            val heldPips = db.getPendingPipSessions(PIP_BATCH_LIMIT, com.phonemon.app.storage.LocalDatabase.SYNCED_HELD)
+            val heldMedia = db.getPendingMediaSessions(MEDIA_BATCH_LIMIT, com.phonemon.app.storage.LocalDatabase.SYNCED_HELD)
+            val heldHotspots = db.getPendingHotspotSessions(HOTSPOT_BATCH_LIMIT, com.phonemon.app.storage.LocalDatabase.SYNCED_HELD)
+            val heldHeartbeats = db.getPendingHeartbeats(HEARTBEAT_BATCH_LIMIT, com.phonemon.app.storage.LocalDatabase.SYNCED_HELD)
+            val hasHeldRows = heldApps.isNotEmpty() || heldPips.isNotEmpty() ||
+                heldMedia.isNotEmpty() || heldHotspots.isNotEmpty() || heldHeartbeats.isNotEmpty()
+
+            if (hasHeldRows) {
+                val heldNowMs = System.currentTimeMillis()
+                val heldAlerts = config.getPendingIntegrityAlerts()
+                val heldRes = uploadReportBatch(
+                    context = context,
+                    client = client,
+                    reportUrl = reportUrl,
+                    deviceId = deviceId,
+                    config = config,
+                    apps = heldApps,
+                    pips = heldPips,
+                    media = heldMedia,
+                    hotspots = heldHotspots,
+                    heartbeats = heldHeartbeats,
+                    alerts = heldAlerts,
+                    nowMs = heldNowMs
+                )
+                if (heldRes.eval.kind == SyncOutcomeKind.SUCCESS) {
+                    db.markSyncedAndPrune(
+                        appIds = heldApps.map { it.id },
+                        pipIds = heldPips.map { it.id },
+                        mediaIds = heldMedia.map { it.id },
+                        heartbeatTimestamps = heldHeartbeats.map { it.timestampMs },
+                        hotspotIds = heldHotspots.map { it.id },
+                        retainAfterMs = heldNowMs - SEVEN_DAYS_MS
+                    )
+                    totalApps += heldApps.size
+                    totalPips += heldPips.size
+                    totalMedia += heldMedia.size
+                    totalHotspots += heldHotspots.size
+                    totalHeartbeats += heldHeartbeats.size
+                } else {
+                    when (SyncProtocol.classifyReportRejection(heldRes.httpCode, heldRes.body)) {
+                        ReportRejectionKind.TRANSIENT -> {
+                            config.lastSyncStatus = SyncProtocol.truncateStatus(heldRes.eval.message)
+                            return Outcome(false, heldRes.eval.message, heldRes.eval.kind)
+                        }
+                        ReportRejectionKind.BACKDATED, ReportRejectionKind.FUTURE, ReportRejectionKind.OTHER_409 -> {
+                            val rescue409 = rescueTimestampConflict(
+                                context = context,
+                                client = client,
+                                db = db,
+                                reportUrl = reportUrl,
+                                deviceId = deviceId,
+                                config = config,
+                                apps = heldApps,
+                                pips = heldPips,
+                                media = heldMedia,
+                                hotspots = heldHotspots,
+                                heartbeats = heldHeartbeats,
+                                kind = SyncProtocol.classifyReportRejection(heldRes.httpCode, heldRes.body),
+                                pingCursor = pingCursor,
+                                nowMs = heldNowMs
+                            )
+                            totalApps += rescue409.syncedApps
+                            totalPips += rescue409.syncedPips
+                            totalMedia += rescue409.syncedMedia
+                            totalHotspots += rescue409.syncedHotspots
+                            totalHeartbeats += rescue409.syncedHeartbeats
+                        }
+                        ReportRejectionKind.HOLDABLE -> {
+                            val catRes = rescueBatchByCategory(
+                                context = context,
+                                client = client,
+                                db = db,
+                                reportUrl = reportUrl,
+                                deviceId = deviceId,
+                                config = config,
+                                apps = heldApps,
+                                pips = heldPips,
+                                media = heldMedia,
+                                hotspots = heldHotspots,
+                                heartbeats = heldHeartbeats,
+                                nowMs = heldNowMs
+                            )
+                            if (catRes.transientFailure != null) {
+                                config.lastSyncStatus = SyncProtocol.truncateStatus(catRes.transientFailure.message)
+                                return catRes.transientFailure
+                            }
+                            totalApps += catRes.syncedApps
+                            totalPips += catRes.syncedPips
+                            totalMedia += catRes.syncedMedia
+                            totalHotspots += catRes.syncedHotspots
+                            totalHeartbeats += catRes.syncedHeartbeats
+                            heldRemainingApps = catRes.remainingApps
+                            heldRemainingPips = catRes.remainingPips
+                            heldRemainingMedia = catRes.remainingMedia
+                            heldRemainingHotspots = catRes.remainingHotspots
+                            heldRemainingHeartbeats = catRes.remainingHeartbeats
+                            heldRemains = heldRemainingApps.isNotEmpty() || heldRemainingPips.isNotEmpty() ||
+                                heldRemainingMedia.isNotEmpty() || heldRemainingHotspots.isNotEmpty() ||
+                                heldRemainingHeartbeats.isNotEmpty()
+                            heldRejectHttpCode = heldRes.httpCode
+                        }
+                    }
+                }
+            }
+
+            fun dropRemainingHeldRows(nowMs: Long) {
+                if (!heldRemains) return
+                db.markSyncedAndPrune(
+                    appIds = heldRemainingApps.map { it.id },
+                    pipIds = heldRemainingPips.map { it.id },
+                    mediaIds = heldRemainingMedia.map { it.id },
+                    heartbeatTimestamps = heldRemainingHeartbeats.map { it.timestampMs },
+                    hotspotIds = heldRemainingHotspots.map { it.id },
+                    retainAfterMs = nowMs - SEVEN_DAYS_MS
+                )
+                config.addPendingIntegrityAlert("batch_quarantined_http_$heldRejectHttpCode")
+                heldRemains = false
+            }
+
+            // 3. Upload fresh (non-held) rows page by page.
             for (page in 0 until MAX_PAGES_PER_RUN) {
                 val rawApps = db.getPendingAppSessions(APP_BATCH_LIMIT)
                 val rawPips = db.getPendingPipSessions(PIP_BATCH_LIMIT)
@@ -779,137 +919,91 @@ object SyncRunner {
                 val pendingHeartbeats = if (pageLimitMs != null) rawHeartbeats.filter { it.timestampMs <= pageLimitMs } else rawHeartbeats
                 val pendingAlerts = config.getPendingIntegrityAlerts()
 
-                if (page > 0 && pendingApps.isEmpty() && pendingPips.isEmpty() &&
-                    pendingMedia.isEmpty() && pendingHotspots.isEmpty() && pendingHeartbeats.isEmpty()
-                ) {
+                val hasBatchRows = pendingApps.isNotEmpty() || pendingPips.isNotEmpty() ||
+                    pendingMedia.isNotEmpty() || pendingHotspots.isNotEmpty() || pendingHeartbeats.isNotEmpty()
+                if (!hasBatchRows && pendingAlerts.isEmpty()) {
+                    if (heldRemains) {
+                        val msg = SyncProtocol.truncateStatus("Held batch rejected (HTTP $heldRejectHttpCode).")
+                        config.lastSyncStatus = msg
+                        return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+                    }
                     break
                 }
 
                 val pageNowMs = System.currentTimeMillis()
-                val batch = ReportBatchPayload(
-                    batchId = UUID.randomUUID().toString(),
+                val res = uploadReportBatch(
+                    context = context,
+                    client = client,
+                    reportUrl = reportUrl,
                     deviceId = deviceId,
-                    deviceLabel = config.deviceLabel,
-                    sentAtMs = pageNowMs,
-                    appSessions = pendingApps,
-                    pipSessions = pendingPips,
-                    mediaSessions = pendingMedia,
-                    heartbeat = pendingHeartbeats.lastOrNull(),
+                    config = config,
+                    apps = pendingApps,
+                    pips = pendingPips,
+                    media = pendingMedia,
+                    hotspots = pendingHotspots,
                     heartbeats = pendingHeartbeats,
-                    hotspotSessions = pendingHotspots,
-                    integrityAlerts = pendingAlerts
+                    alerts = pendingAlerts,
+                    nowMs = pageNowMs
                 )
 
-                val jsonBytes = batch.toJsonString().toByteArray(Charsets.UTF_8)
-                val reportUrl = "$baseUrl/report"
-                val reqBuilder = Request.Builder()
-                    .url(reportUrl)
-                    .post(jsonBytes.toRequestBody(JSON_MEDIA))
-                if (config.isPaired) {
-                    attachSignedHeaders(
-                        reqBuilder,
-                        "POST",
-                        reportUrl,
-                        deviceId,
-                        jsonBytes,
-                        config,
-                        timestampMs = pageNowMs
-                    )
-                }
-
-                var responseBody = ""
-                var httpCode = 0
-                val eval = client.newCall(reqBuilder.build()).execute().use { resp ->
-                    httpCode = resp.code
-                    responseBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
-                    SyncProtocol.evaluateReportResponse(resp.code, responseBody)
-                }
-
-                if (eval.kind != SyncOutcomeKind.SUCCESS) {
-                    val hasBatchRows = pendingApps.isNotEmpty() ||
-                        pendingPips.isNotEmpty() ||
-                        pendingMedia.isNotEmpty() ||
-                        pendingHotspots.isNotEmpty() ||
-                        pendingHeartbeats.isNotEmpty()
-                    if (SyncProtocol.isQuarantinableReportRejection(httpCode, responseBody) && hasBatchRows) {
-                        // Quarantine at most one rejected page per run so one bad batch cannot deadlock sync
-                        // without wiping an entire catch-up backlog on a systemic error.
-                        db.markSyncedAndPrune(
-                            appIds = pendingApps.map { it.id },
-                            pipIds = pendingPips.map { it.id },
-                            mediaIds = pendingMedia.map { it.id },
-                            heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
-                            hotspotIds = pendingHotspots.map { it.id },
-                            retainAfterMs = pageNowMs - SEVEN_DAYS_MS
-                        )
-                        val quarantineAlert =
-                            "Server rejected telemetry batch (HTTP $httpCode). PhoneMon quarantined rejected rows to resume sync."
-                        config.addPendingIntegrityAlert(quarantineAlert)
-                        if (pageLimitMs != null) {
-                            // Stop after quarantining one catch-up page. Do not send a now-stamped heartbeat
-                            // that would advance the server high-water mark past remaining older pages.
-                            val msg = SyncProtocol.truncateStatus(
-                                "Quarantined one rejected catch-up page (HTTP $httpCode). Remaining pages will retry."
+                if (res.eval.kind != SyncOutcomeKind.SUCCESS) {
+                    val rejKind = SyncProtocol.classifyReportRejection(res.httpCode, res.body)
+                    when {
+                        rejKind == ReportRejectionKind.HOLDABLE && hasBatchRows -> {
+                            // New rows were also rejected: hold them instead of dropping existing held rows.
+                            val pruned = db.markHeldAndPrune(
+                                appIds = pendingApps.map { it.id },
+                                pipIds = pendingPips.map { it.id },
+                                mediaIds = pendingMedia.map { it.id },
+                                heartbeatTimestamps = pendingHeartbeats.map { it.timestampMs },
+                                hotspotIds = pendingHotspots.map { it.id },
+                                retainAfterMs = pageNowMs - SEVEN_DAYS_MS
                             )
-                            config.lastSyncStatus = msg
-                            return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
-                        }
-                        val alertsToSend = config.getPendingIntegrityAlerts()
-                        val freshNowMs = System.currentTimeMillis()
-                        val freshHb = buildHeartbeatRecord(context, config, source = "sync", nowMs = freshNowMs)
-                        val fallbackBatch = ReportBatchPayload(
-                            batchId = UUID.randomUUID().toString(),
-                            deviceId = deviceId,
-                            deviceLabel = config.deviceLabel,
-                            sentAtMs = freshNowMs,
-                            appSessions = emptyList(),
-                            pipSessions = emptyList(),
-                            mediaSessions = emptyList(),
-                            heartbeat = freshHb,
-                            heartbeats = listOf(freshHb),
-                            hotspotSessions = emptyList(),
-                            integrityAlerts = alertsToSend
-                        )
-                        val fallbackBytes = fallbackBatch.toJsonString().toByteArray(Charsets.UTF_8)
-                        val fallbackReq = Request.Builder()
-                            .url(reportUrl)
-                            .post(fallbackBytes.toRequestBody(JSON_MEDIA))
-                        if (config.isPaired) {
-                            attachSignedHeaders(
-                                fallbackReq,
-                                "POST",
-                                reportUrl,
-                                deviceId,
-                                fallbackBytes,
-                                config,
-                                timestampMs = freshNowMs
-                            )
-                        }
-                        var fallbackBody = ""
-                        val fallbackEval = client.newCall(fallbackReq.build()).execute().use { resp ->
-                            fallbackBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
-                            SyncProtocol.evaluateReportResponse(resp.code, fallbackBody)
-                        }
-                        if (fallbackEval.kind == SyncOutcomeKind.SUCCESS) {
-                            maybeCacheUnlockPublicKey(config, fallbackBody)
-                            maybeApplyServerReportInterval(context, config, fallbackBody)
-                            if (alertsToSend.isNotEmpty()) {
-                                config.clearPendingIntegrityAlerts(alertsToSend)
+                            if (pruned > 0) {
+                                config.addPendingIntegrityAlert("held_rows_expired_http_${res.httpCode}")
                             }
-                            totalHeartbeats += 1
-                            break
+                            config.lastSyncStatus = SyncProtocol.truncateStatus(res.eval.message)
+                            return Outcome(false, res.eval.message, SyncOutcomeKind.TRANSIENT_FAILURE)
                         }
-                        config.lastSyncStatus = SyncProtocol.truncateStatus(fallbackEval.message)
-                        return Outcome(false, fallbackEval.message, fallbackEval.kind)
+                        (rejKind == ReportRejectionKind.BACKDATED ||
+                            rejKind == ReportRejectionKind.FUTURE ||
+                            rejKind == ReportRejectionKind.OTHER_409) && hasBatchRows -> {
+                            val rescue409 = rescueTimestampConflict(
+                                context = context,
+                                client = client,
+                                db = db,
+                                reportUrl = reportUrl,
+                                deviceId = deviceId,
+                                config = config,
+                                apps = pendingApps,
+                                pips = pendingPips,
+                                media = pendingMedia,
+                                hotspots = pendingHotspots,
+                                heartbeats = pendingHeartbeats,
+                                kind = rejKind,
+                                pingCursor = pingCursor,
+                                nowMs = pageNowMs
+                            )
+                            totalApps += rescue409.syncedApps
+                            totalPips += rescue409.syncedPips
+                            totalMedia += rescue409.syncedMedia
+                            totalHotspots += rescue409.syncedHotspots
+                            totalHeartbeats += rescue409.syncedHeartbeats
+                            if (rescue409.rescued) {
+                                dropRemainingHeldRows(pageNowMs)
+                                if (pageLimitMs == null) {
+                                    break
+                                }
+                                continue
+                            }
+                            config.lastSyncStatus = SyncProtocol.truncateStatus(res.eval.message)
+                            return Outcome(false, res.eval.message, SyncOutcomeKind.TRANSIENT_FAILURE)
+                        }
+                        else -> {
+                            config.lastSyncStatus = SyncProtocol.truncateStatus(res.eval.message)
+                            return Outcome(false, res.eval.message, res.eval.kind)
+                        }
                     }
-                    config.lastSyncStatus = SyncProtocol.truncateStatus(eval.message)
-                    return Outcome(false, eval.message, eval.kind)
-                }
-
-                maybeCacheUnlockPublicKey(config, responseBody)
-                maybeApplyServerReportInterval(context, config, responseBody)
-                if (pendingAlerts.isNotEmpty()) {
-                    config.clearPendingIntegrityAlerts(pendingAlerts)
                 }
 
                 db.markSyncedAndPrune(
@@ -920,6 +1014,9 @@ object SyncRunner {
                     hotspotIds = pendingHotspots.map { it.id },
                     retainAfterMs = pageNowMs - SEVEN_DAYS_MS
                 )
+
+                // Fresh rows succeeded, so the server's high-water mark has advanced past any remaining held rows.
+                dropRemainingHeldRows(pageNowMs)
 
                 totalApps += pendingApps.size
                 totalPips += pendingPips.size
@@ -1042,6 +1139,348 @@ object SyncRunner {
         } catch (_: Exception) {
             // Ignore Keystore deletion errors so cleanup does not hide the primary outcome.
         }
+    }
+
+    private data class UploadAttemptResult(
+        val httpCode: Int,
+        val body: String,
+        val eval: SyncProtocol.ReportResponseEvaluation
+    )
+
+    private data class CategoryRescueResult(
+        val syncedApps: Int = 0,
+        val syncedPips: Int = 0,
+        val syncedMedia: Int = 0,
+        val syncedHotspots: Int = 0,
+        val syncedHeartbeats: Int = 0,
+        val remainingApps: List<AppSessionRecord> = emptyList(),
+        val remainingPips: List<PipSessionRecord> = emptyList(),
+        val remainingMedia: List<MediaSessionRecord> = emptyList(),
+        val remainingHotspots: List<HotspotSessionRecord> = emptyList(),
+        val remainingHeartbeats: List<HeartbeatRecord> = emptyList(),
+        val transientFailure: Outcome? = null
+    )
+
+    private data class TimestampRescueResult(
+        val rescued: Boolean,
+        val syncedApps: Int = 0,
+        val syncedPips: Int = 0,
+        val syncedMedia: Int = 0,
+        val syncedHotspots: Int = 0,
+        val syncedHeartbeats: Int = 0
+    )
+
+    private fun fetchPingCursor(
+        context: Context,
+        client: OkHttpClient,
+        baseUrl: String,
+        deviceId: String,
+        config: AppConfig
+    ): SyncProtocol.PingCursor {
+        return try {
+            val phoneTimeMs = System.currentTimeMillis()
+            val encodedVersion = URLEncoder.encode(resolveAppVersion(context), "UTF-8")
+            val pingUrl = "$baseUrl/ping?device_id=$deviceId&phone_time_ms=$phoneTimeMs&app_version=$encodedVersion"
+            val reqBuilder = Request.Builder().url(pingUrl).get()
+            if (config.isPaired) {
+                attachSignedHeaders(reqBuilder, "GET", pingUrl, deviceId, ByteArray(0), config, timestampMs = phoneTimeMs)
+            }
+            client.newCall(reqBuilder.build()).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    return SyncProtocol.PingCursor()
+                }
+                val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+                maybeCacheUnlockPublicKey(config, body)
+                maybeApplyServerReportInterval(context, config, body)
+                SyncProtocol.parsePingCursor(body)
+            }
+        } catch (_: Exception) {
+            SyncProtocol.PingCursor()
+        }
+    }
+
+    private fun uploadReportBatch(
+        context: Context,
+        client: OkHttpClient,
+        reportUrl: String,
+        deviceId: String,
+        config: AppConfig,
+        apps: List<AppSessionRecord>,
+        pips: List<PipSessionRecord>,
+        media: List<MediaSessionRecord>,
+        hotspots: List<HotspotSessionRecord>,
+        heartbeats: List<HeartbeatRecord>,
+        alerts: List<String>,
+        nowMs: Long
+    ): UploadAttemptResult {
+        val batch = ReportBatchPayload(
+            batchId = UUID.randomUUID().toString(),
+            deviceId = deviceId,
+            deviceLabel = config.deviceLabel,
+            sentAtMs = nowMs,
+            appSessions = apps,
+            pipSessions = pips,
+            mediaSessions = media,
+            heartbeat = heartbeats.lastOrNull(),
+            heartbeats = heartbeats,
+            hotspotSessions = hotspots,
+            integrityAlerts = alerts
+        )
+        val jsonBytes = batch.toJsonString().toByteArray(Charsets.UTF_8)
+        val reqBuilder = Request.Builder()
+            .url(reportUrl)
+            .post(jsonBytes.toRequestBody(JSON_MEDIA))
+        if (config.isPaired) {
+            attachSignedHeaders(
+                reqBuilder,
+                "POST",
+                reportUrl,
+                deviceId,
+                jsonBytes,
+                config,
+                timestampMs = nowMs
+            )
+        }
+        var responseBody = ""
+        var httpCode = 0
+        val eval = client.newCall(reqBuilder.build()).execute().use { resp ->
+            httpCode = resp.code
+            responseBody = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
+            SyncProtocol.evaluateReportResponse(resp.code, responseBody)
+        }
+        if (eval.kind == SyncOutcomeKind.SUCCESS) {
+            maybeCacheUnlockPublicKey(config, responseBody)
+            maybeApplyServerReportInterval(context, config, responseBody)
+            if (alerts.isNotEmpty()) {
+                config.clearPendingIntegrityAlerts(alerts)
+            }
+        }
+        return UploadAttemptResult(httpCode, responseBody, eval)
+    }
+
+    private fun rescueBatchByCategory(
+        context: Context,
+        client: OkHttpClient,
+        db: com.phonemon.app.storage.LocalDatabase,
+        reportUrl: String,
+        deviceId: String,
+        config: AppConfig,
+        apps: List<AppSessionRecord>,
+        pips: List<PipSessionRecord>,
+        media: List<MediaSessionRecord>,
+        hotspots: List<HotspotSessionRecord>,
+        heartbeats: List<HeartbeatRecord>,
+        nowMs: Long
+    ): CategoryRescueResult {
+        val nonEmptyCount = listOf(
+            apps.isNotEmpty(),
+            heartbeats.isNotEmpty(),
+            media.isNotEmpty(),
+            pips.isNotEmpty(),
+            hotspots.isNotEmpty()
+        ).count { it }
+        if (nonEmptyCount <= 1) {
+            return CategoryRescueResult(
+                remainingApps = apps,
+                remainingPips = pips,
+                remainingMedia = media,
+                remainingHotspots = hotspots,
+                remainingHeartbeats = heartbeats
+            )
+        }
+
+        var syncedApps = 0
+        var syncedPips = 0
+        var syncedMedia = 0
+        var syncedHotspots = 0
+        var syncedHeartbeats = 0
+        var remApps = apps
+        var remPips = pips
+        var remMedia = media
+        var remHotspots = hotspots
+        var remHeartbeats = heartbeats
+
+        if (apps.isNotEmpty()) {
+            val r = uploadReportBatch(context, client, reportUrl, deviceId, config, apps, emptyList(), emptyList(), emptyList(), emptyList(), emptyList(), System.currentTimeMillis())
+            if (r.eval.kind == SyncOutcomeKind.SUCCESS) {
+                db.markSyncedAndPrune(appIds = apps.map { it.id }, pipIds = emptyList(), mediaIds = emptyList(), retainAfterMs = nowMs - SEVEN_DAYS_MS)
+                syncedApps = apps.size
+                remApps = emptyList()
+            } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
+                return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
+            }
+        }
+        if (heartbeats.isNotEmpty()) {
+            val r = uploadReportBatch(context, client, reportUrl, deviceId, config, emptyList(), emptyList(), emptyList(), emptyList(), heartbeats, emptyList(), System.currentTimeMillis())
+            if (r.eval.kind == SyncOutcomeKind.SUCCESS) {
+                db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = emptyList(), heartbeatTimestamps = heartbeats.map { it.timestampMs }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
+                syncedHeartbeats = heartbeats.size
+                remHeartbeats = emptyList()
+            } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
+                return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
+            }
+        }
+        if (media.isNotEmpty()) {
+            val r = uploadReportBatch(context, client, reportUrl, deviceId, config, emptyList(), emptyList(), media, emptyList(), emptyList(), emptyList(), System.currentTimeMillis())
+            if (r.eval.kind == SyncOutcomeKind.SUCCESS) {
+                db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = media.map { it.id }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
+                syncedMedia = media.size
+                remMedia = emptyList()
+            } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
+                return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
+            }
+        }
+        if (pips.isNotEmpty()) {
+            val r = uploadReportBatch(context, client, reportUrl, deviceId, config, emptyList(), pips, emptyList(), emptyList(), emptyList(), emptyList(), System.currentTimeMillis())
+            if (r.eval.kind == SyncOutcomeKind.SUCCESS) {
+                db.markSyncedAndPrune(appIds = emptyList(), pipIds = pips.map { it.id }, mediaIds = emptyList(), retainAfterMs = nowMs - SEVEN_DAYS_MS)
+                syncedPips = pips.size
+                remPips = emptyList()
+            } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
+                return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
+            }
+        }
+        if (hotspots.isNotEmpty()) {
+            val r = uploadReportBatch(context, client, reportUrl, deviceId, config, emptyList(), emptyList(), emptyList(), hotspots, emptyList(), emptyList(), System.currentTimeMillis())
+            if (r.eval.kind == SyncOutcomeKind.SUCCESS) {
+                db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = emptyList(), hotspotIds = hotspots.map { it.id }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
+                syncedHotspots = hotspots.size
+                remHotspots = emptyList()
+            } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
+                return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
+            }
+        }
+
+        return CategoryRescueResult(
+            syncedApps = syncedApps,
+            syncedPips = syncedPips,
+            syncedMedia = syncedMedia,
+            syncedHotspots = syncedHotspots,
+            syncedHeartbeats = syncedHeartbeats,
+            remainingApps = remApps,
+            remainingPips = remPips,
+            remainingMedia = remMedia,
+            remainingHotspots = remHotspots,
+            remainingHeartbeats = remHeartbeats
+        )
+    }
+
+    private fun rescueTimestampConflict(
+        context: Context,
+        client: OkHttpClient,
+        db: com.phonemon.app.storage.LocalDatabase,
+        reportUrl: String,
+        deviceId: String,
+        config: AppConfig,
+        apps: List<AppSessionRecord>,
+        pips: List<PipSessionRecord>,
+        media: List<MediaSessionRecord>,
+        hotspots: List<HotspotSessionRecord>,
+        heartbeats: List<HeartbeatRecord>,
+        kind: ReportRejectionKind,
+        pingCursor: SyncProtocol.PingCursor,
+        nowMs: Long
+    ): TimestampRescueResult {
+        val minMs = if (kind == ReportRejectionKind.BACKDATED) pingCursor.lastReportedPointMs else 0L
+        val maxMs = if (kind == ReportRejectionKind.FUTURE && pingCursor.serverTimeMs > 0L) {
+            pingCursor.serverTimeMs + CLOCK_SKEW_WINDOW_MS
+        } else {
+            0L
+        }
+
+        fun outOfWindow(tsMs: Long): Boolean {
+            return (minMs > 0L && tsMs < minMs) || (maxMs > 0L && tsMs > maxMs)
+        }
+
+        if (minMs > 0L || maxMs > 0L) {
+            val badApps = apps.filter { outOfWindow(it.endMs) }
+            val goodApps = apps.filterNot { outOfWindow(it.endMs) }
+            val badPips = pips.filter { outOfWindow(it.endMs) }
+            val goodPips = pips.filterNot { outOfWindow(it.endMs) }
+            val badMedia = media.filter { outOfWindow(it.endMs) }
+            val goodMedia = media.filterNot { outOfWindow(it.endMs) }
+            val badHotspots = hotspots.filter { outOfWindow(it.endMs) }
+            val goodHotspots = hotspots.filterNot { outOfWindow(it.endMs) }
+            val badHbs = heartbeats.filter { outOfWindow(it.timestampMs) }
+            val goodHbs = heartbeats.filterNot { outOfWindow(it.timestampMs) }
+
+            val droppedAny = badApps.isNotEmpty() || badPips.isNotEmpty() ||
+                badMedia.isNotEmpty() || badHotspots.isNotEmpty() || badHbs.isNotEmpty()
+            if (droppedAny) {
+                db.markSyncedAndPrune(
+                    appIds = badApps.map { it.id },
+                    pipIds = badPips.map { it.id },
+                    mediaIds = badMedia.map { it.id },
+                    heartbeatTimestamps = badHbs.map { it.timestampMs },
+                    hotspotIds = badHotspots.map { it.id },
+                    retainAfterMs = nowMs - SEVEN_DAYS_MS
+                )
+                config.addPendingIntegrityAlert("batch_quarantined_http_409")
+
+                val hasGood = goodApps.isNotEmpty() || goodPips.isNotEmpty() ||
+                    goodMedia.isNotEmpty() || goodHotspots.isNotEmpty() || goodHbs.isNotEmpty()
+                if (!hasGood) {
+                    return TimestampRescueResult(rescued = true)
+                }
+                val retryAlerts = config.getPendingIntegrityAlerts()
+                val retryRes = uploadReportBatch(
+                    context = context,
+                    client = client,
+                    reportUrl = reportUrl,
+                    deviceId = deviceId,
+                    config = config,
+                    apps = goodApps,
+                    pips = goodPips,
+                    media = goodMedia,
+                    hotspots = goodHotspots,
+                    heartbeats = goodHbs,
+                    alerts = retryAlerts,
+                    nowMs = System.currentTimeMillis()
+                )
+                if (retryRes.eval.kind == SyncOutcomeKind.SUCCESS) {
+                    db.markSyncedAndPrune(
+                        appIds = goodApps.map { it.id },
+                        pipIds = goodPips.map { it.id },
+                        mediaIds = goodMedia.map { it.id },
+                        heartbeatTimestamps = goodHbs.map { it.timestampMs },
+                        hotspotIds = goodHotspots.map { it.id },
+                        retainAfterMs = nowMs - SEVEN_DAYS_MS
+                    )
+                    return TimestampRescueResult(
+                        rescued = true,
+                        syncedApps = goodApps.size,
+                        syncedPips = goodPips.size,
+                        syncedMedia = goodMedia.size,
+                        syncedHotspots = goodHotspots.size,
+                        syncedHeartbeats = goodHbs.size
+                    )
+                }
+                if (SyncProtocol.classifyReportRejection(retryRes.httpCode, retryRes.body) == ReportRejectionKind.TRANSIENT) {
+                    return TimestampRescueResult(rescued = false)
+                }
+                db.markSyncedAndPrune(
+                    appIds = goodApps.map { it.id },
+                    pipIds = goodPips.map { it.id },
+                    mediaIds = goodMedia.map { it.id },
+                    heartbeatTimestamps = goodHbs.map { it.timestampMs },
+                    hotspotIds = goodHotspots.map { it.id },
+                    retainAfterMs = nowMs - SEVEN_DAYS_MS
+                )
+                return TimestampRescueResult(rescued = false)
+            }
+        }
+
+        // Cursor unknown or no rows matched window: quarantine rejected telemetry rows while preserving alerts.
+        db.markSyncedAndPrune(
+            appIds = apps.map { it.id },
+            pipIds = pips.map { it.id },
+            mediaIds = media.map { it.id },
+            heartbeatTimestamps = heartbeats.map { it.timestampMs },
+            hotspotIds = hotspots.map { it.id },
+            retainAfterMs = nowMs - SEVEN_DAYS_MS
+        )
+        config.addPendingIntegrityAlert("batch_quarantined_http_409")
+        return TimestampRescueResult(rescued = false)
     }
 
     private fun closeHttpClient(client: OkHttpClient?) {

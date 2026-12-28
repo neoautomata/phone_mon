@@ -25,7 +25,11 @@ import (
 	"phone_mon/desktop/internal/wire"
 )
 
-const localRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
+const (
+	localRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
+	maxHeldAgeMs     int64 = 7 * 24 * 60 * 60 * 1000
+	maxHeldRows      int   = 5000
+)
 
 // LocalActivitySummary holds the privacy-scoped 7-day activity view for one monitored user.
 // It excludes media titles, artists, tamper events, and check-in markers.
@@ -62,7 +66,18 @@ type PendingBatch struct {
 	HotspotSessions []wire.HotspotSession
 	Heartbeats      []wire.Heartbeat
 	Alerts          []string
+	RowIDs          map[string][]int64
+	AllRowIDs       []int64
 	SealViolated    bool
+}
+
+// HasTelemetry reports whether the batch contains at least one session or heartbeat row.
+func (p PendingBatch) HasTelemetry() bool {
+	return len(p.AppSessions) > 0 ||
+		len(p.PipSessions) > 0 ||
+		len(p.MediaSessions) > 0 ||
+		len(p.HotspotSessions) > 0 ||
+		len(p.Heartbeats) > 0
 }
 
 // Store manages the local SQLite database with monotonic sequence numbers and ECDSA sealing.
@@ -152,6 +167,8 @@ func initSchema(db *sql.DB) error {
 			row_key TEXT NOT NULL,
 			payload_json TEXT NOT NULL,
 			end_ms INTEGER NOT NULL,
+			held INTEGER NOT NULL DEFAULT 0,
+			held_at_ms INTEGER NOT NULL DEFAULT 0,
 			UNIQUE(device_id, kind, row_key)
 		);`,
 		`CREATE INDEX IF NOT EXISTS idx_pending_rows_device ON pending_rows(device_id, id);`,
@@ -174,6 +191,53 @@ func initSchema(db *sql.DB) error {
 	}
 	if err := ensureDeviceStateColumns(db); err != nil {
 		return err
+	}
+	if err := ensurePendingRowsColumns(db); err != nil {
+		return err
+	}
+	return nil
+}
+
+func ensurePendingRowsColumns(db *sql.DB) (retErr error) {
+	rows, err := db.Query(`PRAGMA table_info(pending_rows)`)
+	if err != nil {
+		return fmt.Errorf("inspect pending_rows columns: %w", err)
+	}
+	defer func() {
+		if closeErr := rows.Close(); closeErr != nil && retErr == nil {
+			retErr = fmt.Errorf("close pending_rows table_info rows: %w", closeErr)
+		}
+	}()
+
+	hasHeld := false
+	hasHeldAt := false
+	for rows.Next() {
+		var cid int
+		var name, colType string
+		var notNull, pk int
+		var dflt sql.NullString
+		if err := rows.Scan(&cid, &name, &colType, &notNull, &dflt, &pk); err != nil {
+			return fmt.Errorf("scan pending_rows table_info: %w", err)
+		}
+		if name == "held" {
+			hasHeld = true
+		}
+		if name == "held_at_ms" {
+			hasHeldAt = true
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate pending_rows table_info: %w", err)
+	}
+	if !hasHeld {
+		if _, err := db.Exec(`ALTER TABLE pending_rows ADD COLUMN held INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add pending_rows.held column: %w", err)
+		}
+	}
+	if !hasHeldAt {
+		if _, err := db.Exec(`ALTER TABLE pending_rows ADD COLUMN held_at_ms INTEGER NOT NULL DEFAULT 0`); err != nil {
+			return fmt.Errorf("add pending_rows.held_at_ms column: %w", err)
+		}
 	}
 	return nil
 }
@@ -423,6 +487,15 @@ func (s *Store) AppendTelemetry(
 
 // LoadPending reads all unsynced rows for deviceID and checks the integrity seal.
 func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.Signer) (PendingBatch, int64, error) {
+	return s.loadPendingFiltered(ctx, deviceID, nil, signer)
+}
+
+// LoadPendingByHeld reads either held (held=true) or fresh (held=false) rows for deviceID.
+func (s *Store) LoadPendingByHeld(ctx context.Context, deviceID string, held bool, signer crypto.Signer) (PendingBatch, int64, error) {
+	return s.loadPendingFiltered(ctx, deviceID, &held, signer)
+}
+
+func (s *Store) loadPendingFiltered(ctx context.Context, deviceID string, heldFilter *bool, signer crypto.Signer) (PendingBatch, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -435,7 +508,9 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 		_ = tx.Rollback()
 	}()
 
-	var out PendingBatch
+	out := PendingBatch{
+		RowIDs: make(map[string][]int64),
+	}
 	if signer != nil {
 		ok, err := verifySealTx(ctx, tx, deviceID, signer.PublicKeySPKI())
 		if err != nil {
@@ -447,11 +522,24 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 		}
 	}
 
-	rows, err := tx.QueryContext(
-		ctx,
-		`SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? ORDER BY id ASC`,
-		deviceID,
-	)
+	var rows *sql.Rows
+	if heldFilter == nil {
+		rows, err = tx.QueryContext(
+			ctx,
+			`SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? ORDER BY id ASC`,
+			deviceID,
+		)
+	} else {
+		heldInt := 0
+		if *heldFilter {
+			heldInt = 1
+		}
+		rows, err = tx.QueryContext(
+			ctx,
+			`SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? AND held = ? ORDER BY id ASC`,
+			deviceID, heldInt,
+		)
+	}
 	if err != nil {
 		return PendingBatch{}, 0, fmt.Errorf("query pending rows: %w", err)
 	}
@@ -470,6 +558,8 @@ func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.
 		if rowID > maxRowID {
 			maxRowID = rowID
 		}
+		out.AllRowIDs = append(out.AllRowIDs, rowID)
+		out.RowIDs[kind] = append(out.RowIDs[kind], rowID)
 		switch kind {
 		case "app":
 			var v wire.AppSession
@@ -544,6 +634,273 @@ func (s *Store) AckPendingUpTo(ctx context.Context, deviceID string, maxRowID in
 		}
 	}
 	return tx.Commit()
+}
+
+// AckRowIDs deletes specific synced or rescued pending_rows IDs and reseals remaining rows.
+func (s *Store) AckRowIDs(ctx context.Context, deviceID string, rowIDs []int64, signer crypto.Signer) error {
+	if len(rowIDs) == 0 {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin ack row ids tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	if err := deleteRowIDsTx(ctx, tx, deviceID, rowIDs); err != nil {
+		return err
+	}
+	if signer != nil {
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// MarkRowsHeld marks non-alert pending rows as held for later retry, enforces bounded
+// retention on held rows, and reseals the database. Alerts stay pending so they are never hidden.
+func (s *Store) MarkRowsHeld(ctx context.Context, deviceID string, rowIDs []int64, nowMs int64, signer crypto.Signer) (int, error) {
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin mark held tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	const chunkSize = 200
+	for start := 0; start < len(rowIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(rowIDs) {
+			end = len(rowIDs)
+		}
+		chunk := rowIDs[start:end]
+		args := make([]any, 0, len(chunk)+2)
+		args = append(args, nowMs, deviceID)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		q := `UPDATE pending_rows
+			SET held = 1, held_at_ms = CASE WHEN held_at_ms = 0 THEN ? ELSE held_at_ms END
+			WHERE device_id = ? AND kind != 'alert' AND id IN (` + strings.Join(placeholders, ",") + `)`
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return 0, fmt.Errorf("mark rows held: %w", err)
+		}
+	}
+
+	pruned := 0
+	if nowMs > maxHeldAgeMs {
+		res, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM pending_rows WHERE device_id = ? AND held = 1 AND kind != 'alert' AND held_at_ms > 0 AND held_at_ms < ?`,
+			deviceID, nowMs-maxHeldAgeMs,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("prune expired held rows: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			pruned += int(n)
+		}
+	}
+	var heldCount int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM pending_rows WHERE device_id = ? AND held = 1 AND kind != 'alert'`,
+		deviceID,
+	).Scan(&heldCount); err != nil {
+		return 0, fmt.Errorf("count held rows: %w", err)
+	}
+	if heldCount > maxHeldRows {
+		excess := heldCount - maxHeldRows
+		res, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM pending_rows WHERE id IN (
+				SELECT id FROM pending_rows
+				WHERE device_id = ? AND held = 1 AND kind != 'alert'
+				ORDER BY id ASC
+				LIMIT ?
+			)`,
+			deviceID, excess,
+		)
+		if err != nil {
+			return 0, fmt.Errorf("prune excess held rows: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			pruned += int(n)
+		}
+	}
+
+	if signer != nil {
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return pruned, nil
+}
+
+// DropHeldTelemetry deletes held telemetry rows (preserving alert rows) and reseals.
+func (s *Store) DropHeldTelemetry(ctx context.Context, deviceID string, rowIDs []int64, signer crypto.Signer) (int, error) {
+	if len(rowIDs) == 0 {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin drop held tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	dropped := 0
+	const chunkSize = 200
+	for start := 0; start < len(rowIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(rowIDs) {
+			end = len(rowIDs)
+		}
+		chunk := rowIDs[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, deviceID)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		q := `DELETE FROM pending_rows WHERE device_id = ? AND held = 1 AND kind != 'alert' AND id IN (` + strings.Join(placeholders, ",") + `)`
+		res, err := tx.ExecContext(ctx, q, args...)
+		if err != nil {
+			return 0, fmt.Errorf("drop held rows: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			dropped += int(n)
+		}
+	}
+
+	if signer != nil {
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return dropped, nil
+}
+
+// DropOutOfWindowRows deletes non-alert rows in rowIDs whose end_ms falls below minInclusiveMs
+// (when > 0) or above maxInclusiveMs (when > 0), then reseals remaining rows.
+func (s *Store) DropOutOfWindowRows(
+	ctx context.Context,
+	deviceID string,
+	rowIDs []int64,
+	minInclusiveMs int64,
+	maxInclusiveMs int64,
+	signer crypto.Signer,
+) (int, error) {
+	if len(rowIDs) == 0 || (minInclusiveMs <= 0 && maxInclusiveMs <= 0) {
+		return 0, nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, fmt.Errorf("begin drop out-of-window tx: %w", err)
+	}
+	defer func() {
+		_ = tx.Rollback()
+	}()
+
+	var conds []string
+	var baseArgs []any
+	baseArgs = append(baseArgs, deviceID)
+	if minInclusiveMs > 0 {
+		conds = append(conds, "end_ms < ?")
+		baseArgs = append(baseArgs, minInclusiveMs)
+	}
+	if maxInclusiveMs > 0 {
+		conds = append(conds, "end_ms > ?")
+		baseArgs = append(baseArgs, maxInclusiveMs)
+	}
+	windowCond := "(" + strings.Join(conds, " OR ") + ")"
+
+	dropped := 0
+	const chunkSize = 200
+	for start := 0; start < len(rowIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(rowIDs) {
+			end = len(rowIDs)
+		}
+		chunk := rowIDs[start:end]
+		args := make([]any, 0, len(baseArgs)+len(chunk))
+		args = append(args, baseArgs...)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		q := `DELETE FROM pending_rows WHERE device_id = ? AND kind != 'alert' AND ` + windowCond + ` AND id IN (` + strings.Join(placeholders, ",") + `)`
+		res, err := tx.ExecContext(ctx, q, args...)
+		if err != nil {
+			return 0, fmt.Errorf("drop out-of-window rows: %w", err)
+		}
+		if n, err := res.RowsAffected(); err == nil {
+			dropped += int(n)
+		}
+	}
+
+	if dropped > 0 && signer != nil {
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return dropped, nil
+}
+
+func deleteRowIDsTx(ctx context.Context, tx *sql.Tx, deviceID string, rowIDs []int64) error {
+	const chunkSize = 200
+	for start := 0; start < len(rowIDs); start += chunkSize {
+		end := start + chunkSize
+		if end > len(rowIDs) {
+			end = len(rowIDs)
+		}
+		chunk := rowIDs[start:end]
+		args := make([]any, 0, len(chunk)+1)
+		args = append(args, deviceID)
+		placeholders := make([]string, len(chunk))
+		for i, id := range chunk {
+			placeholders[i] = "?"
+			args = append(args, id)
+		}
+		q := `DELETE FROM pending_rows WHERE device_id = ? AND id IN (` + strings.Join(placeholders, ",") + `)`
+		if _, err := tx.ExecContext(ctx, q, args...); err != nil {
+			return fmt.Errorf("delete synced rows: %w", err)
+		}
+	}
+	return nil
 }
 
 // QueryLocalActivity7d returns the privacy-scoped 7-day 15-minute activity view for deviceID.
@@ -687,7 +1044,7 @@ func insertPendingJSON(ctx context.Context, tx *sql.Tx, deviceID, kind, rowKey s
 func computePendingDigestTx(ctx context.Context, tx *sql.Tx, deviceID string, sealSeq int64) (string, error) {
 	rows, err := tx.QueryContext(
 		ctx,
-		`SELECT kind, row_key, payload_json FROM pending_rows WHERE device_id = ? ORDER BY kind ASC, row_key ASC`,
+		`SELECT kind, row_key, payload_json, held FROM pending_rows WHERE device_id = ? ORDER BY kind ASC, row_key ASC`,
 		deviceID,
 	)
 	if err != nil {
@@ -704,7 +1061,8 @@ func computePendingDigestTx(ctx context.Context, tx *sql.Tx, deviceID string, se
 	var buf []byte
 	for rows.Next() {
 		var kind, key, payload string
-		if err := rows.Scan(&kind, &key, &payload); err != nil {
+		var held int
+		if err := rows.Scan(&kind, &key, &payload, &held); err != nil {
 			return "", fmt.Errorf("scan row for seal: %w", err)
 		}
 		buf = buf[:0]
@@ -713,6 +1071,10 @@ func computePendingDigestTx(ctx context.Context, tx *sql.Tx, deviceID string, se
 		buf = append(buf, key...)
 		buf = append(buf, 0)
 		buf = append(buf, payload...)
+		if held != 0 {
+			buf = append(buf, 0)
+			buf = append(buf, "held=1"...)
+		}
 		buf = append(buf, '\n')
 		// hash.Hash.Write never returns an error.
 		_, _ = h.Write(buf)

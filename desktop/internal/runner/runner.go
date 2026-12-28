@@ -298,18 +298,177 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 		}
 	}
 
-	// 2. Load pending sealed rows and upload as one signed batch.
-	pending, maxRowID, err := c.store.LoadPending(ctx, user.DeviceID, signer)
+	// 2. Retry any held rows first (before new rows advance the server's last_reported_point_ms).
+	var (
+		heldRemains      bool
+		heldRemainingIDs []int64
+		heldRejectStatus int
+		heldErr          error
+	)
+	heldBatch, heldMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
 	if err != nil {
 		return err
 	}
-	if maxRowID == 0 && !pending.SealViolated {
+	if heldBatch.HasTelemetry() {
+		heldRes, uploadErr := c.uploadPendingBatch(ctx, user, heldBatch, heldMaxID, "held", signer)
+		if uploadErr == nil {
+			if heldRes.ReportIntervalMinutes > 0 {
+				c.applyServerReportInterval(ctx, user.DeviceID, heldRes.ReportIntervalMinutes)
+			}
+			if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, heldBatch.AllRowIDs, signer); ackErr != nil {
+				return ackErr
+			}
+		} else {
+			kind, statusCode := classifyReportError(uploadErr)
+			switch kind {
+			case rejectionTransient:
+				return uploadErr
+			case rejectionBackdated, rejectionFuture, rejectionOther409:
+				rescued, rescueErr := c.rescueTimestampConflict(
+					ctx, user, heldBatch, true, kind, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
+				)
+				if rescueErr != nil && !rescued {
+					// Keep going to try fresh rows so current telemetry is not blocked by permanently bad held rows.
+					heldErr = rescueErr
+				}
+			case rejectionHoldable:
+				remIDs, rescueErr := c.rescueBatchByCategory(ctx, user, heldBatch, signer)
+				if rescueErr != nil {
+					return rescueErr
+				}
+				if len(remIDs) > 0 {
+					heldRemains = true
+					heldRemainingIDs = remIDs
+					heldRejectStatus = statusCode
+					heldErr = uploadErr
+				}
+			}
+		}
+	}
+
+	// 3. Load fresh (non-held) rows and upload as one signed batch.
+	freshBatch, freshMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, false, signer)
+	if err != nil {
+		return err
+	}
+	if freshMaxID == 0 && !freshBatch.SealViolated {
+		if heldRemains {
+			return heldErr
+		}
 		return nil
 	}
 
+	freshRes, uploadErr := c.uploadPendingBatch(ctx, user, freshBatch, freshMaxID, "fresh", signer)
+	if uploadErr == nil {
+		if freshRes.ReportIntervalMinutes > 0 {
+			c.applyServerReportInterval(ctx, user.DeviceID, freshRes.ReportIntervalMinutes)
+		}
+		if err := c.ackRowIDsBestEffort(ctx, user.DeviceID, freshBatch.AllRowIDs, signer); err != nil {
+			return err
+		}
+		// Fresh rows succeeded, so the server's high-water mark has advanced past any remaining held rows.
+		if heldRemains && len(heldRemainingIDs) > 0 {
+			c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
+		}
+		return nil
+	}
+
+	kind, statusCode := classifyReportError(uploadErr)
+	switch kind {
+	case rejectionTransient:
+		return uploadErr
+	case rejectionBackdated, rejectionFuture, rejectionOther409:
+		rescued, rescueErr := c.rescueTimestampConflict(
+			ctx, user, freshBatch, false, kind, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
+		)
+		if rescued {
+			if heldRemains && len(heldRemainingIDs) > 0 {
+				c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
+			}
+			return nil
+		}
+		if rescueErr != nil {
+			return rescueErr
+		}
+		return uploadErr
+	case rejectionHoldable:
+		// New rows were also rejected: hold them instead of dropping existing held rows.
+		teleIDs := telemetryRowIDs(freshBatch)
+		if len(teleIDs) > 0 {
+			nowWall := c.sysClock.WallNowMs()
+			holdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+			pruned, holdErr := c.store.MarkRowsHeld(holdCtx, user.DeviceID, teleIDs, nowWall, signer)
+			cancel()
+			if holdErr != nil {
+				return fmt.Errorf("hold rejected batch (HTTP %d): %w", statusCode, holdErr)
+			}
+			if pruned > 0 {
+				_ = c.store.AppendTelemetry(
+					ctx, user.DeviceID, tracker.Snapshot{}, nil,
+					[]string{fmt.Sprintf("held_rows_expired_http_%d", statusCode)},
+					signer, nowWall,
+				)
+			}
+		}
+		return uploadErr
+	default:
+		return uploadErr
+	}
+}
+
+type rejectionKind int
+
+const (
+	rejectionTransient rejectionKind = iota
+	rejectionHoldable
+	rejectionBackdated
+	rejectionFuture
+	rejectionOther409
+)
+
+func classifyReportError(err error) (rejectionKind, int) {
+	var httpErr *syncclient.HTTPError
+	if !errors.As(err, &httpErr) {
+		return rejectionTransient, 0
+	}
+	code := httpErr.StatusCode
+	switch code {
+	case http.StatusBadRequest, http.StatusUnprocessableEntity:
+		return rejectionHoldable, code
+	case http.StatusConflict:
+		lower := strings.ToLower(httpErr.Body)
+		if strings.Contains(lower, "sequence") ||
+			strings.Contains(lower, "replay") ||
+			strings.Contains(lower, "clock drift") ||
+			strings.Contains(lower, "clock skew") ||
+			strings.Contains(lower, "sent_at_ms") {
+			return rejectionTransient, code
+		}
+		if strings.Contains(lower, "past data") ||
+			strings.Contains(lower, "older than") ||
+			strings.Contains(lower, "backdated") {
+			return rejectionBackdated, code
+		}
+		if strings.Contains(lower, "future") {
+			return rejectionFuture, code
+		}
+		return rejectionOther409, code
+	default:
+		return rejectionTransient, code
+	}
+}
+
+func (c *Coordinator) uploadPendingBatch(
+	ctx context.Context,
+	user config.MonitoredUser,
+	pending store.PendingBatch,
+	maxRowID int64,
+	tag string,
+	signer crypto.Signer,
+) (wire.ReportResponse, error) {
 	nowWall := c.sysClock.WallNowMs()
 	batch := wire.ReportBatch{
-		BatchID:         fmt.Sprintf("%s-%d-%d", user.DeviceID, nowWall, maxRowID),
+		BatchID:         fmt.Sprintf("%s-%s-%d-%d", user.DeviceID, tag, nowWall, maxRowID),
 		DeviceID:        user.DeviceID,
 		DeviceLabel:     user.DeviceLabel,
 		SentAtMs:        nowWall,
@@ -329,45 +488,202 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 	if batch.MediaSessions == nil {
 		batch.MediaSessions = []wire.MediaSession{}
 	}
-
 	repSeq, err := c.store.NextSeq(ctx, user.DeviceID)
 	if err != nil {
-		return err
+		return wire.ReportResponse{}, err
 	}
-	repResp, err := c.client.UploadReport(ctx, batch, repSeq, signer)
-	if err != nil {
-		var httpErr *syncclient.HTTPError
-		if errors.As(err, &httpErr) &&
-			(httpErr.StatusCode == http.StatusConflict ||
-				httpErr.StatusCode == http.StatusBadRequest ||
-				httpErr.StatusCode == http.StatusUnprocessableEntity) {
-			// Quarantine rejected batch rows so future reports never enter a retry loop.
-			if maxRowID > 0 {
-				ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-				ackErr := c.store.AckPendingUpTo(ackCtx, user.DeviceID, maxRowID, signer)
-				cancel()
-				if ackErr != nil {
-					return fmt.Errorf("quarantine rejected batch (HTTP %d): %w", httpErr.StatusCode, ackErr)
-				}
-			}
-			// Ignore store errors on this best-effort quarantine alert because err takes precedence.
-			_ = c.store.AppendTelemetry(
-				ctx, user.DeviceID, tracker.Snapshot{}, nil,
-				[]string{fmt.Sprintf("batch_quarantined_http_%d", httpErr.StatusCode)},
-				signer, nowWall,
-			)
-		}
-		return err
-	}
-	if repResp.ReportIntervalMinutes > 0 {
-		c.applyServerReportInterval(ctx, user.DeviceID, repResp.ReportIntervalMinutes)
-	}
-	if maxRowID == 0 {
+	return c.client.UploadReport(ctx, batch, repSeq, signer)
+}
+
+func (c *Coordinator) ackRowIDsBestEffort(ctx context.Context, deviceID string, rowIDs []int64, signer crypto.Signer) error {
+	if len(rowIDs) == 0 {
 		return nil
 	}
 	ackCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
 	defer cancel()
-	return c.store.AckPendingUpTo(ackCtx, user.DeviceID, maxRowID, signer)
+	return c.store.AckRowIDs(ackCtx, deviceID, rowIDs, signer)
+}
+
+func telemetryRowIDs(b store.PendingBatch) []int64 {
+	var out []int64
+	for _, kind := range []string{"app", "pip", "media", "hotspot", "heartbeat"} {
+		out = append(out, b.RowIDs[kind]...)
+	}
+	return out
+}
+
+func (c *Coordinator) dropHeldAndRecordAlert(ctx context.Context, deviceID string, rowIDs []int64, statusCode int, signer crypto.Signer) {
+	dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	dropped, dropErr := c.store.DropHeldTelemetry(dropCtx, deviceID, rowIDs, signer)
+	cancel()
+	if dropErr == nil && dropped > 0 {
+		_ = c.store.AppendTelemetry(
+			ctx, deviceID, tracker.Snapshot{}, nil,
+			[]string{fmt.Sprintf("batch_quarantined_http_%d", statusCode)},
+			signer, c.sysClock.WallNowMs(),
+		)
+	}
+}
+
+// rescueBatchByCategory uploads each non-empty telemetry category separately so one bad
+// category (for example pip or hotspot) does not prevent valid screen/app sessions from landing.
+// It returns any remaining unaccepted telemetry row IDs.
+func (c *Coordinator) rescueBatchByCategory(
+	ctx context.Context,
+	user config.MonitoredUser,
+	held store.PendingBatch,
+	signer crypto.Signer,
+) ([]int64, error) {
+	type categorySlice struct {
+		name   string
+		batch  store.PendingBatch
+		rowIDs []int64
+	}
+	var slices []categorySlice
+	if len(held.AppSessions) > 0 {
+		slices = append(slices, categorySlice{
+			name:   "app",
+			batch:  store.PendingBatch{AppSessions: held.AppSessions},
+			rowIDs: held.RowIDs["app"],
+		})
+	}
+	if len(held.Heartbeats) > 0 {
+		slices = append(slices, categorySlice{
+			name:   "heartbeat",
+			batch:  store.PendingBatch{Heartbeats: held.Heartbeats},
+			rowIDs: held.RowIDs["heartbeat"],
+		})
+	}
+	if len(held.MediaSessions) > 0 {
+		slices = append(slices, categorySlice{
+			name:   "media",
+			batch:  store.PendingBatch{MediaSessions: held.MediaSessions},
+			rowIDs: held.RowIDs["media"],
+		})
+	}
+	if len(held.PipSessions) > 0 {
+		slices = append(slices, categorySlice{
+			name:   "pip",
+			batch:  store.PendingBatch{PipSessions: held.PipSessions},
+			rowIDs: held.RowIDs["pip"],
+		})
+	}
+	if len(held.HotspotSessions) > 0 {
+		slices = append(slices, categorySlice{
+			name:   "hotspot",
+			batch:  store.PendingBatch{HotspotSessions: held.HotspotSessions},
+			rowIDs: held.RowIDs["hotspot"],
+		})
+	}
+	// If only one category was present, the full-batch upload already tested it.
+	if len(slices) <= 1 {
+		return telemetryRowIDs(held), nil
+	}
+
+	var remaining []int64
+	for _, sl := range slices {
+		maxID := int64(0)
+		for _, id := range sl.rowIDs {
+			if id > maxID {
+				maxID = id
+			}
+		}
+		resp, err := c.uploadPendingBatch(ctx, user, sl.batch, maxID, "rescue-"+sl.name, signer)
+		if err == nil {
+			if resp.ReportIntervalMinutes > 0 {
+				c.applyServerReportInterval(ctx, user.DeviceID, resp.ReportIntervalMinutes)
+			}
+			if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, sl.rowIDs, signer); ackErr != nil {
+				return nil, ackErr
+			}
+			continue
+		}
+		kind, _ := classifyReportError(err)
+		if kind == rejectionTransient {
+			return nil, err
+		}
+		remaining = append(remaining, sl.rowIDs...)
+	}
+	return remaining, nil
+}
+
+// rescueTimestampConflict drops only out-of-window telemetry rows (preserving alerts) and retries
+// remaining valid rows once. If no rows can be rescued, it drops the rejected telemetry rows.
+func (c *Coordinator) rescueTimestampConflict(
+	ctx context.Context,
+	user config.MonitoredUser,
+	batch store.PendingBatch,
+	held bool,
+	kind rejectionKind,
+	lastReportedPointMs int64,
+	serverTimeMs int64,
+	signer crypto.Signer,
+) (bool, error) {
+	teleIDs := telemetryRowIDs(batch)
+	var minMs, maxMs int64
+	switch kind {
+	case rejectionBackdated:
+		minMs = lastReportedPointMs
+	case rejectionFuture:
+		if serverTimeMs > 0 {
+			maxMs = serverTimeMs + clock.DefaultThresholdMs
+		}
+	}
+
+	nowWall := c.sysClock.WallNowMs()
+	if minMs > 0 || maxMs > 0 {
+		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+		dropped, err := c.store.DropOutOfWindowRows(dropCtx, user.DeviceID, teleIDs, minMs, maxMs, signer)
+		cancel()
+		if err != nil {
+			return false, fmt.Errorf("filter out-of-window rows (HTTP 409): %w", err)
+		}
+		if dropped > 0 {
+			_ = c.store.AppendTelemetry(
+				ctx, user.DeviceID, tracker.Snapshot{}, nil,
+				[]string{"batch_quarantined_http_409"},
+				signer, nowWall,
+			)
+			// Reload remaining in-window rows and retry once.
+			reloaded, maxID, loadErr := c.store.LoadPendingByHeld(ctx, user.DeviceID, held, signer)
+			if loadErr != nil {
+				return false, loadErr
+			}
+			if reloaded.HasTelemetry() {
+				resp, retryErr := c.uploadPendingBatch(ctx, user, reloaded, maxID, "rescue-409", signer)
+				if retryErr == nil {
+					if resp.ReportIntervalMinutes > 0 {
+						c.applyServerReportInterval(ctx, user.DeviceID, resp.ReportIntervalMinutes)
+					}
+					if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, reloaded.AllRowIDs, signer); ackErr != nil {
+						return false, ackErr
+					}
+					return true, nil
+				}
+				retryKind, _ := classifyReportError(retryErr)
+				if retryKind == rejectionTransient {
+					return false, retryErr
+				}
+				teleIDs = telemetryRowIDs(reloaded)
+			} else {
+				return true, nil
+			}
+		}
+	}
+
+	// Could not isolate by timestamp window (for example cursor unknown); quarantine rejected telemetry rows
+	// while preserving any security alerts.
+	if len(teleIDs) > 0 {
+		if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, teleIDs, signer); ackErr != nil {
+			return false, fmt.Errorf("quarantine rejected batch (HTTP 409): %w", ackErr)
+		}
+		_ = c.store.AppendTelemetry(
+			ctx, user.DeviceID, tracker.Snapshot{}, nil,
+			[]string{"batch_quarantined_http_409"},
+			signer, nowWall,
+		)
+	}
+	return false, nil
 }
 
 // HandleLifecycleTransition closes open user intervals, writes a clean lifecycle heartbeat

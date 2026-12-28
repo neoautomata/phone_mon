@@ -110,6 +110,7 @@ type PingResponse struct {
 	PairedVerified        bool   `json:"paired_verified"`
 	ClockDriftDetected    bool   `json:"clock_drift_detected"`
 	UnlockPublicKeySPKI64 string `json:"unlock_public_key_spki_b64,omitempty"`
+	LastReportedPointMs   int64  `json:"last_reported_point_ms,omitempty"`
 	ReportIntervalMinutes int    `json:"report_interval_minutes,omitempty"`
 }
 

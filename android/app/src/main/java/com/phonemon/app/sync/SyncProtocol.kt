@@ -15,11 +15,27 @@ enum class SyncOutcomeKind {
 }
 
 /**
+ * Classifies rejected /report responses for hold, timestamp-filter, or transient retry.
+ */
+enum class ReportRejectionKind {
+    TRANSIENT,
+    HOLDABLE,
+    BACKDATED,
+    FUTURE,
+    OTHER_409
+}
+
+/**
  * Provides pure protocol helpers for server ack parsing, bounded reads, and retry classification.
  */
 object SyncProtocol {
     const val MAX_RESPONSE_BYTES = 4096
     const val MAX_STATUS_CHARS = 256
+
+    data class PingCursor(
+        val serverTimeMs: Long = 0L,
+        val lastReportedPointMs: Long = 0L
+    )
 
     data class AckResult(
         val accepted: Boolean,
@@ -91,25 +107,52 @@ object SyncProtocol {
     }
 
     /**
+     * Classifies a non-2xx /report response into transient, holdable (400/422), or row-level 409 conflict.
+     */
+    fun classifyReportRejection(httpCode: Int, body: String): ReportRejectionKind {
+        return when (httpCode) {
+            400, 422 -> ReportRejectionKind.HOLDABLE
+            409 -> {
+                val lower = body.lowercase()
+                when {
+                    lower.contains("sequence") ||
+                        lower.contains("replay") ||
+                        lower.contains("clock drift") ||
+                        lower.contains("clock skew") ||
+                        lower.contains("sent_at_ms") -> ReportRejectionKind.TRANSIENT
+                    lower.contains("past data") ||
+                        lower.contains("older than") ||
+                        lower.contains("backdated") -> ReportRejectionKind.BACKDATED
+                    lower.contains("future") -> ReportRejectionKind.FUTURE
+                    else -> ReportRejectionKind.OTHER_409
+                }
+            }
+            else -> ReportRejectionKind.TRANSIENT
+        }
+    }
+
+    /**
      * Reports whether a rejected /report response indicates bad batch rows that can be quarantined.
      * Excludes request-level 409 conflicts such as sequence replays or clock drift.
      */
     fun isQuarantinableReportRejection(httpCode: Int, body: String): Boolean {
-        if (httpCode != 400 && httpCode != 409 && httpCode != 422) {
-            return false
+        return classifyReportRejection(httpCode, body) != ReportRejectionKind.TRANSIENT
+    }
+
+    /**
+     * Extracts server_time_ms and last_reported_point_ms from a GET /ingest/v1/ping JSON body.
+     */
+    fun parsePingCursor(body: String): PingCursor {
+        val trimmed = body.trim()
+        if (trimmed.isEmpty()) return PingCursor()
+        return try {
+            val json = JSONObject(trimmed)
+            val serverTime = json.optLong("server_time_ms", 0L).coerceAtLeast(0L)
+            val cursor = json.optLong("last_reported_point_ms", 0L).coerceAtLeast(0L)
+            PingCursor(serverTimeMs = serverTime, lastReportedPointMs = cursor)
+        } catch (_: JSONException) {
+            PingCursor()
         }
-        if (httpCode == 409) {
-            val lower = body.lowercase()
-            if (lower.contains("sequence") ||
-                lower.contains("replay") ||
-                lower.contains("clock drift") ||
-                lower.contains("clock skew") ||
-                lower.contains("sent_at_ms")
-            ) {
-                return false
-            }
-        }
-        return true
     }
 
     fun truncateStatus(message: String, maxChars: Int = MAX_STATUS_CHARS): String {

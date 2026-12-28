@@ -2,12 +2,20 @@ package httpapi_test
 
 import (
 	"bytes"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"testing"
 	"time"
 
+	"phone_mon/server/internal/deviceauth"
 	"phone_mon/server/internal/httpapi"
 	"phone_mon/server/internal/model"
 )
@@ -108,5 +116,126 @@ func TestIngestReportAcceptsFullDesktopWindowsBatch(t *testing.T) {
 	h.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("expected 200 OK for full Windows batch, got %d: %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestPingReturnsLastReportedPointMsAfterReport(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1_760_000_600_000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  true,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	const deviceID = "win-cursor-test"
+	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatalf("generate key: %v", err)
+	}
+	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+	if err != nil {
+		t.Fatalf("marshal SPKI: %v", err)
+	}
+	signB64 := func(payload []byte) string {
+		digest := sha256.Sum256(payload)
+		sig, err := ecdsa.SignASN1(rand.Reader, priv, digest[:])
+		if err != nil {
+			t.Fatalf("sign: %v", err)
+		}
+		return base64.StdEncoding.EncodeToString(sig)
+	}
+
+	// Start pairing and pair device.
+	startReq := httptest.NewRequest(http.MethodPost, "/api/v1/pairing/start", bytes.NewReader([]byte(`{}`)))
+	startReq.Header.Set("Content-Type", "application/json")
+	startRec := httptest.NewRecorder()
+	h.ServeHTTP(startRec, startReq)
+	if startRec.Code != http.StatusOK {
+		t.Fatalf("start pairing: %d %s", startRec.Code, startRec.Body.String())
+	}
+	var tokResp struct {
+		PairingToken string `json:"pairing_token"`
+	}
+	if err := json.Unmarshal(startRec.Body.Bytes(), &tokResp); err != nil {
+		t.Fatalf("decode token: %v", err)
+	}
+
+	pairCanonical := deviceauth.CanonicalPairPayload(deviceID, deviceauth.HashToken(tokResp.PairingToken), nowMs, deviceauth.SHA256Hex(spki))
+	pairBody, _ := json.Marshal(model.PairRequest{
+		PairingToken:     tokResp.PairingToken,
+		DeviceID:         deviceID,
+		DeviceLabel:      "Cursor PC",
+		PublicKeySPKIB64: base64.StdEncoding.EncodeToString(spki),
+		TimestampMs:      nowMs,
+		SignatureB64:     signB64(pairCanonical),
+		Platform:         "windows",
+		DeviceClass:      "desktop",
+	})
+	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
+	pairReq.Header.Set("Content-Type", "application/json")
+	pairReq.Header.Set("X-Client-Cert-CN", deviceID)
+	pairRec := httptest.NewRecorder()
+	h.ServeHTTP(pairRec, pairReq)
+	if pairRec.Code != http.StatusOK {
+		t.Fatalf("pair failed: %d %s", pairRec.Code, pairRec.Body.String())
+	}
+
+	// Upload a signed report with newest timestamp = nowMs - 10_000.
+	wantCursor := nowMs - 10_000
+	batch := model.ReportBatch{
+		BatchID:     "cursor-batch-1",
+		DeviceID:    deviceID,
+		DeviceLabel: "Cursor PC",
+		SentAtMs:    nowMs,
+		AppSessions: []model.AppSession{{
+			ID:          "app-1",
+			PackageName: "win.chrome.exe",
+			AppLabel:    "Chrome",
+			StartMs:     nowMs - 60_000,
+			EndMs:       wantCursor,
+			Category:    "foreground",
+		}},
+	}
+	raw, err := json.Marshal(batch)
+	if err != nil {
+		t.Fatalf("json.Marshal: %v", err)
+	}
+	repReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+	repReq.Header.Set("Content-Type", "application/json")
+	repReq.Header.Set("X-Client-Cert-CN", deviceID)
+	repReq.Header.Set("X-PhoneMon-Device-Id", deviceID)
+	repReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	repReq.Header.Set("X-PhoneMon-Seq", "1")
+	repReq.Header.Set("X-PhoneMon-Signature", signB64(deviceauth.CanonicalRequestPayload("POST", "/ingest/v1/report", deviceID, nowMs, 1, deviceauth.SHA256Hex(raw))))
+	repRec := httptest.NewRecorder()
+	h.ServeHTTP(repRec, repReq)
+	if repRec.Code != http.StatusOK {
+		t.Fatalf("report failed: %d %s", repRec.Code, repRec.Body.String())
+	}
+
+	// Signed ping must return last_reported_point_ms == wantCursor.
+	pingReq := httptest.NewRequest(http.MethodGet, "/ingest/v1/ping?device_id="+deviceID, nil)
+	pingReq.Header.Set("X-Client-Cert-CN", deviceID)
+	pingReq.Header.Set("X-PhoneMon-Device-Id", deviceID)
+	pingReq.Header.Set("X-PhoneMon-Timestamp", strconv.FormatInt(nowMs, 10))
+	pingReq.Header.Set("X-PhoneMon-Seq", "2")
+	pingReq.Header.Set("X-PhoneMon-Signature", signB64(deviceauth.CanonicalRequestPayload("GET", "/ingest/v1/ping", deviceID, nowMs, 2, deviceauth.SHA256Hex(nil))))
+	pingRec := httptest.NewRecorder()
+	h.ServeHTTP(pingRec, pingReq)
+	if pingRec.Code != http.StatusOK {
+		t.Fatalf("ping failed: %d %s", pingRec.Code, pingRec.Body.String())
+	}
+	var pingBody struct {
+		LastReportedPointMs int64 `json:"last_reported_point_ms"`
+	}
+	if err := json.Unmarshal(pingRec.Body.Bytes(), &pingBody); err != nil {
+		t.Fatalf("decode ping: %v", err)
+	}
+	if pingBody.LastReportedPointMs != wantCursor {
+		t.Fatalf("ping last_reported_point_ms = %d, want %d", pingBody.LastReportedPointMs, wantCursor)
 	}
 }

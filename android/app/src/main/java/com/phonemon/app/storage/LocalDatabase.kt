@@ -296,11 +296,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
-    fun getPendingAppSessions(limit: Int = 2000): List<AppSessionRecord> {
+    fun getPendingAppSessions(limit: Int = 2000, syncedState: Int = SYNCED_PENDING): List<AppSessionRecord> {
         val out = mutableListOf<AppSessionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced = 0 ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
-            arrayOf(limit.toString())
+            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced = ? ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
+            arrayOf(syncedState.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 out.add(
@@ -319,11 +319,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
-    fun getPendingPipSessions(limit: Int = 1000): List<PipSessionRecord> {
+    fun getPendingPipSessions(limit: Int = 1000, syncedState: Int = SYNCED_PENDING): List<PipSessionRecord> {
         val out = mutableListOf<PipSessionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced = 0 ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
-            arrayOf(limit.toString())
+            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced = ? ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
+            arrayOf(syncedState.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 out.add(
@@ -344,11 +344,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
-    fun getPendingMediaSessions(limit: Int = 1000): List<MediaSessionRecord> {
+    fun getPendingMediaSessions(limit: Int = 1000, syncedState: Int = SYNCED_PENDING): List<MediaSessionRecord> {
         val out = mutableListOf<MediaSessionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced = 0 ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
-            arrayOf(limit.toString())
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced = ? ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
+            arrayOf(syncedState.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 out.add(
@@ -403,7 +403,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
-    fun getPendingHeartbeats(limit: Int = 500): List<HeartbeatRecord> {
+    fun getPendingHeartbeats(limit: Int = 500, syncedState: Int = SYNCED_PENDING): List<HeartbeatRecord> {
         val out = mutableListOf<HeartbeatRecord>()
         readableDatabase.rawQuery(
             """
@@ -411,11 +411,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                    accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
                    device_model, report_interval_minutes, source, os_version
             FROM heartbeats
-            WHERE synced = 0
+            WHERE synced = ?
             ORDER BY timestamp_ms ASC
             LIMIT ?
             """.trimIndent(),
-            arrayOf(limit.toString())
+            arrayOf(syncedState.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 out.add(
@@ -468,11 +468,11 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     @Synchronized
-    fun getPendingHotspotSessions(limit: Int = 500): List<HotspotSessionRecord> {
+    fun getPendingHotspotSessions(limit: Int = 500, syncedState: Int = SYNCED_PENDING): List<HotspotSessionRecord> {
         val out = mutableListOf<HotspotSessionRecord>()
         readableDatabase.rawQuery(
-            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced = 0 ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
-            arrayOf(limit.toString())
+            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced = ? ORDER BY end_ms ASC, start_ms ASC LIMIT ?",
+            arrayOf(syncedState.toString(), limit.toString())
         ).use { c ->
             while (c.moveToNext()) {
                 out.add(
@@ -523,6 +523,46 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         if (seal != null) {
             recordSealAfterCommit(seal)
         }
+    }
+
+    @Synchronized
+    fun markHeldAndPrune(
+        appIds: List<String>,
+        pipIds: List<String>,
+        mediaIds: List<String>,
+        heartbeatTimestamps: List<Long> = emptyList(),
+        hotspotIds: List<String> = emptyList(),
+        retainAfterMs: Long
+    ): Int {
+        val db = writableDatabase
+        ensureVerifiedBeforeMutationLocked(db)
+        var seal: SealCommit? = null
+        var pruned = 0
+        db.beginTransaction()
+        try {
+            markTableSyncedState(db, "app_sessions", appIds, SYNCED_HELD)
+            markTableSyncedState(db, "pip_sessions", pipIds, SYNCED_HELD)
+            markTableSyncedState(db, "media_sessions", mediaIds, SYNCED_HELD)
+            markTableSyncedState(db, "hotspot_sessions", hotspotIds, SYNCED_HELD)
+            markHeartbeatsSyncedState(db, heartbeatTimestamps, SYNCED_HELD)
+
+            // Bound held rows by retention window and row cap so a persistent protocol mismatch cannot fill disk.
+            val args = arrayOf(retainAfterMs.toString())
+            for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions")) {
+                pruned += db.delete(table, "synced = 2 AND end_ms < ?", args)
+                pruned += pruneExcessHeldTable(db, table)
+            }
+            pruned += db.delete("heartbeats", "synced = 2 AND timestamp_ms < ?", args)
+            pruned += pruneExcessHeldHeartbeats(db)
+            seal = sealDatabaseLocked(db)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+        if (seal != null) {
+            recordSealAfterCommit(seal)
+        }
+        return pruned
     }
 
     @Synchronized
@@ -631,7 +671,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     fun pendingCount(): Int {
         var total = 0
         for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions", "heartbeats")) {
-            readableDatabase.rawQuery("SELECT COUNT(*) FROM $table WHERE synced = 0", null).use { c ->
+            readableDatabase.rawQuery("SELECT COUNT(*) FROM $table WHERE synced IN (0, 2)", null).use { c ->
                 if (c.moveToFirst()) total += c.getInt(0)
             }
         }
@@ -639,8 +679,12 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     private fun markHeartbeatsSynced(db: SQLiteDatabase, timestamps: List<Long>) {
+        markHeartbeatsSyncedState(db, timestamps, SYNCED_DONE)
+    }
+
+    private fun markHeartbeatsSyncedState(db: SQLiteDatabase, timestamps: List<Long>, state: Int) {
         if (timestamps.isEmpty()) return
-        val cv = ContentValues().apply { put("synced", 1) }
+        val cv = ContentValues().apply { put("synced", state) }
         for (chunk in timestamps.chunked(UPDATE_CHUNK_SIZE)) {
             val placeholders = chunk.joinToString(",") { "?" }
             db.update("heartbeats", cv, "timestamp_ms IN ($placeholders)", chunk.map { it.toString() }.toTypedArray())
@@ -672,12 +716,58 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     private fun markTableSynced(db: SQLiteDatabase, table: String, ids: List<String>) {
+        markTableSyncedState(db, table, ids, SYNCED_DONE)
+    }
+
+    private fun markTableSyncedState(db: SQLiteDatabase, table: String, ids: List<String>, state: Int) {
         if (ids.isEmpty()) return
-        val cv = ContentValues().apply { put("synced", 1) }
+        val cv = ContentValues().apply { put("synced", state) }
         for (chunk in ids.chunked(UPDATE_CHUNK_SIZE)) {
             val placeholders = chunk.joinToString(",") { "?" }
             db.update(table, cv, "id IN ($placeholders)", chunk.toTypedArray())
         }
+    }
+
+    private fun pruneExcessHeldTable(db: SQLiteDatabase, table: String): Int {
+        val count = db.rawQuery("SELECT COUNT(*) FROM $table WHERE synced = 2", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val excess = count - MAX_HELD_ROWS_PER_TABLE
+        if (excess <= 0) return 0
+        db.execSQL(
+            """
+            DELETE FROM $table
+            WHERE id IN (
+                SELECT id FROM $table
+                WHERE synced = 2
+                ORDER BY end_ms ASC
+                LIMIT ?
+            )
+            """.trimIndent(),
+            arrayOf(excess)
+        )
+        return excess
+    }
+
+    private fun pruneExcessHeldHeartbeats(db: SQLiteDatabase): Int {
+        val count = db.rawQuery("SELECT COUNT(*) FROM heartbeats WHERE synced = 2", null).use { c ->
+            if (c.moveToFirst()) c.getInt(0) else 0
+        }
+        val excess = count - MAX_HELD_ROWS_PER_TABLE
+        if (excess <= 0) return 0
+        db.execSQL(
+            """
+            DELETE FROM heartbeats
+            WHERE timestamp_ms IN (
+                SELECT timestamp_ms FROM heartbeats
+                WHERE synced = 2
+                ORDER BY timestamp_ms ASC
+                LIMIT ?
+            )
+            """.trimIndent(),
+            arrayOf(excess)
+        )
+        return excess
     }
 
     private fun pruneExcessUnsynced(db: SQLiteDatabase, table: String) {
@@ -1032,6 +1122,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
         val media = queryUnsyncedMediaLocked(db)
         val hotspots = queryUnsyncedHotspotsLocked(db)
         val heartbeats = queryUnsyncedHeartbeatsLocked(db)
+        val heldKeys = queryHeldRowKeysLocked(db)
         return DatabaseIntegrity.computeStateDigest(
             seq = seq,
             apps = apps,
@@ -1040,14 +1131,32 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             hotspots = hotspots,
             heartbeats = heartbeats,
             includeMediaMetadata = includeMediaMetadata,
-            includeHeartbeatOsVersion = includeHeartbeatOsVersion
+            includeHeartbeatOsVersion = includeHeartbeatOsVersion,
+            heldRowKeys = heldKeys
         )
+    }
+
+    private fun queryHeldRowKeysLocked(db: SQLiteDatabase): List<String> {
+        val out = mutableListOf<String>()
+        for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions")) {
+            db.rawQuery("SELECT id FROM $table WHERE synced = 2 ORDER BY id ASC", null).use { c ->
+                while (c.moveToNext()) {
+                    out.add("$table:${c.getString(0)}")
+                }
+            }
+        }
+        db.rawQuery("SELECT timestamp_ms FROM heartbeats WHERE synced = 2 ORDER BY timestamp_ms ASC", null).use { c ->
+            while (c.moveToNext()) {
+                out.add("heartbeats:${c.getLong(0)}")
+            }
+        }
+        return out
     }
 
     private fun queryUnsyncedAppsLocked(db: SQLiteDatabase): List<AppSessionRecord> {
         val out = mutableListOf<AppSessionRecord>()
         db.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced = 0 ORDER BY id ASC",
+            "SELECT id, package_name, app_label, start_ms, end_ms, category FROM app_sessions WHERE synced IN (0, 2) ORDER BY id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -1069,7 +1178,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun queryUnsyncedPipsLocked(db: SQLiteDatabase): List<PipSessionRecord> {
         val out = mutableListOf<PipSessionRecord>()
         db.rawQuery(
-            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced = 0 ORDER BY id ASC",
+            "SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source FROM pip_sessions WHERE synced IN (0, 2) ORDER BY id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -1093,7 +1202,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun queryUnsyncedMediaLocked(db: SQLiteDatabase): List<MediaSessionRecord> {
         val out = mutableListOf<MediaSessionRecord>()
         db.rawQuery(
-            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced = 0 ORDER BY id ASC",
+            "SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist FROM media_sessions WHERE synced IN (0, 2) ORDER BY id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -1118,7 +1227,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     private fun queryUnsyncedHotspotsLocked(db: SQLiteDatabase): List<HotspotSessionRecord> {
         val out = mutableListOf<HotspotSessionRecord>()
         db.rawQuery(
-            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced = 0 ORDER BY id ASC",
+            "SELECT id, start_ms, end_ms, source FROM hotspot_sessions WHERE synced IN (0, 2) ORDER BY id ASC",
             null
         ).use { c ->
             while (c.moveToNext()) {
@@ -1143,7 +1252,7 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
                    accessibility_enabled, battery_opt_ignored, app_version, android_sdk,
                    device_model, report_interval_minutes, source, os_version
             FROM heartbeats
-            WHERE synced = 0
+            WHERE synced IN (0, 2)
             ORDER BY timestamp_ms ASC
             """.trimIndent(),
             null
@@ -1170,11 +1279,16 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
     }
 
     companion object {
+        const val SYNCED_PENDING = 0
+        const val SYNCED_DONE = 1
+        const val SYNCED_HELD = 2
+
         private const val TAG = "LocalDatabase"
         private const val DB_NAME = "phonemon_local.db"
         private const val DB_VERSION = 7
         private const val UPDATE_CHUNK_SIZE = 500
         private const val MAX_UNSYNCED_ROWS_PER_TABLE = 20_000
+        private const val MAX_HELD_ROWS_PER_TABLE = 5_000
         private const val KEYSTORE_VERIFY_ALERT =
             "PhoneMon could not verify local database seal with device keystore."
     }

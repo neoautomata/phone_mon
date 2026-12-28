@@ -87,6 +87,26 @@ class DatabaseIntegrityTest {
             publicKey = otherKp.public
         )
         assertTrue(wrongKey is DatabaseIntegrity.IntegrityResult.Tampered)
+
+        // Flipping a row to held (synced=2) without resealing -> digest changes -> Tampered.
+        val heldDigest = DatabaseIntegrity.computeStateDigest(
+            seq = seq,
+            apps = apps,
+            pips = pips,
+            media = media,
+            hotspots = hotspots,
+            heartbeats = heartbeats,
+            heldRowKeys = listOf("app_sessions:a1")
+        )
+        val heldTampered = DatabaseIntegrity.verifySeal(
+            sealedSeq = seq,
+            expectedMinSeq = 5L,
+            sealedDigestHex = digest,
+            actualDigestHex = heldDigest,
+            signatureDer = sig,
+            publicKey = kp.public
+        )
+        assertTrue(heldTampered is DatabaseIntegrity.IntegrityResult.Tampered)
     }
 
     @Test
