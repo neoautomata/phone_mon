@@ -1,0 +1,60 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>PhoneMon Status</title>
+  <link rel="stylesheet" href="/app.css">
+</head>
+<body>
+  <main class="wrap">
+    <header class="head">
+      <div>
+        <h1>PhoneMon</h1>
+        <p class="sub" id="deviceSubtitle">Loading...</p>
+      </div>
+      <span class="pill" id="healthPill">--</span>
+    </header>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Status</h2>
+        <span class="muted" id="versionLabel"></span>
+      </div>
+      <div class="grid">
+        <div class="stat">
+          <div class="label">Last Sync</div>
+          <div class="val" id="lastSyncVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Sync State</div>
+          <div class="val" id="syncStateVal">--</div>
+        </div>
+        <div class="stat">
+          <div class="label">Report Interval</div>
+          <div class="val" id="intervalVal">--</div>
+        </div>
+      </div>
+      <div class="actions">
+        <button type="button" id="syncBtn" class="btn primary">Sync Now</button>
+        <button type="button" id="updateBtn" class="btn">Check for Updates</button>
+        <button type="button" id="refreshBtn" class="btn">Refresh</button>
+      </div>
+      <div class="feedback" id="feedbackBox" hidden></div>
+    </section>
+
+    <section class="card">
+      <div class="card-head">
+        <h2>Last 7 Days Activity</h2>
+        <div class="badges">
+          <span class="badge">Today: <strong id="todayTotal">--</strong></span>
+          <span class="badge">7-day: <strong id="weekTotal">--</strong></span>
+        </div>
+      </div>
+      <div class="bars" id="dailyBars"></div>
+      <div class="table-wrap" id="appsTable"></div>
+    </section>
+  </main>
+  <script src="/app.js"></script>
+</body>
+</html>

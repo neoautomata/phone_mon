@@ -5,6 +5,7 @@
 package ipc
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
@@ -17,6 +18,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 )
 
@@ -69,6 +71,12 @@ type ActivityProvider func(ctx context.Context, sidStr string) (store.LocalActiv
 // It authenticates each caller using ImpersonateNamedPipeClient and OpenThreadToken so standard
 // users can read only their own activity.
 func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
+	return ServeControlPipe(ctx, provider, nil)
+}
+
+// ServeControlPipe listens on ActivityPipeName and serves both legacy 7-day activity queries
+// ("GET\n") and JSON control requests ({"action":...}\n) authenticated by caller SID.
+func ServeControlPipe(ctx context.Context, provider ActivityProvider, controlHandler localui.ControlHandler) error {
 	// Grant SYSTEM full control and Authenticated Users read/write so monitored users can connect.
 	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GRGW;;;AU)")
 	if err != nil {
@@ -128,7 +136,7 @@ func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 				p.close()
 				<-sem
 			}()
-			handlePipeClient(ctx, p.h, provider)
+			handlePipeClient(ctx, p.h, provider, controlHandler)
 		}(ph)
 	}
 	return nil
@@ -234,15 +242,42 @@ func writePipeWithTimeout(ctx context.Context, h windows.Handle, data []byte, ti
 	return err
 }
 
-func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider ActivityProvider) {
+func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider ActivityProvider, controlHandler localui.ControlHandler) {
 	// Win32 requires reading at least one byte from the pipe before calling ImpersonateNamedPipeClient.
-	var reqBuf [16]byte
+	var reqBuf [4096]byte
 	nRead, err := readPipeWithTimeout(ctx, hPipe, reqBuf[:], pipeIOTimeout)
 	if err != nil || nRead == 0 {
 		return
 	}
 	sidStr, err := impersonatedClientSID(hPipe)
 	if err != nil || sidStr == "" {
+		return
+	}
+
+	trimmed := bytes.TrimSpace(reqBuf[:nRead])
+	if controlHandler != nil && bytes.HasPrefix(trimmed, []byte("{")) {
+		var req localui.ControlRequest
+		if err := json.Unmarshal(trimmed, &req); err != nil {
+			resp := localui.ControlResponse{Error: "invalid request"}
+			if raw, mErr := json.Marshal(resp); mErr == nil {
+				_ = writePipeWithTimeout(ctx, hPipe, append(raw, '\n'), pipeIOTimeout)
+			}
+			return
+		}
+		clientCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		defer cancel()
+		resp := controlHandler(clientCtx, sidStr, req)
+		raw, err := json.Marshal(resp)
+		if err != nil {
+			return
+		}
+		raw = append(raw, '\n')
+		// Ignore write error if the client disconnected before reading the response.
+		_ = writePipeWithTimeout(ctx, hPipe, raw, pipeIOTimeout)
+		return
+	}
+
+	if provider == nil {
 		return
 	}
 	clientCtx, cancel := context.WithTimeout(ctx, pipeIOTimeout)
@@ -314,4 +349,51 @@ func QueryActivity() (store.LocalActivitySummary, error) {
 		return store.LocalActivitySummary{}, fmt.Errorf("decode activity response: %w", err)
 	}
 	return summary, nil
+}
+
+// ControlClient sends authenticated local UI control commands over the Windows Named Pipe.
+type ControlClient struct {
+	PipeName string
+}
+
+// Do sends req to PhoneMonService and decodes the authenticated ControlResponse.
+func (c ControlClient) Do(ctx context.Context, req localui.ControlRequest) (localui.ControlResponse, error) {
+	if err := ctx.Err(); err != nil {
+		return localui.ControlResponse{}, err
+	}
+	name := c.PipeName
+	if name == "" {
+		name = ActivityPipeName
+	}
+	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	if err != nil {
+		return localui.ControlResponse{}, fmt.Errorf("connect to %s: %w", name, err)
+	}
+	done := make(chan struct{})
+	go func() {
+		select {
+		case <-ctx.Done():
+			_ = f.Close()
+		case <-done:
+		}
+	}()
+	defer func() {
+		close(done)
+		// Ignore close error after reading or failing to read the pipe response.
+		_ = f.Close()
+	}()
+
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return localui.ControlResponse{}, fmt.Errorf("encode control request: %w", err)
+	}
+	payload = append(payload, '\n')
+	if _, err := f.Write(payload); err != nil {
+		return localui.ControlResponse{}, fmt.Errorf("write control request: %w", err)
+	}
+	var resp localui.ControlResponse
+	if err := json.NewDecoder(f).Decode(&resp); err != nil {
+		return localui.ControlResponse{}, fmt.Errorf("decode control response: %w", err)
+	}
+	return resp, nil
 }

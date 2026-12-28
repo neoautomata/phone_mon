@@ -96,6 +96,8 @@ type Coordinator struct {
 	mu                sync.Mutex
 	deviceMu          map[string]*sync.Mutex
 	deviceIntervals   map[string]int
+	lastSyncMs        map[string]int64
+	lastSyncOK        map[string]bool
 	onIntervalChanged func(deviceID string, minutes int)
 }
 
@@ -128,7 +130,23 @@ func New(
 		signers:         signers,
 		deviceMu:        make(map[string]*sync.Mutex),
 		deviceIntervals: intervals,
+		lastSyncMs:      make(map[string]int64),
+		lastSyncOK:      make(map[string]bool),
 	}
+}
+
+// LastSyncStatus returns the coarse last sync timestamp and success boolean for deviceID.
+func (c *Coordinator) LastSyncStatus(deviceID string) (int64, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.lastSyncMs[deviceID], c.lastSyncOK[deviceID]
+}
+
+func (c *Coordinator) recordSyncStatus(deviceID string, ok bool) {
+	c.mu.Lock()
+	c.lastSyncMs[deviceID] = c.sysClock.WallNowMs()
+	c.lastSyncOK[deviceID] = ok
+	c.mu.Unlock()
 }
 
 // SetIntervalChangedHook registers an optional callback invoked when the server updates a device's report interval.
@@ -260,7 +278,9 @@ func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) e
 	devMu := c.deviceLock(user.DeviceID)
 	devMu.Lock()
 	defer devMu.Unlock()
-	return c.syncUserLocked(ctx, user)
+	err := c.syncUserLocked(ctx, user)
+	c.recordSyncStatus(user.DeviceID, err == nil)
+	return err
 }
 
 func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredUser) error {

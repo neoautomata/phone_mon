@@ -14,7 +14,7 @@ const (
 	KWinScriptID       = "phonemon"
 )
 
-//go:embed assets/gnome/* assets/kwin/metadata.json assets/kwin/contents/code/main.js assets/kwin/kwinrc-kiosk.ini assets/systemd/phonemon-agentd.service
+//go:embed assets/gnome/* assets/kwin/metadata.json assets/kwin/contents/code/main.js assets/kwin/kwinrc-kiosk.ini assets/systemd/phonemon-agentd.service assets/autostart/phonemon-tray.desktop
 var assetsFS embed.FS
 
 // InstallAll writes the GNOME extension, dconf locks, KWin script, Kiosk config, and systemd unit
@@ -66,6 +66,11 @@ func InstallAll(rootDir string) error {
 		{
 			src:  "assets/systemd/phonemon-agentd.service",
 			dst:  filepath.Join(rootDir, "etc/systemd/system/phonemon-agentd.service"),
+			mode: 0o644,
+		},
+		{
+			src:  "assets/autostart/phonemon-tray.desktop",
+			dst:  filepath.Join(rootDir, "etc/xdg/autostart/phonemon-tray.desktop"),
 			mode: 0o644,
 		},
 	}

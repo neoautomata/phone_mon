@@ -21,6 +21,7 @@ import (
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/runner"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
@@ -160,9 +161,22 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		}
 	}
 
-	// Serve read-only 7-day activity summaries over a SID-authenticated Named Pipe.
+	var lastReportMu sync.Mutex
+	lastReportAt := make(map[string]time.Time, len(cfg.MonitoredUsers))
+	nowStart := time.Now()
+	for _, u := range cfg.MonitoredUsers {
+		lastReportAt[u.DeviceID] = nowStart
+	}
+	markReportedNow := func(deviceID string) {
+		lastReportMu.Lock()
+		lastReportAt[deviceID] = time.Now()
+		lastReportMu.Unlock()
+	}
+
+	// Serve read-only 7-day activity summaries and local UI control commands over a SID-authenticated Named Pipe.
+	actionLimiter := localui.NewActionLimiter(nil)
 	goTracked(func() {
-		if pipeErr := ipc.ServeActivityPipe(ctx, func(qCtx context.Context, sidStr string) (store.LocalActivitySummary, bool, error) {
+		if pipeErr := ipc.ServeControlPipe(ctx, func(qCtx context.Context, sidStr string) (store.LocalActivitySummary, bool, error) {
 			u, ok := cfg.FindByAccountID(sidStr)
 			if !ok {
 				return store.LocalActivitySummary{}, false, nil
@@ -172,6 +186,105 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				return store.LocalActivitySummary{}, false, err
 			}
 			return sum, true, nil
+		}, func(qCtx context.Context, sidStr string, req localui.ControlRequest) localui.ControlResponse {
+			u, ok := cfg.FindByAccountID(sidStr)
+			if !ok {
+				return localui.ControlResponse{Monitored: false}
+			}
+			switch req.Action {
+			case localui.ActionStatus:
+				h := healthForUser(u.AccountID)
+				lastMs, lastOK := coord.LastSyncStatus(u.DeviceID)
+				return localui.ControlResponse{
+					Monitored: true,
+					Status: &localui.StatusSnapshot{
+						DeviceLabel:           u.DeviceLabel,
+						AppVersion:            version.String(),
+						ReportIntervalMinutes: coord.EffectiveReportInterval(u.DeviceID),
+						Healthy:               h.WindowTrackerOK && h.MediaHelperOK,
+						LastSyncMs:            lastMs,
+						LastSyncOK:            lastOK,
+						AutoUpdateEnabled:     !cfg.AutoUpdateDisabled,
+					},
+				}
+			case localui.ActionActivity:
+				sum, err := st.QueryLocalActivity7d(qCtx, u.DeviceID, clk.WallNowMs())
+				if err != nil {
+					return localui.ControlResponse{Monitored: true, Error: "Could not read recent activity."}
+				}
+				return localui.ControlResponse{Monitored: true, Activity: &sum}
+			case localui.ActionSyncNow:
+				allowed, retryAfter := actionLimiter.Allow("sync:"+u.DeviceID, localui.SyncNowCooldown)
+				if !allowed {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action: &localui.ActionResult{
+							OK:      false,
+							Message: fmt.Sprintf("Wait %ds before syncing again.", int(retryAfter.Seconds())+1),
+						},
+					}
+				}
+				alerts := sup.DrainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(qCtx, u, "manual", healthForUser(u.AccountID), alerts); err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Could not record current session."},
+					}
+				}
+				markReportedNow(u.DeviceID)
+				if err := coord.SyncUser(qCtx, u); err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Sync failed. The service will retry automatically."},
+					}
+				}
+				return localui.ControlResponse{
+					Monitored: true,
+					Action:    &localui.ActionResult{OK: true, Message: "Sync complete."},
+				}
+			case localui.ActionTriggerUpdate:
+				if cfg.AutoUpdateDisabled {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Automatic updates are disabled on this device."},
+					}
+				}
+				allowed, retryAfter := actionLimiter.Allow("update:"+u.DeviceID, localui.TriggerUpdateCooldown)
+				if !allowed {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action: &localui.ActionResult{
+							OK:      false,
+							Message: fmt.Sprintf("Wait %ds before checking for updates again.", int(retryAfter.Seconds())+1),
+						},
+					}
+				}
+				updated, newVer, err := checkAndApplyWinUpdate(qCtx, cfg, st, client, signers)
+				if err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Update check failed. Try again later."},
+					}
+				}
+				if !updated {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("PhoneMon is up to date (%s).", version.String())},
+					}
+				}
+				time.AfterFunc(500*time.Millisecond, func() {
+					select {
+					case updateRestartCh <- newVer:
+					default:
+					}
+				})
+				return localui.ControlResponse{
+					Monitored: true,
+					Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("Installed update %s. Restarting service.", newVer)},
+				}
+			default:
+				return localui.ControlResponse{Monitored: true, Error: "Unknown action."}
+			}
 		}); pipeErr != nil && ctx.Err() == nil {
 			log.Printf("PhoneMonService activity pipe failed: %v", pipeErr)
 		}
@@ -186,18 +299,6 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		monitoredBySID[u.AccountID] = u
 		syncInFlight[u.DeviceID] = &atomic.Bool{}
 		syncPending[u.DeviceID] = &atomic.Bool{}
-	}
-
-	var lastReportMu sync.Mutex
-	lastReportAt := make(map[string]time.Time, len(cfg.MonitoredUsers))
-	nowStart := time.Now()
-	for _, u := range cfg.MonitoredUsers {
-		lastReportAt[u.DeviceID] = nowStart
-	}
-	markReportedNow := func(deviceID string) {
-		lastReportMu.Lock()
-		lastReportAt[deviceID] = time.Now()
-		lastReportMu.Unlock()
 	}
 
 	intervalWakeCh := make(chan struct{}, 1)
@@ -575,6 +676,49 @@ func Run(cfgPath string) error {
 	return svc.Run(ServiceName, &Handler{CfgPath: cfgPath})
 }
 
+func checkAndApplyWinUpdate(
+	ctx context.Context,
+	cfg config.Config,
+	st *store.Store,
+	client *syncclient.Client,
+	signers map[string]crypto.Signer,
+) (bool, string, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, "", fmt.Errorf("resolve executable: %w", err)
+	}
+	installDir := filepath.Dir(exePath)
+
+	var auth updater.Auth
+	if len(cfg.MonitoredUsers) > 0 {
+		devID := cfg.MonitoredUsers[0].DeviceID
+		if signer := signers[devID]; signer != nil {
+			auth = updater.Auth{
+				DeviceID: devID,
+				Signer:   signer,
+				NextSeq:  st.NextSeq,
+			}
+		}
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+	if err != nil {
+		return false, "", err
+	}
+	if !available {
+		return false, "", nil
+	}
+
+	log.Printf("PhoneMonService auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+	if err := updater.Apply(checkCtx, client, manifest, installDir, auth, true); err != nil {
+		return false, "", err
+	}
+	return true, manifest.Version, nil
+}
+
 func runWinAutoUpdateLoop(
 	ctx context.Context,
 	cfg config.Config,
@@ -584,44 +728,16 @@ func runWinAutoUpdateLoop(
 	restartCh chan<- string,
 ) {
 	check := func() bool {
-		exePath, err := os.Executable()
+		updated, newVer, err := checkAndApplyWinUpdate(ctx, cfg, st, client, signers)
 		if err != nil {
-			log.Printf("PhoneMonService auto-update: resolve executable: %v", err)
+			log.Printf("PhoneMonService auto-update failed: %v", err)
 			return false
 		}
-		installDir := filepath.Dir(exePath)
-
-		var auth updater.Auth
-		if len(cfg.MonitoredUsers) > 0 {
-			devID := cfg.MonitoredUsers[0].DeviceID
-			if signer := signers[devID]; signer != nil {
-				auth = updater.Auth{
-					DeviceID: devID,
-					Signer:   signer,
-					NextSeq:  st.NextSeq,
-				}
-			}
-		}
-
-		checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-
-		manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
-		if err != nil {
-			log.Printf("PhoneMonService auto-update check failed: %v", err)
-			return false
-		}
-		if !available {
-			return false
-		}
-
-		log.Printf("PhoneMonService auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
-		if err := updater.Apply(checkCtx, client, manifest, installDir, auth, true); err != nil {
-			log.Printf("PhoneMonService auto-update apply failed: %v", err)
+		if !updated {
 			return false
 		}
 		select {
-		case restartCh <- manifest.Version:
+		case restartCh <- newVer:
 		default:
 		}
 		return true

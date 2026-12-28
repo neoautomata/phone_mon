@@ -14,17 +14,21 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/crypto"
 	"phone_mon/desktop/internal/linux/bridges"
 	"phone_mon/desktop/internal/linux/daemon"
+	"phone_mon/desktop/internal/linux/ipc"
 	"phone_mon/desktop/internal/linux/tpm"
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/updater"
@@ -62,6 +66,10 @@ func main() {
 		err = runInstallBridges(args)
 	case "status":
 		err = runStatus(args)
+	case "ui":
+		err = runUI(args)
+	case "tray":
+		err = runTray(args)
 	case "update":
 		err = runUpdate(args)
 	case "version", "-version", "--version":
@@ -85,7 +93,7 @@ func main() {
 }
 
 func printUsage() {
-	writeStderr("Usage: phonemonctl <pair|install-bridges|status|update|version> [flags]\n")
+	writeStderr("Usage: phonemonctl <pair|install-bridges|status|ui|tray|update|version> [flags]\n")
 }
 
 func runPair(args []string) error {
@@ -329,6 +337,34 @@ func runStatus(args []string) error {
 		fmt.Printf("  %-28s %d min\n", app.AppLabel, app.DurationMs/60000)
 	}
 	return nil
+}
+
+func runUI(args []string) error {
+	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
+	sockPath := fs.String("socket", daemon.ControlSockPath, "Path to PhoneMon control Unix socket")
+	if err := fs.Parse(args); err != nil {
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "ui accepts no positional arguments"}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return localui.RunUI(ctx, ipc.ControlClient{SocketPath: *sockPath})
+}
+
+func runTray(args []string) error {
+	fs := flag.NewFlagSet("tray", flag.ContinueOnError)
+	sockPath := fs.String("socket", daemon.ControlSockPath, "Path to PhoneMon control Unix socket")
+	if err := fs.Parse(args); err != nil {
+		return usageError{msg: err.Error()}
+	}
+	if fs.NArg() > 0 {
+		return usageError{msg: "tray accepts no positional arguments"}
+	}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	return localui.RunTray(ctx, ipc.ControlClient{SocketPath: *sockPath})
 }
 
 func runUpdate(args []string) error {

@@ -1,0 +1,8 @@
+[Desktop Entry]
+Type=Application
+Name=PhoneMon Status
+Comment=Show PhoneMon monitoring status and 7-day activity in the system tray
+Exec=/usr/local/bin/phonemonctl tray
+Terminal=false
+X-GNOME-Autostart-enabled=true
+NoDisplay=true

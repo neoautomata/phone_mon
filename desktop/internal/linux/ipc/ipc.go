@@ -6,6 +6,7 @@
 package ipc
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,6 +19,7 @@ import (
 
 	"golang.org/x/sys/unix"
 
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 )
 
@@ -151,4 +153,114 @@ func peerUID(conn net.Conn) (uint32, error) {
 		return 0, credErr
 	}
 	return cred.Uid, nil
+}
+
+// ServeControlSocket serves SO_PEERCRED-authenticated local UI control commands over a Unix socket.
+func ServeControlSocket(ctx context.Context, sockPath string, handler localui.ControlHandler) error {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
+		return fmt.Errorf("create control socket dir: %w", err)
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return fmt.Errorf("listen control socket: %w", err)
+	}
+	if err := os.Chmod(sockPath, 0o666); err != nil {
+		_ = ln.Close()
+		return fmt.Errorf("chmod control socket: %w", err)
+	}
+	return ServeControlListener(ctx, ln, handler)
+}
+
+// ServeControlListener accepts Unix socket connections on ln and dispatches local UI control requests.
+func ServeControlListener(ctx context.Context, ln net.Listener, handler localui.ControlHandler) error {
+	go func() {
+		<-ctx.Done()
+		_ = ln.Close()
+	}()
+
+	sem := make(chan struct{}, maxConcurrentActivityConns)
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			if ctx.Err() != nil {
+				return nil
+			}
+			timer := time.NewTimer(100 * time.Millisecond)
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				return nil
+			case <-timer.C:
+			}
+			continue
+		}
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			_ = conn.Close()
+			return nil
+		}
+		go func(c net.Conn) {
+			defer func() { <-sem }()
+			handleControlConn(ctx, c, handler)
+		}(conn)
+	}
+}
+
+func handleControlConn(ctx context.Context, conn net.Conn, handler localui.ControlHandler) {
+	defer func() {
+		_ = conn.Close()
+	}()
+	if err := conn.SetDeadline(time.Now().Add(35 * time.Second)); err != nil {
+		return
+	}
+	uid, err := peerUID(conn)
+	if err != nil {
+		return
+	}
+	scanner := bufio.NewScanner(conn)
+	scanner.Buffer(make([]byte, 0, 1024), 4096)
+	if !scanner.Scan() {
+		return
+	}
+	var req localui.ControlRequest
+	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		_ = json.NewEncoder(conn).Encode(localui.ControlResponse{Error: "invalid control request"})
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+	resp := handler(reqCtx, strconv.FormatUint(uint64(uid), 10), req)
+	_ = json.NewEncoder(conn).Encode(resp)
+}
+
+// ControlClient implements localui.Client over a Linux Unix domain socket.
+type ControlClient struct {
+	SocketPath string
+}
+
+// Do sends one control request to phonemon-agentd and returns the authenticated response.
+func (c ControlClient) Do(ctx context.Context, req localui.ControlRequest) (localui.ControlResponse, error) {
+	var d net.Dialer
+	conn, err := d.DialContext(ctx, "unix", c.SocketPath)
+	if err != nil {
+		return localui.ControlResponse{}, err
+	}
+	defer func() {
+		_ = conn.Close()
+	}()
+	if deadline, ok := ctx.Deadline(); ok {
+		_ = conn.SetDeadline(deadline)
+	} else {
+		_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
+	}
+	if err := json.NewEncoder(conn).Encode(req); err != nil {
+		return localui.ControlResponse{}, err
+	}
+	var resp localui.ControlResponse
+	if err := json.NewDecoder(conn).Decode(&resp); err != nil {
+		return localui.ControlResponse{}, err
+	}
+	return resp, nil
 }

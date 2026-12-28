@@ -167,6 +167,7 @@ func (s *sessionSupervisor) StartSession(parent context.Context, sessionID uint3
 
 	go s.superviseLoop(ctx, sessionID, accountID, deviceID)
 	go s.superviseMediaLoop(ctx, sessionID, accountID, deviceID)
+	go s.superviseTrayLoop(ctx, sessionID, accountID, deviceID)
 }
 
 func (s *sessionSupervisor) StopSession(sessionID uint32) {
@@ -774,5 +775,141 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		// Terminate the helper process after wait timeout.
 		_ = windows.TerminateProcess(pi.Process, 1)
 	}
+	return nil
+}
+
+func (s *sessionSupervisor) superviseTrayLoop(ctx context.Context, sessionID uint32, accountID, deviceID string) {
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+		if err := s.runTrayOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+			var mismatch *sessionSIDMismatchError
+			if errors.As(err, &mismatch) {
+				return
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(15 * time.Second):
+		}
+	}
+}
+
+func (s *sessionSupervisor) runTrayOnce(ctx context.Context, sessionID uint32, accountID, _ string) error {
+	exePath, err := os.Executable()
+	if err != nil {
+		return fmt.Errorf("resolve executable: %w", err)
+	}
+
+	var userToken windows.Token
+	if err := windows.WTSQueryUserToken(sessionID, &userToken); err != nil {
+		return fmt.Errorf("WTSQueryUserToken session %d: %w", sessionID, err)
+	}
+	defer func() {
+		// Ignore user token close error after tray startup.
+		_ = userToken.Close()
+	}()
+
+	tu, err := userToken.GetTokenUser()
+	if err != nil {
+		return fmt.Errorf("read user token SID for session %d: %w", sessionID, err)
+	}
+	if err := verifySessionSID(sessionID, accountID, tu.User.Sid.String()); err != nil {
+		return err
+	}
+
+	var primaryToken windows.Token
+	if err := windows.DuplicateTokenEx(
+		userToken,
+		windows.MAXIMUM_ALLOWED,
+		nil,
+		windows.SecurityIdentification,
+		windows.TokenPrimary,
+		&primaryToken,
+	); err != nil {
+		return fmt.Errorf("duplicate user token: %w", err)
+	}
+	defer func() {
+		// Ignore primary token close error after tray startup.
+		_ = primaryToken.Close()
+	}()
+
+	exePtr, err := windows.UTF16PtrFromString(exePath)
+	if err != nil {
+		return err
+	}
+	cmdLinePtr, err := windows.UTF16PtrFromString(fmt.Sprintf(`"%s" tray`, exePath))
+	if err != nil {
+		return err
+	}
+	desktopPtr, err := windows.UTF16PtrFromString(`winsta0\default`)
+	if err != nil {
+		return err
+	}
+
+	var si windows.StartupInfo
+	si.Cb = uint32(unsafe.Sizeof(si))
+	si.Desktop = desktopPtr
+
+	var pi windows.ProcessInformation
+	if err := windows.CreateProcessAsUser(
+		primaryToken,
+		exePtr,
+		cmdLinePtr,
+		nil,
+		nil,
+		false,
+		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED,
+		nil,
+		nil,
+		&si,
+		&pi,
+	); err != nil {
+		return fmt.Errorf("CreateProcessAsUser tray session %d: %w", sessionID, err)
+	}
+
+	job, jobErr := createKillOnCloseJob()
+	if jobErr == nil {
+		if assignErr := windows.AssignProcessToJobObject(job, pi.Process); assignErr != nil {
+			_ = windows.CloseHandle(job)
+			job = 0
+		}
+	}
+
+	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		_ = windows.CloseHandle(pi.Thread)
+		if job != 0 {
+			_ = windows.TerminateJobObject(job, 1)
+			_ = windows.CloseHandle(job)
+		}
+		_ = windows.TerminateProcess(pi.Process, 1)
+		_ = windows.CloseHandle(pi.Process)
+		return fmt.Errorf("resume tray thread session %d: %w", sessionID, resumeErr)
+	}
+	_ = windows.CloseHandle(pi.Thread)
+
+	doneCh := make(chan struct{})
+	cancelDone := make(chan struct{})
+	go func() {
+		defer close(cancelDone)
+		select {
+		case <-ctx.Done():
+			if job != 0 {
+				_ = windows.TerminateJobObject(job, 0)
+			}
+			_ = windows.TerminateProcess(pi.Process, 0)
+		case <-doneCh:
+		}
+	}()
+
+	_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
+	close(doneCh)
+	<-cancelDone
+	if job != 0 {
+		_ = windows.CloseHandle(job)
+	}
+	_ = windows.CloseHandle(pi.Process)
 	return nil
 }

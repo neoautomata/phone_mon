@@ -10,13 +10,16 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/signal"
 	"os/user"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"time"
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/crypto"
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
 	"phone_mon/desktop/internal/updater"
@@ -102,6 +105,32 @@ func main() {
 				os.Exit(2)
 			}
 			if err := runStatus(); err != nil {
+				writeStderr("Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "ui":
+			if len(os.Args) > 2 {
+				writeStderr("Error: ui accepts no arguments.\n")
+				os.Exit(2)
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			err := localui.RunUI(ctx, ipc.ControlClient{})
+			stop()
+			if err != nil {
+				writeStderr("Error: %v\n", err)
+				os.Exit(1)
+			}
+			return
+		case "tray":
+			if len(os.Args) > 2 {
+				writeStderr("Error: tray accepts no arguments.\n")
+				os.Exit(2)
+			}
+			ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+			err := localui.RunTray(ctx, ipc.ControlClient{})
+			stop()
+			if err != nil {
 				writeStderr("Error: %v\n", err)
 				os.Exit(1)
 			}

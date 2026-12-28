@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 )
 
@@ -103,5 +104,53 @@ func TestServeActivitySocketCreatesSocketAndServesUnmonitored(t *testing.T) {
 	cancel()
 	if err := <-errCh; err != nil {
 		t.Fatalf("ServeActivitySocket returned error: %v", err)
+	}
+}
+
+func TestServeControlListenerRoundTrip(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "control.sock")
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		t.Fatalf("listen unix: %v", err)
+	}
+	myUID := strconv.Itoa(os.Getuid())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeControlListener(ctx, ln, func(_ context.Context, uidStr string, req localui.ControlRequest) localui.ControlResponse {
+			if uidStr != myUID {
+				return localui.ControlResponse{Monitored: false}
+			}
+			if req.Action == localui.ActionStatus {
+				return localui.ControlResponse{
+					Monitored: true,
+					Status: &localui.StatusSnapshot{
+						DeviceLabel:           "Linux Test",
+						AppVersion:            "1.0.0",
+						ReportIntervalMinutes: 15,
+						Healthy:               true,
+						AutoUpdateEnabled:     true,
+					},
+				}
+			}
+			return localui.ControlResponse{Monitored: true, Error: "unknown"}
+		})
+	}()
+
+	cli := ControlClient{SocketPath: sockPath}
+	resp, err := cli.Do(ctx, localui.ControlRequest{Action: localui.ActionStatus})
+	if err != nil {
+		t.Fatalf("ControlClient.Do: %v", err)
+	}
+	if !resp.Monitored || resp.Status == nil || resp.Status.DeviceLabel != "Linux Test" {
+		t.Fatalf("unexpected control response: %+v", resp)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeControlListener returned error: %v", err)
 	}
 }

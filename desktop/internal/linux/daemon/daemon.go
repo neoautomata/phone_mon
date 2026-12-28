@@ -32,6 +32,7 @@ import (
 	"phone_mon/desktop/internal/linux/procmeta"
 	"phone_mon/desktop/internal/linux/sysclock"
 	"phone_mon/desktop/internal/linux/tpm"
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/runner"
 	"phone_mon/desktop/internal/store"
 	"phone_mon/desktop/internal/syncclient"
@@ -42,6 +43,7 @@ import (
 
 const (
 	ActivitySockPath = "/run/phonemon/activity.sock"
+	ControlSockPath  = "/run/phonemon/control.sock"
 	helperReadyWait  = 7 * time.Second
 	helperReadyPoll  = 100 * time.Millisecond
 )
@@ -206,6 +208,109 @@ func Run(ctx context.Context, cfgPath string) error {
 		lastReportAt[deviceID] = time.Now()
 		lastReportMu.Unlock()
 	}
+
+	// 1b. Start the SO_PEERCRED-authenticated local UI control socket.
+	actionLimiter := localui.NewActionLimiter(nil)
+	go func() {
+		if err := ipc.ServeControlSocket(runCtx, ControlSockPath, func(c context.Context, uidStr string, req localui.ControlRequest) localui.ControlResponse {
+			u, ok := cfg.FindByAccountID(uidStr)
+			if !ok {
+				return localui.ControlResponse{Monitored: false}
+			}
+			switch req.Action {
+			case localui.ActionStatus:
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				lastMs, lastOK := coord.LastSyncStatus(u.DeviceID)
+				return localui.ControlResponse{
+					Monitored: true,
+					Status: &localui.StatusSnapshot{
+						DeviceLabel:           u.DeviceLabel,
+						AppVersion:            version.String(),
+						ReportIntervalMinutes: coord.EffectiveReportInterval(u.DeviceID),
+						Healthy:               h.WindowTrackerOK && h.MediaHelperOK,
+						LastSyncMs:            lastMs,
+						LastSyncOK:            lastOK,
+						AutoUpdateEnabled:     !cfg.AutoUpdateDisabled,
+					},
+				}
+			case localui.ActionActivity:
+				sum, err := st.QueryLocalActivity7d(c, u.DeviceID, clk.WallNowMs())
+				if err != nil {
+					return localui.ControlResponse{Monitored: true, Error: "Could not read recent activity."}
+				}
+				return localui.ControlResponse{Monitored: true, Activity: &sum}
+			case localui.ActionSyncNow:
+				allowed, retryAfter := actionLimiter.Allow("sync:"+u.DeviceID, localui.SyncNowCooldown)
+				if !allowed {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action: &localui.ActionResult{
+							OK:      false,
+							Message: fmt.Sprintf("Wait %ds before syncing again.", int(retryAfter.Seconds())+1),
+						},
+					}
+				}
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				alerts := drainAlerts(u.DeviceID)
+				if err := coord.FlushAndRecord(c, u, "manual", h, alerts); err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Could not record current session."},
+					}
+				}
+				markReportedNow(u.DeviceID)
+				if err := coord.SyncUser(c, u); err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Sync failed. The service will retry automatically."},
+					}
+				}
+				return localui.ControlResponse{
+					Monitored: true,
+					Action:    &localui.ActionResult{OK: true, Message: "Sync complete."},
+				}
+			case localui.ActionTriggerUpdate:
+				if cfg.AutoUpdateDisabled {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Automatic updates are disabled on this device."},
+					}
+				}
+				allowed, retryAfter := actionLimiter.Allow("update:"+u.DeviceID, localui.TriggerUpdateCooldown)
+				if !allowed {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action: &localui.ActionResult{
+							OK:      false,
+							Message: fmt.Sprintf("Wait %ds before checking for updates again.", int(retryAfter.Seconds())+1),
+						},
+					}
+				}
+				updated, newVer, err := checkAndApplyLinuxUpdate(c, cfg, st, client, signers)
+				if err != nil {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: false, Message: "Update check failed. Try again later."},
+					}
+				}
+				if !updated {
+					return localui.ControlResponse{
+						Monitored: true,
+						Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("PhoneMon is up to date (%s).", version.String())},
+					}
+				}
+				time.AfterFunc(500*time.Millisecond, stop)
+				return localui.ControlResponse{
+					Monitored: true,
+					Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("Installed update %s. Restarting service.", newVer)},
+				}
+			default:
+				return localui.ControlResponse{Monitored: true, Error: "Unknown action."}
+			}
+		}); err != nil && runCtx.Err() == nil {
+			log.Printf("control socket stopped: %v", err)
+		}
+	}()
 
 	intervalWakeCh := make(chan struct{}, 1)
 	coord.SetIntervalChangedHook(func(deviceID string, minutes int) {
@@ -881,6 +986,61 @@ func readOSPrettyName() string {
 	return "Linux"
 }
 
+func checkAndApplyLinuxUpdate(
+	ctx context.Context,
+	cfg config.Config,
+	st *store.Store,
+	client *syncclient.Client,
+	signers map[string]crypto.Signer,
+) (bool, string, error) {
+	exePath, err := os.Executable()
+	if err != nil {
+		return false, "", fmt.Errorf("resolve executable: %w", err)
+	}
+	installDir := filepath.Dir(exePath)
+
+	var auth updater.Auth
+	if len(cfg.MonitoredUsers) > 0 {
+		devID := cfg.MonitoredUsers[0].DeviceID
+		if signer := signers[devID]; signer != nil {
+			auth = updater.Auth{
+				DeviceID: devID,
+				Signer:   signer,
+				NextSeq:  st.NextSeq,
+			}
+		}
+	}
+
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
+	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+	if err != nil {
+		return false, "", err
+	}
+	if !available {
+		return false, "", nil
+	}
+
+	log.Printf("auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+	if err := updater.Apply(checkCtx, client, manifest, installDir, auth, false); err != nil {
+		return false, "", err
+	}
+
+	ctlPath := filepath.Join(installDir, "phonemonctl")
+	if _, statErr := os.Stat(ctlPath); statErr == nil {
+		bridgeCtx, bridgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
+		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- ctlPath names the sibling phonemonctl binary in the root-owned install directory that updater.Apply verifies.
+		if out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput(); bridgeErr != nil {
+			log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
+		}
+		bridgeCancel()
+	}
+
+	log.Printf("auto-update: installed %s, stopping daemon for systemd restart", manifest.Version)
+	return true, manifest.Version, nil
+}
+
 func runAutoUpdateLoop(
 	ctx context.Context,
 	cancelDaemon context.CancelFunc,
@@ -890,54 +1050,14 @@ func runAutoUpdateLoop(
 	signers map[string]crypto.Signer,
 ) {
 	check := func() bool {
-		exePath, err := os.Executable()
+		updated, _, err := checkAndApplyLinuxUpdate(ctx, cfg, st, client, signers)
 		if err != nil {
-			log.Printf("auto-update: resolve executable: %v", err)
+			log.Printf("auto-update failed: %v", err)
 			return false
 		}
-		installDir := filepath.Dir(exePath)
-
-		var auth updater.Auth
-		if len(cfg.MonitoredUsers) > 0 {
-			devID := cfg.MonitoredUsers[0].DeviceID
-			if signer := signers[devID]; signer != nil {
-				auth = updater.Auth{
-					DeviceID: devID,
-					Signer:   signer,
-					NextSeq:  st.NextSeq,
-				}
-			}
-		}
-
-		checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-		defer cancel()
-
-		manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
-		if err != nil {
-			log.Printf("auto-update check failed: %v", err)
+		if !updated {
 			return false
 		}
-		if !available {
-			return false
-		}
-
-		log.Printf("auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
-		if err := updater.Apply(checkCtx, client, manifest, installDir, auth, false); err != nil {
-			log.Printf("auto-update apply failed: %v", err)
-			return false
-		}
-
-		ctlPath := filepath.Join(installDir, "phonemonctl")
-		if _, statErr := os.Stat(ctlPath); statErr == nil {
-			bridgeCtx, bridgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
-			// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- ctlPath names the sibling phonemonctl binary in the root-owned install directory that updater.Apply verifies.
-			if out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput(); bridgeErr != nil {
-				log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
-			}
-			bridgeCancel()
-		}
-
-		log.Printf("auto-update: installed %s, stopping daemon for systemd restart", manifest.Version)
 		cancelDaemon()
 		return true
 	}
