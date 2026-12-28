@@ -78,22 +78,27 @@
       <div class="card kpi-card">
         <h2>Screen Time</h2>
         <div class="metric" id="metricScreen">--</div>
+        <div class="kpi-breakdown" id="metricScreenSub" hidden></div>
       </div>
       <div class="card kpi-card">
         <h2>Foreground Apps</h2>
         <div class="metric" id="metricForeground">--</div>
+        <div class="kpi-breakdown" id="metricForegroundSub" hidden></div>
       </div>
       <div class="card kpi-card">
         <h2>Picture-in-Picture</h2>
         <div class="metric" id="metricPip">--</div>
+        <div class="kpi-breakdown" id="metricPipSub" hidden></div>
       </div>
       <div class="card kpi-card">
         <h2>Locked Media</h2>
         <div class="metric" id="metricLocked">--</div>
+        <div class="kpi-breakdown" id="metricLockedSub" hidden></div>
       </div>
       <div class="card kpi-card">
         <h2>Hotspot</h2>
         <div class="metric" id="metricHotspot">--</div>
+        <div class="kpi-breakdown" id="metricHotspotSub" hidden></div>
       </div>
       <div class="card kpi-card">
         <h2>Heartbeats / Check-ins</h2>
@@ -104,7 +109,13 @@
     <section class="card">
       <div class="section-head">
         <h2>Activity Timeline</h2>
-        <span class="section-hint">Hover or focus any block for details</span>
+        <div class="timeline-head-right">
+          <div class="segmented-toggle" id="timelineLayoutToggle" role="group" aria-label="Timeline layout" hidden>
+            <button type="button" id="timelineLayoutByDevice" class="seg-btn active" aria-pressed="true">By device</button>
+            <button type="button" id="timelineLayoutCombined" class="seg-btn" aria-pressed="false">Combined</button>
+          </div>
+          <span class="section-hint">Hover or focus any block for details</span>
+        </div>
       </div>
       <div class="legend">
         <span><span class="dot seg-screen"></span>Screen / Foreground</span>

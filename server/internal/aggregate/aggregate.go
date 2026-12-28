@@ -67,33 +67,136 @@ type LockedMediaTotal struct {
 	DurationMs  int64  `json:"duration_ms"`
 }
 
+// DeviceTimelineSummary holds per-device bucketed usage and totals for multi-device swimlanes.
+type DeviceTimelineSummary struct {
+	DeviceID            string             `json:"device_id"`
+	TotalScreenOnMs     int64              `json:"total_screen_on_ms"`
+	TotalForegroundMs   int64              `json:"total_foreground_ms"`
+	TotalPipMs          int64              `json:"total_pip_ms"`
+	TotalLockedMediaMs  int64              `json:"total_locked_media_ms"`
+	TotalHotspotMs      int64              `json:"total_hotspot_ms"`
+	TotalHeartbeats     int                `json:"total_heartbeats"`
+	TotalServerCheckins int                `json:"total_server_checkins"`
+	TotalMissedCheckins int                `json:"total_missed_checkins"`
+	TotalTamperEvents   int                `json:"total_tamper_events"`
+	Buckets             []Bucket           `json:"buckets"`
+	AppTotals           []AppTotal         `json:"app_totals"`
+	PipTotals           []PipPairTotal     `json:"pip_totals"`
+	LockedMediaTotals   []LockedMediaTotal `json:"locked_media_totals"`
+}
+
 // TimelineSummary contains bucketed usage data, health status, and totals for a time range.
 type TimelineSummary struct {
-	WindowStartMs       int64                  `json:"window_start_ms"`
-	WindowEndMs         int64                  `json:"window_end_ms"`
-	BucketMinutes       int                    `json:"bucket_minutes"`
-	TotalScreenOnMs     int64                  `json:"total_screen_on_ms"`
-	TotalForegroundMs   int64                  `json:"total_foreground_ms"`
-	TotalPipMs          int64                  `json:"total_pip_ms"`
-	TotalLockedMediaMs  int64                  `json:"total_locked_media_ms"`
-	TotalHotspotMs      int64                  `json:"total_hotspot_ms"`
-	TotalHeartbeats     int                    `json:"total_heartbeats"`
-	TotalServerCheckins int                    `json:"total_server_checkins"`
-	TotalMissedCheckins int                    `json:"total_missed_checkins"`
-	TotalTamperEvents   int                    `json:"total_tamper_events"`
-	AliveBuckets        int                    `json:"alive_buckets"`
-	DegradedBuckets     int                    `json:"degraded_buckets"`
-	InactiveBuckets     int                    `json:"inactive_buckets"`
-	MissingBuckets      int                    `json:"missing_buckets"`
-	Buckets             []Bucket               `json:"buckets"`
-	AppTotals           []AppTotal             `json:"app_totals"`
-	PipTotals           []PipPairTotal         `json:"pip_totals"`
-	LockedMediaTotals   []LockedMediaTotal     `json:"locked_media_totals"`
-	PipSessions         []model.PipSession     `json:"pip_sessions"`
-	LockedSessions      []model.MediaSession   `json:"locked_media_sessions"`
-	MediaSessions       []model.MediaSession   `json:"media_sessions"`
-	HotspotSessions     []model.HotspotSession `json:"hotspot_sessions"`
-	TamperEvents        []model.TamperEvent    `json:"tamper_events"`
+	WindowStartMs       int64                   `json:"window_start_ms"`
+	WindowEndMs         int64                   `json:"window_end_ms"`
+	BucketMinutes       int                     `json:"bucket_minutes"`
+	TotalScreenOnMs     int64                   `json:"total_screen_on_ms"`
+	TotalForegroundMs   int64                   `json:"total_foreground_ms"`
+	TotalPipMs          int64                   `json:"total_pip_ms"`
+	TotalLockedMediaMs  int64                   `json:"total_locked_media_ms"`
+	TotalHotspotMs      int64                   `json:"total_hotspot_ms"`
+	TotalHeartbeats     int                     `json:"total_heartbeats"`
+	TotalServerCheckins int                     `json:"total_server_checkins"`
+	TotalMissedCheckins int                     `json:"total_missed_checkins"`
+	TotalTamperEvents   int                     `json:"total_tamper_events"`
+	AliveBuckets        int                     `json:"alive_buckets"`
+	DegradedBuckets     int                     `json:"degraded_buckets"`
+	InactiveBuckets     int                     `json:"inactive_buckets"`
+	MissingBuckets      int                     `json:"missing_buckets"`
+	Buckets             []Bucket                `json:"buckets"`
+	AppTotals           []AppTotal              `json:"app_totals"`
+	PipTotals           []PipPairTotal          `json:"pip_totals"`
+	LockedMediaTotals   []LockedMediaTotal      `json:"locked_media_totals"`
+	PipSessions         []model.PipSession      `json:"pip_sessions"`
+	LockedSessions      []model.MediaSession    `json:"locked_media_sessions"`
+	MediaSessions       []model.MediaSession    `json:"media_sessions"`
+	HotspotSessions     []model.HotspotSession  `json:"hotspot_sessions"`
+	TamperEvents        []model.TamperEvent     `json:"tamper_events"`
+	DeviceTimelines     []DeviceTimelineSummary `json:"device_timelines,omitempty"`
+}
+
+// BuildDeviceTimelines constructs one per-device timeline summary for each device in deviceIDs
+// when querying multiple devices. Single-device queries return nil.
+func BuildDeviceTimelines(
+	windowStartMs, windowEndMs int64,
+	bucketMinutes int,
+	nowMs int64,
+	deviceIDs []string,
+	irregularDeviceIDs []string,
+	appSessions []model.AppSession,
+	pipSessions []model.PipSession,
+	mediaSessions []model.MediaSession,
+	hotspotSessions []model.HotspotSession,
+	heartbeats []model.Heartbeat,
+	checkins []model.ServerCheckin,
+	tamperEvents []model.TamperEvent,
+) []DeviceTimelineSummary {
+	if len(deviceIDs) <= 1 {
+		return nil
+	}
+	irregularSet := make(map[string]bool, len(irregularDeviceIDs))
+	for _, id := range irregularDeviceIDs {
+		irregularSet[id] = true
+	}
+
+	appsByDev := make(map[string][]model.AppSession, len(deviceIDs))
+	for _, s := range appSessions {
+		appsByDev[s.DeviceID] = append(appsByDev[s.DeviceID], s)
+	}
+	pipsByDev := make(map[string][]model.PipSession, len(deviceIDs))
+	for _, s := range pipSessions {
+		pipsByDev[s.DeviceID] = append(pipsByDev[s.DeviceID], s)
+	}
+	mediaByDev := make(map[string][]model.MediaSession, len(deviceIDs))
+	for _, s := range mediaSessions {
+		mediaByDev[s.DeviceID] = append(mediaByDev[s.DeviceID], s)
+	}
+	hotspotsByDev := make(map[string][]model.HotspotSession, len(deviceIDs))
+	for _, s := range hotspotSessions {
+		hotspotsByDev[s.DeviceID] = append(hotspotsByDev[s.DeviceID], s)
+	}
+	hbsByDev := make(map[string][]model.Heartbeat, len(deviceIDs))
+	for _, hb := range heartbeats {
+		hbsByDev[hb.DeviceID] = append(hbsByDev[hb.DeviceID], hb)
+	}
+	checkinsByDev := make(map[string][]model.ServerCheckin, len(deviceIDs))
+	for _, ck := range checkins {
+		checkinsByDev[ck.DeviceID] = append(checkinsByDev[ck.DeviceID], ck)
+	}
+	tamperByDev := make(map[string][]model.TamperEvent, len(deviceIDs))
+	for _, ev := range tamperEvents {
+		tamperByDev[ev.DeviceID] = append(tamperByDev[ev.DeviceID], ev)
+	}
+
+	out := make([]DeviceTimelineSummary, 0, len(deviceIDs))
+	for _, devID := range deviceIDs {
+		var devIrregular []string
+		if irregularSet[devID] {
+			devIrregular = []string{devID}
+		}
+		sub := BuildTimeline(windowStartMs, windowEndMs, bucketMinutes, appsByDev[devID], pipsByDev[devID], mediaByDev[devID])
+		AttachHotspot(&sub, hotspotsByDev[devID])
+		AttachHealthWithOptions(&sub, hbsByDev[devID], checkinsByDev[devID], []string{devID}, devIrregular)
+		AttachMissedCheckinsWithOptions(&sub, hbsByDev[devID], checkinsByDev[devID], nowMs, devIrregular)
+		AttachTamperEvents(&sub, tamperByDev[devID])
+		out = append(out, DeviceTimelineSummary{
+			DeviceID:            devID,
+			TotalScreenOnMs:     sub.TotalScreenOnMs,
+			TotalForegroundMs:   sub.TotalForegroundMs,
+			TotalPipMs:          sub.TotalPipMs,
+			TotalLockedMediaMs:  sub.TotalLockedMediaMs,
+			TotalHotspotMs:      sub.TotalHotspotMs,
+			TotalHeartbeats:     sub.TotalHeartbeats,
+			TotalServerCheckins: sub.TotalServerCheckins,
+			TotalMissedCheckins: sub.TotalMissedCheckins,
+			TotalTamperEvents:   sub.TotalTamperEvents,
+			Buckets:             sub.Buckets,
+			AppTotals:           sub.AppTotals,
+			PipTotals:           sub.PipTotals,
+			LockedMediaTotals:   sub.LockedMediaTotals,
+		})
+	}
+	return out
 }
 
 // BuildTimeline splits raw sessions into fixed-width buckets and computes totals.

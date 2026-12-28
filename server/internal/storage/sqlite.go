@@ -1630,7 +1630,7 @@ func (s *SQLiteStore) queryDevicesAppSessionsLocked(
 ) (apps []model.AppSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, package_name, app_label, start_ms, end_ms, category
+		`SELECT id, device_id, package_name, app_label, start_ms, end_ms, category
 		 FROM app_sessions
 		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
 		 ORDER BY start_ms ASC`,
@@ -1646,7 +1646,7 @@ func (s *SQLiteStore) queryDevicesAppSessionsLocked(
 	}()
 	for rows.Next() {
 		var a model.AppSession
-		if err := rows.Scan(&a.ID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
+		if err := rows.Scan(&a.ID, &a.DeviceID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
 			return nil, fmt.Errorf("scan multi-device app session: %w", err)
 		}
 		apps = append(apps, a)
@@ -1664,7 +1664,7 @@ func (s *SQLiteStore) queryDevicesPipSessionsLocked(
 ) (pips []model.PipSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source
+		`SELECT id, device_id, pip_package, pip_app_label, under_package, under_app_label, start_ms, end_ms, source
 		 FROM pip_sessions
 		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
 		 ORDER BY start_ms ASC`,
@@ -1681,7 +1681,7 @@ func (s *SQLiteStore) queryDevicesPipSessionsLocked(
 	for rows.Next() {
 		var p model.PipSession
 		if err := rows.Scan(
-			&p.ID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
+			&p.ID, &p.DeviceID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
 			&p.StartMs, &p.EndMs, &p.Source,
 		); err != nil {
 			return nil, fmt.Errorf("scan multi-device pip session: %w", err)
@@ -1701,7 +1701,7 @@ func (s *SQLiteStore) queryDevicesMediaSessionsLocked(
 ) (media []model.MediaSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist
+		`SELECT id, device_id, package_name, app_label, start_ms, end_ms, screen_state, audio_output, media_title, media_artist
 		 FROM media_sessions
 		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
 		 ORDER BY start_ms ASC`,
@@ -1718,7 +1718,7 @@ func (s *SQLiteStore) queryDevicesMediaSessionsLocked(
 	for rows.Next() {
 		var m model.MediaSession
 		if err := rows.Scan(
-			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
+			&m.ID, &m.DeviceID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
 			&m.ScreenState, &m.AudioOutput, &m.MediaTitle, &m.MediaArtist,
 		); err != nil {
 			return nil, fmt.Errorf("scan multi-device media session: %w", err)
@@ -1738,7 +1738,7 @@ func (s *SQLiteStore) queryDevicesHotspotSessionsLocked(
 ) (hotspots []model.HotspotSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT id, start_ms, end_ms, source
+		`SELECT id, device_id, start_ms, end_ms, source
 		 FROM hotspot_sessions
 		 WHERE device_id IN (`+sqlInPlaceholders(len(deviceIDs))+`) AND end_ms > ? AND start_ms < ?
 		 ORDER BY start_ms ASC`,
@@ -1752,7 +1752,7 @@ func (s *SQLiteStore) queryDevicesHotspotSessionsLocked(
 			retErr = fmt.Errorf("close multi-device hotspot session rows: %w", closeErr)
 		}
 	}()
-	return scanHotspots(rows)
+	return scanHotspotsWithDevice(rows)
 }
 
 func (s *SQLiteStore) queryDevicesHeartbeatsLocked(
@@ -2344,7 +2344,7 @@ func (s *SQLiteStore) queryProfileAppSessionsLocked(
 ) (apps []model.AppSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT a.id, a.package_name, a.app_label, a.start_ms, a.end_ms, a.category
+		`SELECT a.id, a.device_id, a.package_name, a.app_label, a.start_ms, a.end_ms, a.category
 		 FROM app_sessions a
 		 INNER JOIN devices d ON d.device_id = a.device_id
 		 WHERE d.profile_id = ? AND a.end_ms > ? AND a.start_ms < ?
@@ -2362,7 +2362,7 @@ func (s *SQLiteStore) queryProfileAppSessionsLocked(
 
 	for rows.Next() {
 		var a model.AppSession
-		if err := rows.Scan(&a.ID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
+		if err := rows.Scan(&a.ID, &a.DeviceID, &a.PackageName, &a.AppLabel, &a.StartMs, &a.EndMs, &a.Category); err != nil {
 			return nil, fmt.Errorf("scan profile app session: %w", err)
 		}
 		apps = append(apps, a)
@@ -2380,7 +2380,7 @@ func (s *SQLiteStore) queryProfilePipSessionsLocked(
 ) (pips []model.PipSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT p.id, p.pip_package, p.pip_app_label, p.under_package, p.under_app_label, p.start_ms, p.end_ms, p.source
+		`SELECT p.id, p.device_id, p.pip_package, p.pip_app_label, p.under_package, p.under_app_label, p.start_ms, p.end_ms, p.source
 		 FROM pip_sessions p
 		 INNER JOIN devices d ON d.device_id = p.device_id
 		 WHERE d.profile_id = ? AND p.end_ms > ? AND p.start_ms < ?
@@ -2399,7 +2399,7 @@ func (s *SQLiteStore) queryProfilePipSessionsLocked(
 	for rows.Next() {
 		var p model.PipSession
 		if err := rows.Scan(
-			&p.ID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
+			&p.ID, &p.DeviceID, &p.PipPackage, &p.PipAppLabel, &p.UnderPackage, &p.UnderAppLabel,
 			&p.StartMs, &p.EndMs, &p.Source,
 		); err != nil {
 			return nil, fmt.Errorf("scan profile pip session: %w", err)
@@ -2419,7 +2419,7 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 ) (media []model.MediaSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT m.id, m.package_name, m.app_label, m.start_ms, m.end_ms, m.screen_state, m.audio_output, m.media_title, m.media_artist
+		`SELECT m.id, m.device_id, m.package_name, m.app_label, m.start_ms, m.end_ms, m.screen_state, m.audio_output, m.media_title, m.media_artist
 		 FROM media_sessions m
 		 INNER JOIN devices d ON d.device_id = m.device_id
 		 WHERE d.profile_id = ? AND m.end_ms > ? AND m.start_ms < ?
@@ -2438,7 +2438,7 @@ func (s *SQLiteStore) queryProfileMediaSessionsLocked(
 	for rows.Next() {
 		var m model.MediaSession
 		if err := rows.Scan(
-			&m.ID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
+			&m.ID, &m.DeviceID, &m.PackageName, &m.AppLabel, &m.StartMs, &m.EndMs,
 			&m.ScreenState, &m.AudioOutput, &m.MediaTitle, &m.MediaArtist,
 		); err != nil {
 			return nil, fmt.Errorf("scan profile media session: %w", err)
@@ -3425,7 +3425,7 @@ func (s *SQLiteStore) queryProfileHotspotSessionsLocked(
 ) (hotspots []model.HotspotSession, retErr error) {
 	rows, err := s.db.QueryContext(
 		ctx,
-		`SELECT h.id, h.start_ms, h.end_ms, h.source
+		`SELECT h.id, h.device_id, h.start_ms, h.end_ms, h.source
 		 FROM hotspot_sessions h
 		 INNER JOIN devices d ON d.device_id = h.device_id
 		 WHERE d.profile_id = ? AND h.end_ms > ? AND h.start_ms < ?
@@ -3440,7 +3440,22 @@ func (s *SQLiteStore) queryProfileHotspotSessionsLocked(
 			retErr = fmt.Errorf("close profile hotspot session rows: %w", closeErr)
 		}
 	}()
-	return scanHotspots(rows)
+	return scanHotspotsWithDevice(rows)
+}
+
+func scanHotspotsWithDevice(rows *sql.Rows) ([]model.HotspotSession, error) {
+	var out []model.HotspotSession
+	for rows.Next() {
+		var h model.HotspotSession
+		if err := rows.Scan(&h.ID, &h.DeviceID, &h.StartMs, &h.EndMs, &h.Source); err != nil {
+			return nil, fmt.Errorf("scan hotspot session: %w", err)
+		}
+		out = append(out, h)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate hotspot sessions: %w", err)
+	}
+	return out, nil
 }
 
 func scanHotspots(rows *sql.Rows) ([]model.HotspotSession, error) {

@@ -43,6 +43,7 @@ type ReportBatch struct {
 // AppSession records one foreground app or screen-active interval.
 type AppSession struct {
 	ID          string `json:"id"`
+	DeviceID    string `json:"device_id,omitempty"`
 	PackageName string `json:"package_name"`
 	AppLabel    string `json:"app_label"`
 	StartMs     int64  `json:"start_ms"`
@@ -53,6 +54,7 @@ type AppSession struct {
 // PipSession records one picture-in-picture overlap interval.
 type PipSession struct {
 	ID            string `json:"id"`
+	DeviceID      string `json:"device_id,omitempty"`
 	PipPackage    string `json:"pip_package"`
 	PipAppLabel   string `json:"pip_app_label"`
 	UnderPackage  string `json:"under_package"`
@@ -65,6 +67,7 @@ type PipSession struct {
 // MediaSession records one media playback interval with screen, audio, and track metadata.
 type MediaSession struct {
 	ID          string `json:"id"`
+	DeviceID    string `json:"device_id,omitempty"`
 	PackageName string `json:"package_name"`
 	AppLabel    string `json:"app_label"`
 	StartMs     int64  `json:"start_ms"`
@@ -77,10 +80,11 @@ type MediaSession struct {
 
 // HotspotSession records one Wi-Fi hotspot active interval.
 type HotspotSession struct {
-	ID      string `json:"id"`
-	StartMs int64  `json:"start_ms"`
-	EndMs   int64  `json:"end_ms"`
-	Source  string `json:"source"` // "broadcast", "interface", or "notification"
+	ID       string `json:"id"`
+	DeviceID string `json:"device_id,omitempty"`
+	StartMs  int64  `json:"start_ms"`
+	EndMs    int64  `json:"end_ms"`
+	Source   string `json:"source"` // "broadcast", "interface", or "notification"
 }
 
 // Heartbeat records local permission status and device metadata.

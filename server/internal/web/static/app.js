@@ -47,6 +47,9 @@ function requireHelpers() {
 }
 const H = requireHelpers();
 const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, } = H;
+const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
+const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
+const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
 let devicesCache = [];
 let profilesCache = [];
 let tamperCache = [];
@@ -54,6 +57,8 @@ let tamperError = "";
 let serverVersionCache = "";
 let currentSelection = null;
 let pendingUrlTarget = "";
+let timelineLayout = "device";
+let lastSummaryData = null;
 let healthDetailsExpanded = false;
 let directoryReqId = 0;
 let timelineAbort = null;
@@ -1474,7 +1479,84 @@ function renderAxisLabels(axis, buckets, multiDay) {
         axis.appendChild(span);
     }
 }
+function deviceDisplayName(deviceId) {
+    if (!deviceId)
+        return "";
+    const found = devicesCache.find((d) => d.device_id === deviceId);
+    return found ? found.device_label || found.device_id : deviceId;
+}
+function renderDeviceChip(deviceId, suffix = "") {
+    if (!deviceId)
+        return '<span class="section-hint">—</span>';
+    const label = deviceDisplayName(deviceId);
+    const text = suffix ? `${label} ${suffix}` : label;
+    return `<button type="button" class="device-chip" data-jump-device="${escapeHtml(deviceId)}" title="View ${escapeHtml(label)} only">${escapeHtml(text)}</button>`;
+}
+function jumpToSingleDevice(deviceId) {
+    if (!deviceId)
+        return;
+    pendingPeriodNav = null;
+    setMultiDeviceMenuOpen(false);
+    currentSelection = { kind: "device", id: deviceId };
+    writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
+    syncDeviceSelectCustomOption();
+    renderMultiDevicePicker();
+    renderHealthForSelection(currentSelection);
+    syncUrlState(true);
+    void loadTimeline();
+}
+function syncTimelineLayoutButtons(isMultiDevice) {
+    if (timelineLayoutToggle) {
+        timelineLayoutToggle.hidden = !isMultiDevice;
+    }
+    if (timelineLayoutByDeviceBtn) {
+        const active = timelineLayout === "device";
+        timelineLayoutByDeviceBtn.classList.toggle("active", active);
+        timelineLayoutByDeviceBtn.setAttribute("aria-pressed", String(active));
+    }
+    if (timelineLayoutCombinedBtn) {
+        const active = timelineLayout === "combined";
+        timelineLayoutCombinedBtn.classList.toggle("active", active);
+        timelineLayoutCombinedBtn.setAttribute("aria-pressed", String(active));
+    }
+}
+function renderKpiBreakdown(elId, deviceTimelines, pickMs, showZero = false) {
+    const el = document.getElementById(elId);
+    if (!el)
+        return;
+    if (deviceTimelines.length <= 1) {
+        el.hidden = true;
+        el.textContent = "";
+        return;
+    }
+    const parts = deviceTimelines
+        .map((dt) => ({ id: dt.device_id, ms: pickMs(dt) }))
+        .filter((item) => showZero || item.ms > 0)
+        .map((item) => `${escapeHtml(deviceDisplayName(item.id))}: ${fmtDuration(item.ms)}`);
+    if (parts.length === 0) {
+        el.hidden = true;
+        el.textContent = "";
+        return;
+    }
+    el.hidden = false;
+    el.innerHTML = parts.join(" · ");
+}
 function clearSummary() {
+    lastSummaryData = null;
+    syncTimelineLayoutButtons(false);
+    for (const id of [
+        "metricScreenSub",
+        "metricForegroundSub",
+        "metricPipSub",
+        "metricLockedSub",
+        "metricHotspotSub",
+    ]) {
+        const el = document.getElementById(id);
+        if (el) {
+            el.hidden = true;
+            el.textContent = "";
+        }
+    }
     requireElement("metricScreen").textContent = "--";
     requireElement("metricForeground").textContent = "--";
     requireElement("foregroundListTotal").textContent = "--";
@@ -1497,12 +1579,21 @@ function clearSummary() {
     requireElement("hotspotTableWrap").innerHTML = "";
 }
 function renderSummary(data) {
+    lastSummaryData = data;
+    const deviceTimelines = data.device_timelines ?? [];
+    const isMultiDevice = deviceTimelines.length > 1;
+    syncTimelineLayoutButtons(isMultiDevice);
     requireElement("metricScreen").textContent = fmtDuration(data.total_screen_on_ms);
+    renderKpiBreakdown("metricScreenSub", deviceTimelines, (dt) => dt.total_screen_on_ms, true);
     requireElement("metricForeground").textContent = fmtDuration(data.total_foreground_ms);
+    renderKpiBreakdown("metricForegroundSub", deviceTimelines, (dt) => dt.total_foreground_ms);
     requireElement("foregroundListTotal").textContent = fmtDuration(data.total_foreground_ms);
     requireElement("metricPip").textContent = fmtDuration(data.total_pip_ms);
+    renderKpiBreakdown("metricPipSub", deviceTimelines, (dt) => dt.total_pip_ms);
     requireElement("metricLocked").textContent = fmtDuration(data.total_locked_media_ms);
+    renderKpiBreakdown("metricLockedSub", deviceTimelines, (dt) => dt.total_locked_media_ms);
     requireElement("metricHotspot").textContent = fmtDuration(data.total_hotspot_ms);
+    renderKpiBreakdown("metricHotspotSub", deviceTimelines, (dt) => dt.total_hotspot_ms);
     const expectedCheckins = (data.total_server_checkins || 0) + (data.total_missed_checkins || 0);
     const tamperCount = data.total_tamper_events ?? 0;
     const tamperPill = tamperCount > 0
@@ -1558,7 +1649,7 @@ function renderSummary(data) {
         const label = appLabels.get(pkg) || pkg;
         return `<span class="detail-app-name" title="${escapeHtml(pkg)}">${escapeHtml(label)}</span> (${fmtDuration(durMs)})`;
     };
-    const barCols = [];
+    const barColsByIdx = buckets.map(() => []);
     let selectedIdx = -1;
     const detailRefs = {
         prevBtn: null,
@@ -1694,11 +1785,15 @@ function renderSummary(data) {
         const b = buckets[idx];
         if (!b)
             return;
-        if (selectedIdx >= 0 && barCols[selectedIdx]) {
-            barCols[selectedIdx]?.classList.remove("selected");
+        if (selectedIdx >= 0) {
+            for (const el of barColsByIdx[selectedIdx] ?? []) {
+                el.classList.remove("selected");
+            }
         }
         selectedIdx = idx;
-        barCols[idx]?.classList.add("selected");
+        for (const el of barColsByIdx[idx] ?? []) {
+            el.classList.add("selected");
+        }
         ensureDetailShell();
         const { headerMeta, body, nextBtn } = detailRefs;
         if (!headerMeta || !body || !nextBtn)
@@ -1771,6 +1866,61 @@ function renderSummary(data) {
                     `<span>${b.heartbeat_count || 0} <span class="health-heart">♥</span></span>` +
                     `<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
                     `</span>`;
+            const perDeviceDetailHtml = isMultiDevice
+                ? (() => {
+                    const rows = deviceTimelines
+                        .map((dt) => {
+                        const db = dt.buckets?.[idx];
+                        if (!db)
+                            return "";
+                        const devApps = Object.entries(db.apps ?? {})
+                            .sort((a, c) => c[1] - a[1])
+                            .slice(0, 4)
+                            .map(([pkg, ms]) => fmtDetailApp(pkg, ms))
+                            .join(", ");
+                        const devSt = db.status === "alive" ||
+                            db.status === "degraded" ||
+                            db.status === "inactive"
+                            ? db.status
+                            : "missing";
+                        const devStCls = devSt === "alive"
+                            ? "ok"
+                            : devSt === "degraded"
+                                ? "warn"
+                                : devSt === "inactive"
+                                    ? "future"
+                                    : "stale";
+                        const devMetrics = [];
+                        if ((db.screen_on_ms || 0) > 0)
+                            devMetrics.push(`Screen ${fmtDuration(db.screen_on_ms)}`);
+                        if ((db.pip_ms || 0) > 0)
+                            devMetrics.push(`PiP ${fmtDuration(db.pip_ms)}`);
+                        if ((db.locked_media_ms || 0) > 0)
+                            devMetrics.push(`Locked ${fmtDuration(db.locked_media_ms)}`);
+                        if ((db.hotspot_ms || 0) > 0)
+                            devMetrics.push(`Hotspot ${fmtDuration(db.hotspot_ms)}`);
+                        const devTamper = (db.tamper_events ?? [])
+                            .map((ev) => `${escapeHtml(ev.event_type)}`)
+                            .join(", ");
+                        return (`<div class="detail-device-row">` +
+                            renderDeviceChip(dt.device_id) +
+                            `<span class="pill ${devStCls}">${escapeHtml(devSt)}</span>` +
+                            (devMetrics.length > 0
+                                ? `<span>${devMetrics.join(" · ")}</span>`
+                                : '<span class="section-hint">Idle</span>') +
+                            (devApps ? `<span>${devApps}</span>` : "") +
+                            (devTamper
+                                ? `<span class="pill warn">${devTamper}</span>`
+                                : "") +
+                            `</div>`);
+                    })
+                        .filter(Boolean)
+                        .join("");
+                    return rows
+                        ? `<div class="detail-device-list">${rows}</div>`
+                        : "";
+                })()
+                : "";
             body.innerHTML =
                 `<div class="detail-metrics-grid">` +
                     `<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
@@ -1779,6 +1929,7 @@ function renderSummary(data) {
                     `<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
                     `<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
                     `</div>` +
+                    perDeviceDetailHtml +
                     (tamperList
                         ? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>`
                         : "") +
@@ -1796,12 +1947,12 @@ function renderSummary(data) {
                         : "");
         }
     };
-    buckets.forEach((b, idx) => {
+    const buildBucketColumn = (b, idx, deviceLabelPrefix = "") => {
         const col = document.createElement("div");
         col.className = "bar-col";
         col.setAttribute("tabindex", "0");
         col.setAttribute("role", "button");
-        col.setAttribute("aria-label", `${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
+        col.setAttribute("aria-label", `${deviceLabelPrefix ? `${deviceLabelPrefix}: ` : ""}${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
         const bucketWidthMs = Math.max(1, b.end_ms - b.start_ms || defaultBucketWidthMs);
         const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
         const lockedPct = Math.min(100, ((b.locked_media_ms || 0) / bucketWidthMs) * 100);
@@ -1866,7 +2017,8 @@ function renderSummary(data) {
         };
         col.addEventListener("mouseenter", () => {
             const nowMs = Date.now();
-            if (isEmptyFutureBucket(b, nowMs)) {
+            const combinedBucket = buckets[idx];
+            if (combinedBucket && isEmptyFutureBucket(combinedBucket, nowMs)) {
                 if (selectedIdx < 0) {
                     const lastRealIdx = findLastNonFutureBucketIndex(buckets, nowMs);
                     if (lastRealIdx >= 0) {
@@ -1885,9 +2037,44 @@ function renderSummary(data) {
                 showDetail();
             }
         });
-        barCols.push(col);
-        timeline.appendChild(col);
-    });
+        barColsByIdx[idx]?.push(col);
+        return col;
+    };
+    const useSwimlanes = isMultiDevice && timelineLayout === "device";
+    timeline.className = useSwimlanes ? "timeline-swimlanes" : "timeline";
+    axis.classList.toggle("with-swimlane-gutter", useSwimlanes);
+    if (useSwimlanes) {
+        for (const dt of deviceTimelines) {
+            const lane = document.createElement("div");
+            lane.className = "timeline-swimlane";
+            const labelCol = document.createElement("div");
+            labelCol.className = "swimlane-label";
+            const devName = deviceDisplayName(dt.device_id);
+            const btn = document.createElement("button");
+            btn.type = "button";
+            btn.className = "swimlane-device-btn";
+            btn.dataset.jumpDevice = dt.device_id;
+            btn.title = `View ${devName} only`;
+            btn.textContent = devName;
+            const meta = document.createElement("div");
+            meta.className = "swimlane-meta";
+            meta.textContent = `${fmtDuration(dt.total_screen_on_ms)} screen`;
+            labelCol.append(btn, meta);
+            const track = document.createElement("div");
+            track.className = "timeline swimlane-track";
+            const devBuckets = dt.buckets ?? [];
+            devBuckets.forEach((db, idx) => {
+                track.appendChild(buildBucketColumn(db, idx, devName));
+            });
+            lane.append(labelCol, track);
+            timeline.appendChild(lane);
+        }
+    }
+    else {
+        buckets.forEach((b, idx) => {
+            timeline.appendChild(buildBucketColumn(b, idx));
+        });
+    }
     if (pendingPeriodNav) {
         const target = pendingPeriodNav;
         pendingPeriodNav = null;
@@ -1917,14 +2104,48 @@ function renderSummary(data) {
         stopPeriodHold();
     }
     renderAxisLabels(axis, buckets, multiDay);
-    renderAppTotalsTable("appTableWrap", data.app_totals);
+    // Build per-device breakdown maps for totals tables when viewing multiple devices.
+    const appByDev = new Map();
+    const pipByDev = new Map();
+    const lockedByDev = new Map();
+    if (isMultiDevice) {
+        for (const dt of deviceTimelines) {
+            for (const a of dt.app_totals ?? []) {
+                const list = appByDev.get(a.package_name) ?? [];
+                list.push({ deviceId: dt.device_id, ms: a.duration_ms });
+                appByDev.set(a.package_name, list);
+            }
+            for (const p of dt.pip_totals ?? []) {
+                const k = `${p.pip_package}\u0000${p.under_package}`;
+                const list = pipByDev.get(k) ?? [];
+                list.push({ deviceId: dt.device_id, ms: p.duration_ms });
+                pipByDev.set(k, list);
+            }
+            for (const l of dt.locked_media_totals ?? []) {
+                const k = `${l.package_name}\u0000${l.audio_output}`;
+                const list = lockedByDev.get(k) ?? [];
+                list.push({ deviceId: dt.device_id, ms: l.duration_ms });
+                lockedByDev.set(k, list);
+            }
+        }
+    }
+    const renderDevPills = (entries) => {
+        if (!isMultiDevice || !entries || entries.length === 0)
+            return "";
+        const chips = entries
+            .filter((e) => e.ms > 0)
+            .map((e) => renderDeviceChip(e.deviceId, fmtDuration(e.ms)))
+            .join("");
+        return chips ? `<div class="device-sub-pills">${chips}</div>` : "";
+    };
+    renderAppTotalsTable("appTableWrap", data.app_totals, (pkg) => renderDevPills(appByDev.get(pkg)));
     renderTable("pipTableWrap", data.pip_totals, ["PiP App", "Over App", "Duration"], (r) => [
-        `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
+        `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div>${renderDevPills(pipByDev.get(`${r.pip_package}\u0000${r.under_package}`))}</div>`,
         `<div class="app-cell" title="${escapeHtml(r.under_package || "Home / System")}"><div class="app-title">${escapeHtml(r.under_app_label || "Home / System")}</div></div>`,
         `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
     renderTable("lockedTableWrap", data.locked_media_totals, ["Media App", "Output", "Duration"], (r) => [
-        `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
+        `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div>${renderDevPills(lockedByDev.get(`${r.package_name}\u0000${r.audio_output}`))}</div>`,
         escapeHtml(r.audio_output),
         `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
@@ -1932,6 +2153,7 @@ function renderSummary(data) {
     const mergedLockedMedia = displayMedia.filter((s) => s.screen_state === "locked");
     const combined = [
         ...(data.pip_sessions ?? []).map((s) => ({
+            deviceId: s.device_id,
             start: s.start_ms,
             end: s.end_ms,
             durationMs: s.end_ms - s.start_ms,
@@ -1943,6 +2165,7 @@ function renderSummary(data) {
             const outputText = s.audio_outputs.join(", ");
             const outputSuffix = outputText ? ` (${outputText})` : "";
             return {
+                deviceId: s.device_id,
                 start: s.start_ms,
                 end: s.end_ms,
                 durationMs: s.duration_ms,
@@ -1956,19 +2179,31 @@ function renderSummary(data) {
         a.kind.localeCompare(b.kind) ||
         a.desc.localeCompare(b.desc))
         .slice(0, 30);
-    renderTable("sessionListWrap", combined, ["Time", "Type", "Details", "Duration"], (r) => [
-        `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
-        escapeHtml(r.kind),
-        escapeHtml(r.desc),
-        fmtDuration(r.durationMs),
-    ]);
+    renderTable("sessionListWrap", combined, isMultiDevice
+        ? ["Time", "Device", "Type", "Details", "Duration"]
+        : ["Time", "Type", "Details", "Duration"], (r) => isMultiDevice
+        ? [
+            `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
+            renderDeviceChip(r.deviceId),
+            escapeHtml(r.kind),
+            escapeHtml(r.desc),
+            fmtDuration(r.durationMs),
+        ]
+        : [
+            `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
+            escapeHtml(r.kind),
+            escapeHtml(r.desc),
+            fmtDuration(r.durationMs),
+        ]);
     const rawMedia = data.media_sessions ?? data.locked_media_sessions ?? [];
     const mediaTotals = summarizeMediaSessionTotals(rawMedia, data.window_start_ms, data.window_end_ms);
     requireElement("mediaTotalCombined").textContent = fmtDuration(mediaTotals.combinedMs);
     requireElement("mediaTotalLocked").textContent = fmtDuration(mediaTotals.lockedMs);
     requireElement("mediaTotalUnlocked").textContent = fmtDuration(mediaTotals.unlockedMs);
     const allMedia = displayMedia.slice(0, 60);
-    renderTable("mediaSessionsWrap", allMedia, ["Time", "App", "Title / Artist", "State / Output", "Duration"], (s) => {
+    renderTable("mediaSessionsWrap", allMedia, isMultiDevice
+        ? ["Time", "Device", "App", "Title / Artist", "State / Output", "Duration"]
+        : ["Time", "App", "Title / Artist", "State / Output", "Duration"], (s) => {
         const trackText = s.tracks.length > 0
             ? s.tracks.map((t) => escapeHtml(t)).join("<br>")
             : '<span class="section-hint">—</span>';
@@ -1978,26 +2213,45 @@ function renderSummary(data) {
         const outputLabel = outputText
             ? ` <span class="mono">${escapeHtml(outputText)}</span>`
             : "";
-        return [
-            `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
-            `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`,
-            trackText,
-            `${statePill}${outputLabel}`,
-            `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
-        ];
+        const appCell = `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`;
+        return isMultiDevice
+            ? [
+                `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+                renderDeviceChip(s.device_id),
+                appCell,
+                trackText,
+                `${statePill}${outputLabel}`,
+                `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+            ]
+            : [
+                `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+                appCell,
+                trackText,
+                `${statePill}${outputLabel}`,
+                `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+            ];
     });
     const hotspots = (data.hotspot_sessions ?? [])
         .slice()
         .sort((a, b) => b.start_ms - a.start_ms ||
         b.end_ms - a.end_ms ||
         a.id.localeCompare(b.id));
-    renderTable("hotspotTableWrap", hotspots, ["Time", "Source", "Duration"], (h) => [
-        `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
-        escapeHtml(h.source),
-        fmtDuration(h.end_ms - h.start_ms),
-    ]);
+    renderTable("hotspotTableWrap", hotspots, isMultiDevice
+        ? ["Time", "Device", "Source", "Duration"]
+        : ["Time", "Source", "Duration"], (h) => isMultiDevice
+        ? [
+            `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
+            renderDeviceChip(h.device_id),
+            escapeHtml(h.source),
+            fmtDuration(h.end_ms - h.start_ms),
+        ]
+        : [
+            `${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
+            escapeHtml(h.source),
+            fmtDuration(h.end_ms - h.start_ms),
+        ]);
 }
-function renderAppTotalsTable(targetId, rows) {
+function renderAppTotalsTable(targetId, rows, renderExtra) {
     const wrap = requireElement(targetId);
     if (!rows || rows.length === 0) {
         wrap.innerHTML =
@@ -2008,10 +2262,12 @@ function renderAppTotalsTable(targetId, rows) {
         .map((r) => {
         const label = escapeHtml(r.app_label || r.package_name);
         const pkg = escapeHtml(r.package_name);
+        const extra = renderExtra ? renderExtra(r.package_name) : "";
         return (`<tr>` +
             `<td><div class="app-cell" title="${pkg}">` +
             `<div class="app-title">${label}</div>` +
             `<div class="app-pkg">${pkg}</div>` +
+            extra +
             `</div></td>` +
             `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
             `</tr>`);
@@ -2068,6 +2324,7 @@ function scheduleAutoRefresh(rawMinutes) {
 const allowedBucketValues = Array.from(bucketSelect.options).map((o) => o.value);
 const initialUrlState = parseDashboardUrlState(window.location.search, window.location.hash, todayLocalISO(), allowedBucketValues);
 pendingUrlTarget = initialUrlState.target;
+timelineLayout = initialUrlState.layout;
 dateInput.value = initialUrlState.date || todayLocalISO();
 syncDayNavButtons();
 // Restore saved dashboard preferences from URL first, falling back to localStorage.
@@ -2235,6 +2492,7 @@ function syncUrlState(push = false) {
         date: dateInput.value,
         days: rangeSelect.value,
         bucket: bucketSelect.value,
+        layout: timelineLayout,
     });
     const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
     if (nextUrl === curUrl) {
@@ -2252,10 +2510,39 @@ function syncUrlState(push = false) {
         // Ignore history errors in restricted browser contexts.
     }
 }
+function setTimelineLayout(next) {
+    if (timelineLayout === next)
+        return;
+    timelineLayout = next;
+    syncUrlState(false);
+    if (lastSummaryData) {
+        renderSummary(lastSummaryData);
+    }
+}
+timelineLayoutByDeviceBtn?.addEventListener("click", () => {
+    setTimelineLayout("device");
+});
+timelineLayoutCombinedBtn?.addEventListener("click", () => {
+    setTimelineLayout("combined");
+});
+dashboardView.addEventListener("click", (ev) => {
+    const target = ev.target;
+    const btn = target?.closest("[data-jump-device]");
+    const devId = btn?.dataset.jumpDevice;
+    if (devId) {
+        jumpToSingleDevice(devId);
+    }
+});
 function applyUrlStateFromLocation() {
     const state = parseDashboardUrlState(window.location.search, window.location.hash, todayLocalISO(), allowedBucketValues);
     setActiveView(state.view, false);
     let timelineDirty = false;
+    if (state.layout !== timelineLayout) {
+        timelineLayout = state.layout;
+        if (lastSummaryData) {
+            renderSummary(lastSummaryData);
+        }
+    }
     if (state.date && state.date !== dateInput.value) {
         dateInput.value = state.date;
         syncDayNavButtons();

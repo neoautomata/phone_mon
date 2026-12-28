@@ -91,6 +91,7 @@ interface LockedMediaTotal {
 
 interface PipSession {
 	id: string;
+	device_id?: string;
 	pip_package: string;
 	pip_app_label: string;
 	under_package: string;
@@ -102,6 +103,7 @@ interface PipSession {
 
 interface MediaSession {
 	id: string;
+	device_id?: string;
 	package_name: string;
 	app_label: string;
 	start_ms: number;
@@ -114,9 +116,27 @@ interface MediaSession {
 
 interface HotspotSession {
 	id: string;
+	device_id?: string;
 	start_ms: number;
 	end_ms: number;
 	source: string;
+}
+
+interface DeviceTimelineSummary {
+	device_id: string;
+	total_screen_on_ms: number;
+	total_foreground_ms: number;
+	total_pip_ms: number;
+	total_locked_media_ms: number;
+	total_hotspot_ms: number;
+	total_heartbeats: number;
+	total_server_checkins: number;
+	total_missed_checkins?: number;
+	total_tamper_events?: number;
+	buckets?: TimelineBucket[];
+	app_totals?: AppTotal[];
+	pip_totals?: PipTotal[];
+	locked_media_totals?: LockedMediaTotal[];
 }
 
 interface TimelineSummary {
@@ -141,6 +161,7 @@ interface TimelineSummary {
 	media_sessions?: MediaSession[];
 	hotspot_sessions?: HotspotSession[];
 	tamper_events?: TamperEvent[];
+	device_timelines?: DeviceTimelineSummary[];
 }
 
 interface DevicesResponse {
@@ -176,6 +197,7 @@ interface ApiErrorBody {
 }
 
 interface CombinedSessionRow {
+	deviceId?: string;
 	start: number;
 	end: number;
 	durationMs: number;
@@ -277,6 +299,14 @@ const {
 	buildDashboardUrl,
 } = H;
 
+const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
+const timelineLayoutByDeviceBtn = document.getElementById(
+	"timelineLayoutByDevice",
+) as HTMLButtonElement | null;
+const timelineLayoutCombinedBtn = document.getElementById(
+	"timelineLayoutCombined",
+) as HTMLButtonElement | null;
+
 let devicesCache: DeviceSummary[] = [];
 let profilesCache: Profile[] = [];
 let tamperCache: TamperEvent[] = [];
@@ -284,6 +314,8 @@ let tamperError = "";
 let serverVersionCache = "";
 let currentSelection: DashboardSelection | null = null;
 let pendingUrlTarget = "";
+let timelineLayout: "device" | "combined" = "device";
+let lastSummaryData: TimelineSummary | null = null;
 let healthDetailsExpanded = false;
 let directoryReqId = 0;
 let timelineAbort: AbortController | null = null;
@@ -1907,7 +1939,95 @@ function renderAxisLabels(
 	}
 }
 
+function deviceDisplayName(deviceId: string | undefined): string {
+	if (!deviceId) return "";
+	const found = devicesCache.find((d) => d.device_id === deviceId);
+	return found ? found.device_label || found.device_id : deviceId;
+}
+
+function renderDeviceChip(deviceId: string | undefined, suffix = ""): string {
+	if (!deviceId) return '<span class="section-hint">—</span>';
+	const label = deviceDisplayName(deviceId);
+	const text = suffix ? `${label} ${suffix}` : label;
+	return `<button type="button" class="device-chip" data-jump-device="${escapeHtml(deviceId)}" title="View ${escapeHtml(label)} only">${escapeHtml(text)}</button>`;
+}
+
+function jumpToSingleDevice(deviceId: string): void {
+	if (!deviceId) return;
+	pendingPeriodNav = null;
+	setMultiDeviceMenuOpen(false);
+	currentSelection = { kind: "device", id: deviceId };
+	writePref(
+		PREF_SELECTED_TARGET,
+		serializeDashboardSelection(currentSelection),
+	);
+	syncDeviceSelectCustomOption();
+	renderMultiDevicePicker();
+	renderHealthForSelection(currentSelection);
+	syncUrlState(true);
+	void loadTimeline();
+}
+
+function syncTimelineLayoutButtons(isMultiDevice: boolean): void {
+	if (timelineLayoutToggle) {
+		timelineLayoutToggle.hidden = !isMultiDevice;
+	}
+	if (timelineLayoutByDeviceBtn) {
+		const active = timelineLayout === "device";
+		timelineLayoutByDeviceBtn.classList.toggle("active", active);
+		timelineLayoutByDeviceBtn.setAttribute("aria-pressed", String(active));
+	}
+	if (timelineLayoutCombinedBtn) {
+		const active = timelineLayout === "combined";
+		timelineLayoutCombinedBtn.classList.toggle("active", active);
+		timelineLayoutCombinedBtn.setAttribute("aria-pressed", String(active));
+	}
+}
+
+function renderKpiBreakdown(
+	elId: string,
+	deviceTimelines: readonly DeviceTimelineSummary[],
+	pickMs: (dt: DeviceTimelineSummary) => number,
+	showZero = false,
+): void {
+	const el = document.getElementById(elId);
+	if (!el) return;
+	if (deviceTimelines.length <= 1) {
+		el.hidden = true;
+		el.textContent = "";
+		return;
+	}
+	const parts = deviceTimelines
+		.map((dt) => ({ id: dt.device_id, ms: pickMs(dt) }))
+		.filter((item) => showZero || item.ms > 0)
+		.map(
+			(item) => `${escapeHtml(deviceDisplayName(item.id))}: ${fmtDuration(item.ms)}`,
+		);
+	if (parts.length === 0) {
+		el.hidden = true;
+		el.textContent = "";
+		return;
+	}
+	el.hidden = false;
+	el.innerHTML = parts.join(" · ");
+}
+
 function clearSummary(): void {
+	lastSummaryData = null;
+	syncTimelineLayoutButtons(false);
+	for (const id of [
+		"metricScreenSub",
+		"metricForegroundSub",
+		"metricPipSub",
+		"metricLockedSub",
+		"metricHotspotSub",
+	]) {
+		const el = document.getElementById(id);
+		if (el) {
+			el.hidden = true;
+			el.textContent = "";
+		}
+	}
 	requireElement<HTMLElement>("metricScreen").textContent = "--";
 	requireElement<HTMLElement>("metricForeground").textContent = "--";
 	requireElement<HTMLElement>("foregroundListTotal").textContent = "--";
@@ -1931,11 +2051,27 @@ function clearSummary(): void {
 }
 
 function renderSummary(data: TimelineSummary): void {
+	lastSummaryData = data;
+	const deviceTimelines = data.device_timelines ?? [];
+	const isMultiDevice = deviceTimelines.length > 1;
+	syncTimelineLayoutButtons(isMultiDevice);
+
 	requireElement<HTMLElement>("metricScreen").textContent = fmtDuration(
 		data.total_screen_on_ms,
 	);
+	renderKpiBreakdown(
+		"metricScreenSub",
+		deviceTimelines,
+		(dt) => dt.total_screen_on_ms,
+		true,
+	);
 	requireElement<HTMLElement>("metricForeground").textContent = fmtDuration(
 		data.total_foreground_ms,
+	);
+	renderKpiBreakdown(
+		"metricForegroundSub",
+		deviceTimelines,
+		(dt) => dt.total_foreground_ms,
 	);
 	requireElement<HTMLElement>("foregroundListTotal").textContent = fmtDuration(
 		data.total_foreground_ms,
@@ -1943,11 +2079,22 @@ function renderSummary(data: TimelineSummary): void {
 	requireElement<HTMLElement>("metricPip").textContent = fmtDuration(
 		data.total_pip_ms,
 	);
+	renderKpiBreakdown("metricPipSub", deviceTimelines, (dt) => dt.total_pip_ms);
 	requireElement<HTMLElement>("metricLocked").textContent = fmtDuration(
 		data.total_locked_media_ms,
 	);
+	renderKpiBreakdown(
+		"metricLockedSub",
+		deviceTimelines,
+		(dt) => dt.total_locked_media_ms,
+	);
 	requireElement<HTMLElement>("metricHotspot").textContent = fmtDuration(
 		data.total_hotspot_ms,
+	);
+	renderKpiBreakdown(
+		"metricHotspotSub",
+		deviceTimelines,
+		(dt) => dt.total_hotspot_ms,
 	);
 	const expectedCheckins =
 		(data.total_server_checkins || 0) + (data.total_missed_checkins || 0);
@@ -2014,7 +2161,7 @@ function renderSummary(data: TimelineSummary): void {
 		return `<span class="detail-app-name" title="${escapeHtml(pkg)}">${escapeHtml(label)}</span> (${fmtDuration(durMs)})`;
 	};
 
-	const barCols: HTMLElement[] = [];
+	const barColsByIdx: HTMLElement[][] = buckets.map(() => []);
 	let selectedIdx = -1;
 	const detailRefs: {
 		prevBtn: HTMLButtonElement | null;
@@ -2176,11 +2323,15 @@ function renderSummary(data: TimelineSummary): void {
 	const selectBucket = (idx: number): void => {
 		const b = buckets[idx];
 		if (!b) return;
-		if (selectedIdx >= 0 && barCols[selectedIdx]) {
-			barCols[selectedIdx]?.classList.remove("selected");
+		if (selectedIdx >= 0) {
+			for (const el of barColsByIdx[selectedIdx] ?? []) {
+				el.classList.remove("selected");
+			}
 		}
 		selectedIdx = idx;
-		barCols[idx]?.classList.add("selected");
+		for (const el of barColsByIdx[idx] ?? []) {
+			el.classList.add("selected");
+		}
 
 		ensureDetailShell();
 		const { headerMeta, body, nextBtn } = detailRefs;
@@ -2266,6 +2417,67 @@ function renderSummary(data: TimelineSummary): void {
 				`<span>${b.server_checkin_count || 0} <span class="health-check">✓</span></span>` +
 				`</span>`;
 
+			const perDeviceDetailHtml = isMultiDevice
+				? (() => {
+						const rows = deviceTimelines
+							.map((dt) => {
+								const db = dt.buckets?.[idx];
+								if (!db) return "";
+								const devApps = Object.entries(db.apps ?? {})
+									.sort((a, c) => c[1] - a[1])
+									.slice(0, 4)
+									.map(([pkg, ms]) => fmtDetailApp(pkg, ms))
+									.join(", ");
+								const devSt =
+									db.status === "alive" ||
+									db.status === "degraded" ||
+									db.status === "inactive"
+										? db.status
+										: "missing";
+								const devStCls =
+									devSt === "alive"
+										? "ok"
+										: devSt === "degraded"
+											? "warn"
+											: devSt === "inactive"
+												? "future"
+												: "stale";
+								const devMetrics: string[] = [];
+								if ((db.screen_on_ms || 0) > 0)
+									devMetrics.push(`Screen ${fmtDuration(db.screen_on_ms)}`);
+								if ((db.pip_ms || 0) > 0)
+									devMetrics.push(`PiP ${fmtDuration(db.pip_ms)}`);
+								if ((db.locked_media_ms || 0) > 0)
+									devMetrics.push(
+										`Locked ${fmtDuration(db.locked_media_ms)}`,
+									);
+								if ((db.hotspot_ms || 0) > 0)
+									devMetrics.push(`Hotspot ${fmtDuration(db.hotspot_ms)}`);
+								const devTamper = (db.tamper_events ?? [])
+									.map((ev) => `${escapeHtml(ev.event_type)}`)
+									.join(", ");
+								return (
+									`<div class="detail-device-row">` +
+									renderDeviceChip(dt.device_id) +
+									`<span class="pill ${devStCls}">${escapeHtml(devSt)}</span>` +
+									(devMetrics.length > 0
+										? `<span>${devMetrics.join(" · ")}</span>`
+										: '<span class="section-hint">Idle</span>') +
+									(devApps ? `<span>${devApps}</span>` : "") +
+									(devTamper
+										? `<span class="pill warn">${devTamper}</span>`
+										: "") +
+									`</div>`
+								);
+							})
+							.filter(Boolean)
+							.join("");
+						return rows
+							? `<div class="detail-device-list">${rows}</div>`
+							: "";
+					})()
+				: "";
+
 			body.innerHTML =
 				`<div class="detail-metrics-grid">` +
 				`<div class="detail-stat"><div class="detail-stat-label">Screen</div><div class="detail-stat-val">${fmtDuration(b.screen_on_ms)}</div></div>` +
@@ -2274,6 +2486,7 @@ function renderSummary(data: TimelineSummary): void {
 				`<div class="detail-stat"><div class="detail-stat-label">Locked Media</div><div class="detail-stat-val">${fmtDuration(b.locked_media_ms)}</div></div>` +
 				`<div class="detail-stat"><div class="detail-stat-label">Hotspot</div><div class="detail-stat-val">${fmtDuration(b.hotspot_ms)}</div></div>` +
 				`</div>` +
+				perDeviceDetailHtml +
 				(tamperList
 					? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>`
 					: "") +
@@ -2292,14 +2505,18 @@ function renderSummary(data: TimelineSummary): void {
 		}
 	};
 
-	buckets.forEach((b, idx) => {
+	const buildBucketColumn = (
+		b: TimelineBucket,
+		idx: number,
+		deviceLabelPrefix = "",
+	): HTMLElement => {
 		const col = document.createElement("div");
 		col.className = "bar-col";
 		col.setAttribute("tabindex", "0");
 		col.setAttribute("role", "button");
 		col.setAttribute(
 			"aria-label",
-			`${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`,
+			`${deviceLabelPrefix ? `${deviceLabelPrefix}: ` : ""}${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`,
 		);
 
 		const bucketWidthMs = Math.max(
@@ -2379,7 +2596,8 @@ function renderSummary(data: TimelineSummary): void {
 		};
 		col.addEventListener("mouseenter", () => {
 			const nowMs = Date.now();
-			if (isEmptyFutureBucket(b, nowMs)) {
+			const combinedBucket = buckets[idx];
+			if (combinedBucket && isEmptyFutureBucket(combinedBucket, nowMs)) {
 				if (selectedIdx < 0) {
 					const lastRealIdx = findLastNonFutureBucketIndex(buckets, nowMs);
 					if (lastRealIdx >= 0) {
@@ -2398,9 +2616,50 @@ function renderSummary(data: TimelineSummary): void {
 				showDetail();
 			}
 		});
-		barCols.push(col);
-		timeline.appendChild(col);
-	});
+		barColsByIdx[idx]?.push(col);
+		return col;
+	};
+
+	const useSwimlanes = isMultiDevice && timelineLayout === "device";
+	timeline.className = useSwimlanes ? "timeline-swimlanes" : "timeline";
+	axis.classList.toggle("with-swimlane-gutter", useSwimlanes);
+
+	if (useSwimlanes) {
+		for (const dt of deviceTimelines) {
+			const lane = document.createElement("div");
+			lane.className = "timeline-swimlane";
+
+			const labelCol = document.createElement("div");
+			labelCol.className = "swimlane-label";
+			const devName = deviceDisplayName(dt.device_id);
+			const btn = document.createElement("button");
+			btn.type = "button";
+			btn.className = "swimlane-device-btn";
+			btn.dataset.jumpDevice = dt.device_id;
+			btn.title = `View ${devName} only`;
+			btn.textContent = devName;
+
+			const meta = document.createElement("div");
+			meta.className = "swimlane-meta";
+			meta.textContent = `${fmtDuration(dt.total_screen_on_ms)} screen`;
+
+			labelCol.append(btn, meta);
+
+			const track = document.createElement("div");
+			track.className = "timeline swimlane-track";
+			const devBuckets = dt.buckets ?? [];
+			devBuckets.forEach((db, idx) => {
+				track.appendChild(buildBucketColumn(db, idx, devName));
+			});
+
+			lane.append(labelCol, track);
+			timeline.appendChild(lane);
+		}
+	} else {
+		buckets.forEach((b, idx) => {
+			timeline.appendChild(buildBucketColumn(b, idx));
+		});
+	}
 
 	if (pendingPeriodNav) {
 		const target = pendingPeriodNav;
@@ -2432,13 +2691,51 @@ function renderSummary(data: TimelineSummary): void {
 
 	renderAxisLabels(axis, buckets, multiDay);
 
-	renderAppTotalsTable("appTableWrap", data.app_totals);
+	// Build per-device breakdown maps for totals tables when viewing multiple devices.
+	const appByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
+	const pipByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
+	const lockedByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
+	if (isMultiDevice) {
+		for (const dt of deviceTimelines) {
+			for (const a of dt.app_totals ?? []) {
+				const list = appByDev.get(a.package_name) ?? [];
+				list.push({ deviceId: dt.device_id, ms: a.duration_ms });
+				appByDev.set(a.package_name, list);
+			}
+			for (const p of dt.pip_totals ?? []) {
+				const k = `${p.pip_package}\u0000${p.under_package}`;
+				const list = pipByDev.get(k) ?? [];
+				list.push({ deviceId: dt.device_id, ms: p.duration_ms });
+				pipByDev.set(k, list);
+			}
+			for (const l of dt.locked_media_totals ?? []) {
+				const k = `${l.package_name}\u0000${l.audio_output}`;
+				const list = lockedByDev.get(k) ?? [];
+				list.push({ deviceId: dt.device_id, ms: l.duration_ms });
+				lockedByDev.set(k, list);
+			}
+		}
+	}
+	const renderDevPills = (
+		entries: readonly { deviceId: string; ms: number }[] | undefined,
+	): string => {
+		if (!isMultiDevice || !entries || entries.length === 0) return "";
+		const chips = entries
+			.filter((e) => e.ms > 0)
+			.map((e) => renderDeviceChip(e.deviceId, fmtDuration(e.ms)))
+			.join("");
+		return chips ? `<div class="device-sub-pills">${chips}</div>` : "";
+	};
+
+	renderAppTotalsTable("appTableWrap", data.app_totals, (pkg) =>
+		renderDevPills(appByDev.get(pkg)),
+	);
 	renderTable(
 		"pipTableWrap",
 		data.pip_totals,
 		["PiP App", "Over App", "Duration"],
 		(r) => [
-			`<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div></div>`,
+			`<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div>${renderDevPills(pipByDev.get(`${r.pip_package}\u0000${r.under_package}`))}</div>`,
 			`<div class="app-cell" title="${escapeHtml(r.under_package || "Home / System")}"><div class="app-title">${escapeHtml(r.under_app_label || "Home / System")}</div></div>`,
 			`<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
 		],
@@ -2448,7 +2745,7 @@ function renderSummary(data: TimelineSummary): void {
 		data.locked_media_totals,
 		["Media App", "Output", "Duration"],
 		(r) => [
-			`<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div></div>`,
+			`<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div>${renderDevPills(lockedByDev.get(`${r.package_name}\u0000${r.audio_output}`))}</div>`,
 			escapeHtml(r.audio_output),
 			`<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
 		],
@@ -2463,6 +2760,7 @@ function renderSummary(data: TimelineSummary): void {
 
 	const combined: CombinedSessionRow[] = [
 		...(data.pip_sessions ?? []).map((s) => ({
+			deviceId: s.device_id,
 			start: s.start_ms,
 			end: s.end_ms,
 			durationMs: s.end_ms - s.start_ms,
@@ -2474,6 +2772,7 @@ function renderSummary(data: TimelineSummary): void {
 			const outputText = s.audio_outputs.join(", ");
 			const outputSuffix = outputText ? ` (${outputText})` : "";
 			return {
+				deviceId: s.device_id,
 				start: s.start_ms,
 				end: s.end_ms,
 				durationMs: s.duration_ms,
@@ -2494,13 +2793,24 @@ function renderSummary(data: TimelineSummary): void {
 	renderTable(
 		"sessionListWrap",
 		combined,
-		["Time", "Type", "Details", "Duration"],
-		(r) => [
-			`${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
-			escapeHtml(r.kind),
-			escapeHtml(r.desc),
-			fmtDuration(r.durationMs),
-		],
+		isMultiDevice
+			? ["Time", "Device", "Type", "Details", "Duration"]
+			: ["Time", "Type", "Details", "Duration"],
+		(r) =>
+			isMultiDevice
+				? [
+						`${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
+						renderDeviceChip(r.deviceId),
+						escapeHtml(r.kind),
+						escapeHtml(r.desc),
+						fmtDuration(r.durationMs),
+					]
+				: [
+						`${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
+						escapeHtml(r.kind),
+						escapeHtml(r.desc),
+						fmtDuration(r.durationMs),
+					],
 	);
 
 	const rawMedia = data.media_sessions ?? data.locked_media_sessions ?? [];
@@ -2523,7 +2833,9 @@ function renderSummary(data: TimelineSummary): void {
 	renderTable(
 		"mediaSessionsWrap",
 		allMedia,
-		["Time", "App", "Title / Artist", "State / Output", "Duration"],
+		isMultiDevice
+			? ["Time", "Device", "App", "Title / Artist", "State / Output", "Duration"]
+			: ["Time", "App", "Title / Artist", "State / Output", "Duration"],
 		(s) => {
 			const trackText =
 				s.tracks.length > 0
@@ -2535,13 +2847,23 @@ function renderSummary(data: TimelineSummary): void {
 			const outputLabel = outputText
 				? ` <span class="mono">${escapeHtml(outputText)}</span>`
 				: "";
-			return [
-				`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
-				`<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`,
-				trackText,
-				`${statePill}${outputLabel}`,
-				`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
-			];
+			const appCell = `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`;
+			return isMultiDevice
+				? [
+						`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+						renderDeviceChip(s.device_id),
+						appCell,
+						trackText,
+						`${statePill}${outputLabel}`,
+						`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+					]
+				: [
+						`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+						appCell,
+						trackText,
+						`${statePill}${outputLabel}`,
+						`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+					];
 		},
 	);
 
@@ -2556,18 +2878,29 @@ function renderSummary(data: TimelineSummary): void {
 	renderTable(
 		"hotspotTableWrap",
 		hotspots,
-		["Time", "Source", "Duration"],
-		(h) => [
-			`${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
-			escapeHtml(h.source),
-			fmtDuration(h.end_ms - h.start_ms),
-		],
+		isMultiDevice
+			? ["Time", "Device", "Source", "Duration"]
+			: ["Time", "Source", "Duration"],
+		(h) =>
+			isMultiDevice
+				? [
+						`${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
+						renderDeviceChip(h.device_id),
+						escapeHtml(h.source),
+						fmtDuration(h.end_ms - h.start_ms),
+					]
+				: [
+						`${fmtDateTime(h.start_ms, multiDay)}-${fmtClock(h.end_ms)}`,
+						escapeHtml(h.source),
+						fmtDuration(h.end_ms - h.start_ms),
+					],
 	);
 }
 
 function renderAppTotalsTable(
 	targetId: string,
 	rows: readonly AppTotal[] | undefined,
+	renderExtra?: (pkg: string) => string,
 ): void {
 	const wrap = requireElement<HTMLElement>(targetId);
 	if (!rows || rows.length === 0) {
@@ -2579,11 +2912,13 @@ function renderAppTotalsTable(
 		.map((r) => {
 			const label = escapeHtml(r.app_label || r.package_name);
 			const pkg = escapeHtml(r.package_name);
+			const extra = renderExtra ? renderExtra(r.package_name) : "";
 			return (
 				`<tr>` +
 				`<td><div class="app-cell" title="${pkg}">` +
 				`<div class="app-title">${label}</div>` +
 				`<div class="app-pkg">${pkg}</div>` +
+				extra +
 				`</div></td>` +
 				`<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
 				`</tr>`
@@ -2663,6 +2998,7 @@ const initialUrlState = parseDashboardUrlState(
 	allowedBucketValues,
 );
 pendingUrlTarget = initialUrlState.target;
+timelineLayout = initialUrlState.layout;
 
 dateInput.value = initialUrlState.date || todayLocalISO();
 syncDayNavButtons();
@@ -2841,6 +3177,7 @@ function syncUrlState(push = false): void {
 		date: dateInput.value,
 		days: rangeSelect.value,
 		bucket: bucketSelect.value,
+		layout: timelineLayout,
 	});
 	const curUrl = `${window.location.pathname}${window.location.search}${window.location.hash}`;
 	if (nextUrl === curUrl) {
@@ -2857,6 +3194,30 @@ function syncUrlState(push = false): void {
 	}
 }
 
+function setTimelineLayout(next: "device" | "combined"): void {
+	if (timelineLayout === next) return;
+	timelineLayout = next;
+	syncUrlState(false);
+	if (lastSummaryData) {
+		renderSummary(lastSummaryData);
+	}
+}
+
+timelineLayoutByDeviceBtn?.addEventListener("click", () => {
+	setTimelineLayout("device");
+});
+timelineLayoutCombinedBtn?.addEventListener("click", () => {
+	setTimelineLayout("combined");
+});
+dashboardView.addEventListener("click", (ev: MouseEvent) => {
+	const target = ev.target as HTMLElement | null;
+	const btn = target?.closest<HTMLElement>("[data-jump-device]");
+	const devId = btn?.dataset.jumpDevice;
+	if (devId) {
+		jumpToSingleDevice(devId);
+	}
+});
+
 function applyUrlStateFromLocation(): void {
 	const state = parseDashboardUrlState(
 		window.location.search,
@@ -2867,6 +3228,12 @@ function applyUrlStateFromLocation(): void {
 	setActiveView(state.view, false);
 
 	let timelineDirty = false;
+	if (state.layout !== timelineLayout) {
+		timelineLayout = state.layout;
+		if (lastSummaryData) {
+			renderSummary(lastSummaryData);
+		}
+	}
 	if (state.date && state.date !== dateInput.value) {
 		dateInput.value = state.date;
 		syncDayNavButtons();

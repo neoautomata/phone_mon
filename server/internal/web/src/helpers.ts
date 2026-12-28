@@ -95,6 +95,7 @@ interface HoldRepeatTiming {
 
 interface MediaSessionInput {
 	id: string;
+	device_id?: string;
 	package_name: string;
 	app_label: string;
 	start_ms: number;
@@ -106,6 +107,7 @@ interface MediaSessionInput {
 }
 
 interface DisplayMediaSession {
+	device_id?: string;
 	package_name: string;
 	app_label: string;
 	start_ms: number;
@@ -134,6 +136,7 @@ interface DashboardUrlState {
 	date: string;
 	days: string;
 	bucket: string;
+	layout: "device" | "combined";
 }
 
 interface PhoneMonHelpersModule {
@@ -979,11 +982,11 @@ interface Window {
 
 		for (const s of sessions) {
 			if (s.screen_state === "locked") {
-				const pkg = s.package_name || "";
-				let pkgList = lockedByPkg[pkg];
+				const pkgKey = `${s.device_id || ""}\u0000${s.package_name || ""}`;
+				let pkgList = lockedByPkg[pkgKey];
 				if (!pkgList) {
 					pkgList = [];
-					lockedByPkg[pkg] = pkgList;
+					lockedByPkg[pkgKey] = pkgList;
 				}
 				pkgList.push(s);
 			} else {
@@ -992,6 +995,7 @@ interface Window {
 		}
 
 		interface LockedGroup {
+			device_id?: string;
 			package_name: string;
 			start_ms: number;
 			end_ms: number;
@@ -1002,8 +1006,8 @@ interface Window {
 		const groupsByPkg: Record<string, LockedGroup[]> = Object.create(null);
 		const allGroups: LockedGroup[] = [];
 
-		for (const pkg of Object.keys(lockedByPkg)) {
-			const rawList = lockedByPkg[pkg];
+		for (const pkgKey of Object.keys(lockedByPkg)) {
+			const rawList = lockedByPkg[pkgKey];
 			if (!rawList) continue;
 			const list = rawList
 				.slice()
@@ -1018,7 +1022,8 @@ interface Window {
 					prev.locked.push(s);
 				} else {
 					const g: LockedGroup = {
-						package_name: pkg,
+						device_id: s.device_id,
+						package_name: s.package_name || "",
 						start_ms: s.start_ms,
 						end_ms: s.end_ms,
 						locked: [s],
@@ -1028,15 +1033,15 @@ interface Window {
 					allGroups.push(g);
 				}
 			}
-			groupsByPkg[pkg] = pkgGroups;
+			groupsByPkg[pkgKey] = pkgGroups;
 		}
 
 		const result: DisplayMediaSession[] = [];
 		const unabsorbedUnlocked: MediaSessionInput[] = [];
 
 		for (const u of unlocked) {
-			const pkg = u.package_name || "";
-			const pkgGroups = groupsByPkg[pkg];
+			const pkgKey = `${u.device_id || ""}\u0000${u.package_name || ""}`;
+			const pkgGroups = groupsByPkg[pkgKey];
 			const durMs = Math.max(0, u.end_ms - u.start_ms);
 			let absorbed = false;
 			if (pkgGroups && durMs < gapLimit) {
@@ -1057,14 +1062,14 @@ interface Window {
 			}
 		}
 
-		// Merge consecutive unlocked sessions for the same app and same track when the gap is strictly
+		// Merge consecutive unlocked sessions for the same device, app, and track when the gap is strictly
 		// less than gapLimit. Unlike locked sessions (which merge across tracks per app), unlocked
 		// sessions require matching track metadata so distinct videos remain separate rows while
 		// buffering, seek, or 15-minute sync-checkpoint splits of the same video collapse into one row.
 		const unlockedByKey: Record<string, MediaSessionInput[]> =
 			Object.create(null);
 		for (const u of unabsorbedUnlocked) {
-			const key = `${u.package_name || ""}\u0000${formatMediaTrack(u)}`;
+			const key = `${u.device_id || ""}\u0000${u.package_name || ""}\u0000${formatMediaTrack(u)}`;
 			let bucket = unlockedByKey[key];
 			if (!bucket) {
 				bucket = [];
@@ -1107,7 +1112,7 @@ interface Window {
 					pushUnique(outputs, m.audio_output);
 					pushUnique(tracks, formatMediaTrack(m));
 				}
-				result.push({
+				const entry: DisplayMediaSession = {
 					package_name: first.package_name,
 					app_label: resolveDisplayAppLabel(first.package_name, ug.members),
 					start_ms: ug.start_ms,
@@ -1117,7 +1122,11 @@ interface Window {
 					audio_outputs: outputs,
 					tracks,
 					merged_count: ug.members.length,
-				});
+				};
+				if (first.device_id) {
+					entry.device_id = first.device_id;
+				}
+				result.push(entry);
 			}
 		}
 
@@ -1131,7 +1140,7 @@ interface Window {
 				pushUnique(outputs, m.audio_output);
 				pushUnique(tracks, formatMediaTrack(m));
 			}
-			result.push({
+			const entry: DisplayMediaSession = {
 				package_name: g.package_name,
 				app_label: resolveDisplayAppLabel(g.package_name, members),
 				start_ms: g.start_ms,
@@ -1141,7 +1150,11 @@ interface Window {
 				audio_outputs: outputs,
 				tracks,
 				merged_count: members.length,
-			});
+			};
+			if (g.device_id) {
+				entry.device_id = g.device_id;
+			}
+			result.push(entry);
 		}
 
 		result.sort(
@@ -1345,7 +1358,10 @@ interface Window {
 		const bucket =
 			rawBucket && allowedBuckets.includes(rawBucket) ? rawBucket : "";
 
-		return { view, target, date, days, bucket };
+		const layout: "device" | "combined" =
+			params.layout === "combined" ? "combined" : "device";
+
+		return { view, target, date, days, bucket, layout };
 	}
 
 	function buildDashboardUrl(
@@ -1373,6 +1389,9 @@ interface Window {
 		}
 		if (state.bucket && /^\d+$/.test(state.bucket)) {
 			push("bucket", state.bucket);
+		}
+		if (state.layout === "combined") {
+			push("layout", "combined");
 		}
 		const base = pathname || "/";
 		return pairs.length > 0 ? `${base}?${pairs.join("&")}` : base;

@@ -1333,20 +1333,22 @@ test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, d
 			date: "2026-12-27",
 			days: "7",
 			bucket: "15",
+			layout: "device",
 		},
 	);
 
-	// Settings view is persisted via ?view=settings and preserves dashboard filters.
+	// Settings view + combined layout are persisted in URL.
 	const settingsUrl = H.buildDashboardUrl("/", {
 		view: "settings",
 		target: "devices:win-1,pixel-7a",
 		date: "2026-12-28",
 		days: "1",
 		bucket: "5",
+		layout: "combined",
 	});
 	assert.equal(
 		settingsUrl,
-		"/?view=settings&target=devices%3Awin-1%2Cpixel-7a&date=2026-12-28&days=1&bucket=5",
+		"/?view=settings&target=devices%3Awin-1%2Cpixel-7a&date=2026-12-28&days=1&bucket=5&layout=combined",
 	);
 	assert.deepEqual(
 		{
@@ -1363,6 +1365,7 @@ test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, d
 			date: "2026-12-28",
 			days: "1",
 			bucket: "5",
+			layout: "combined",
 		},
 	);
 
@@ -1377,7 +1380,7 @@ test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, d
 	assert.deepEqual(
 		{
 			...H.parseDashboardUrlState(
-				"?view=unknown&target=bad&date=2099-01-01&days=30&bucket=999",
+				"?view=unknown&target=bad&date=2099-01-01&days=30&bucket=999&layout=other",
 				"",
 				"2026-12-28",
 				["5", "15", "60"],
@@ -1389,10 +1392,40 @@ test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, d
 			date: "2026-12-28",
 			days: "",
 			bucket: "",
+			layout: "device",
 		},
 	);
 	assert.equal(
 		H.parseDashboardUrlState("?date=2026-02-30", "", "2026-12-28").date,
 		"",
 	);
+});
+
+test("mergeMediaSessionsForDisplay keeps sessions from different devices separate", () => {
+	const base = 1_760_000_000_000;
+	const merged = H.mergeMediaSessionsForDisplay([
+		{
+			id: "m1",
+			device_id: "pixel-7a",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: base,
+			end_ms: base + 60_000,
+			screen_state: "locked",
+			audio_output: "earphones_bt",
+		},
+		{
+			id: "m2",
+			device_id: "family-pc",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: base + 10_000,
+			end_ms: base + 70_000,
+			screen_state: "locked",
+			audio_output: "speaker",
+		},
+	]);
+	assert.equal(merged.length, 2);
+	const devIds = Array.from(merged, (m) => m.device_id).sort();
+	assert.deepEqual(devIds, ["family-pc", "pixel-7a"]);
 });

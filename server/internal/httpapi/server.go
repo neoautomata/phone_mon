@@ -1894,11 +1894,18 @@ func handleTimeline(store storage.Store, now func() time.Time) http.HandlerFunc 
 				return
 			}
 		}
+		nowMs := now().UnixMilli()
 		summary := aggregate.BuildTimeline(startMs, endMs, bucketMin, data.AppSessions, data.PipSessions, data.MediaSessions)
 		aggregate.AttachHotspot(&summary, data.HotspotSessions)
 		aggregate.AttachHealthWithOptions(&summary, data.Heartbeats, data.ServerCheckins, data.DeviceIDs, data.IrregularDeviceIDs)
-		aggregate.AttachMissedCheckinsWithOptions(&summary, data.Heartbeats, data.ServerCheckins, now().UnixMilli(), data.IrregularDeviceIDs)
+		aggregate.AttachMissedCheckinsWithOptions(&summary, data.Heartbeats, data.ServerCheckins, nowMs, data.IrregularDeviceIDs)
 		aggregate.AttachTamperEvents(&summary, data.TamperEvents)
+		summary.DeviceTimelines = aggregate.BuildDeviceTimelines(
+			startMs, endMs, bucketMin, nowMs,
+			data.DeviceIDs, data.IrregularDeviceIDs,
+			data.AppSessions, data.PipSessions, data.MediaSessions, data.HotspotSessions,
+			data.Heartbeats, data.ServerCheckins, data.TamperEvents,
+		)
 		writeJSON(w, http.StatusOK, summary)
 	}
 }

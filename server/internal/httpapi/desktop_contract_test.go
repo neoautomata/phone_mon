@@ -239,3 +239,93 @@ func TestPingReturnsLastReportedPointMsAfterReport(t *testing.T) {
 		t.Fatalf("ping last_reported_point_ms = %d, want %d", pingBody.LastReportedPointMs, wantCursor)
 	}
 }
+
+func TestMultiDeviceTimelineIncludesPerDeviceSwimlanesAndSessionDeviceIDs(t *testing.T) {
+	store := openTestStore(t)
+	nowMs := int64(1_760_000_600_000)
+	h := httpapi.NewHandler(httpapi.Config{
+		Store:             store,
+		IngestPrefix:      "/ingest/v1",
+		ClientCertHeader:  "X-Client-Cert-CN",
+		RequireCertHeader: true,
+		RequireDeviceSig:  false,
+		Now:               func() time.Time { return time.UnixMilli(nowMs) },
+	})
+
+	postBatch := func(devID string, batch model.ReportBatch) {
+		t.Helper()
+		raw, err := json.Marshal(batch)
+		if err != nil {
+			t.Fatalf("marshal batch: %v", err)
+		}
+		req := httptest.NewRequest(http.MethodPost, "/ingest/v1/report", bytes.NewReader(raw))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-Client-Cert-CN", devID)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("report %s failed: %d %s", devID, rec.Code, rec.Body.String())
+		}
+	}
+
+	postBatch("pixel-7a", model.ReportBatch{
+		BatchID:     "b-pixel",
+		DeviceID:    "pixel-7a",
+		DeviceLabel: "Pixel 7a",
+		SentAtMs:    nowMs,
+		AppSessions: []model.AppSession{{
+			ID: "a-px", PackageName: "com.whatsapp", AppLabel: "WhatsApp",
+			StartMs: nowMs - 120_000, EndMs: nowMs - 60_000, Category: "foreground",
+		}},
+		MediaSessions: []model.MediaSession{{
+			ID: "m-px", PackageName: "com.spotify.music", AppLabel: "Spotify",
+			StartMs: nowMs - 120_000, EndMs: nowMs - 60_000, ScreenState: "locked", AudioOutput: "earphones_bt",
+		}},
+	})
+	postBatch("family-pc", model.ReportBatch{
+		BatchID:     "b-pc",
+		DeviceID:    "family-pc",
+		DeviceLabel: "Family PC",
+		SentAtMs:    nowMs,
+		AppSessions: []model.AppSession{{
+			ID: "a-pc", PackageName: "win.chrome.exe", AppLabel: "Chrome",
+			StartMs: nowMs - 120_000, EndMs: nowMs - 60_000, Category: "foreground",
+		}},
+		HotspotSessions: []model.HotspotSession{{
+			ID: "h-pc", StartMs: nowMs - 90_000, EndMs: nowMs - 60_000, Source: "interface",
+		}},
+	})
+
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/api/v1/timeline?device_id=pixel-7a&device_id=family-pc&start_ms="+strconv.FormatInt(nowMs-300_000, 10)+"&end_ms="+strconv.FormatInt(nowMs, 10)+"&bucket_minutes=5",
+		nil,
+	)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("multi-device timeline failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var resp struct {
+		MediaSessions   []model.MediaSession   `json:"media_sessions"`
+		HotspotSessions []model.HotspotSession `json:"hotspot_sessions"`
+		DeviceTimelines []struct {
+			DeviceID          string `json:"device_id"`
+			TotalForegroundMs int64  `json:"total_foreground_ms"`
+			TotalHotspotMs    int64  `json:"total_hotspot_ms"`
+		} `json:"device_timelines"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatalf("decode timeline: %v", err)
+	}
+	if len(resp.DeviceTimelines) != 2 {
+		t.Fatalf("expected 2 device_timelines, got %+v", resp.DeviceTimelines)
+	}
+	if len(resp.MediaSessions) != 1 || resp.MediaSessions[0].DeviceID != "pixel-7a" {
+		t.Fatalf("expected media session attributed to pixel-7a, got %+v", resp.MediaSessions)
+	}
+	if len(resp.HotspotSessions) != 1 || resp.HotspotSessions[0].DeviceID != "family-pc" {
+		t.Fatalf("expected hotspot session attributed to family-pc, got %+v", resp.HotspotSessions)
+	}
+}
