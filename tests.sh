@@ -7,6 +7,7 @@ CDPATH=""
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 RUN_GO=1
+RUN_WINE=1
 RUN_WEB=1
 RUN_ANDROID=1
 RUN_SMOKE=1
@@ -23,10 +24,12 @@ Usage: ./tests.sh [options]
 
 Options:
   --skip-go        Skip server and desktop Go tests and builds.
+  --skip-wine      Skip Windows Go tests under Wine.
   --skip-web       Skip TypeScript typecheck and Node web tests.
   --skip-android   Skip Android Gradle unit tests.
   --skip-smoke     Skip live server smoke tests.
   --only-go        Run only Go tests and cross-OS builds.
+  --only-wine      Run only Windows Go tests under Wine.
   --only-web       Run only TypeScript and Node web tests.
   --only-android   Run only Android Gradle unit tests.
   --only-smoke     Run only live server smoke tests.
@@ -38,6 +41,7 @@ EOF
 enable_only_mode() {
   if [[ "$ONLY_SET" -eq 0 ]]; then
     RUN_GO=0
+    RUN_WINE=0
     RUN_WEB=0
     RUN_ANDROID=0
     RUN_SMOKE=0
@@ -49,6 +53,9 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --skip-go)
       RUN_GO=0
+      ;;
+    --skip-wine)
+      RUN_WINE=0
       ;;
     --skip-web)
       RUN_WEB=0
@@ -62,6 +69,10 @@ while [[ $# -gt 0 ]]; do
     --only-go)
       enable_only_mode
       RUN_GO=1
+      ;;
+    --only-wine)
+      enable_only_mode
+      RUN_WINE=1
       ;;
     --only-web)
       enable_only_mode
@@ -126,6 +137,44 @@ if [[ "$RUN_GO" -eq 1 ]]; then
       CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go build -o /dev/null ./cmd/phonemon-winservice
       CGO_ENABLED=0 GOOS=windows GOARCH=arm64 go build -o /dev/null ./cmd/phonemon-winservice
     )
+  fi
+fi
+
+if [[ "$RUN_WINE" -eq 1 ]]; then
+  echo "=== 1w. Windows-native Go tests under Wine ==="
+  if [[ -d "$ROOT_DIR/desktop" ]] && command -v wine >/dev/null 2>&1; then
+    WINE_VER_MAJOR="$(wine --version 2>/dev/null | sed -n 's/^wine-\([0-9][0-9]*\).*/\1/p' || true)"
+    if [[ -n "$WINE_VER_MAJOR" && "$WINE_VER_MAJOR" -ge 9 ]]; then
+      WINE_TMP_DIR="$(mktemp -d)"
+      WINE_PREFIX_DIR="$WINE_TMP_DIR/prefix"
+      mkdir -p "$WINE_PREFIX_DIR"
+      (
+        trap 'WINEPREFIX="$WINE_PREFIX_DIR" wineserver -k >/dev/null 2>&1 || true; rm -rf -- "$WINE_TMP_DIR"' EXIT
+        cd -- "$ROOT_DIR/desktop"
+        WIN_PKGS=(
+          ./internal/win/classify
+          ./internal/win/eventlog
+          ./internal/win/ipc
+          ./internal/win/mediahelper
+          ./internal/win/netwatch
+          ./internal/win/service
+          ./internal/win/sysclock
+          ./internal/win/uihelper
+        )
+        for pkg in "${WIN_PKGS[@]}"; do
+          name="${pkg##*/}"
+          exe="$WINE_TMP_DIR/${name}.test.exe"
+          CGO_ENABLED=0 GOOS=windows GOARCH=amd64 go test -c -o "$exe" "$pkg"
+          echo "--- wine $pkg ---"
+          WINEDEBUG=-all WINEPREFIX="$WINE_PREFIX_DIR" WINEARCH=win64 WINEDLLOVERRIDES="mscoree,mshtml=" \
+            wine "$exe" -test.v -test.count=1
+        done
+      )
+    else
+      echo "Skipping Wine tests: Wine 9+ is required for Go 1.24+ bcryptprimitives.dll (found: $(wine --version 2>/dev/null || echo unknown))."
+    fi
+  else
+    echo "Skipping Wine tests: wine not found."
   fi
 fi
 
