@@ -35,8 +35,6 @@ const (
 	wtsActiveState         = 0 // WTSActive
 	wtsDisconnectedState   = 4 // WTSDisconnected
 	wtsSessionInfoEx       = 25
-	wtsSessionStateLock    = 0
-	wtsSessionStateUnlock  = 1
 	helperStaleMs          = 30 * 1000
 )
 
@@ -46,15 +44,8 @@ type wtsSessionInfoW struct {
 	State          uint32
 }
 
-type wtsInfoExHeader struct {
-	Level        uint32
-	SessionID    uint32
-	SessionState uint32
-	SessionFlags int32
-}
-
 func querySessionLockState(sessionID uint32) sessionLockState {
-	var info *wtsInfoExHeader
+	var info *byte
 	var bytesReturned uint32
 	// Win32 WTSQuerySessionInformationW returns 0 on failure.
 	r1, _, _ := procWTSQuerySessionInformationW.Call(
@@ -71,17 +62,7 @@ func querySessionLockState(sessionID uint32) sessionLockState {
 		// WTSFreeMemory has no error return value.
 		_, _, _ = procWTSFreeMemory.Call(uintptr(unsafe.Pointer(info)))
 	}()
-	if bytesReturned < uint32(unsafe.Sizeof(wtsInfoExHeader{})) || info.Level != 1 {
-		return lockStateUnknown
-	}
-	switch info.SessionFlags {
-	case wtsSessionStateLock:
-		return lockStateLocked
-	case wtsSessionStateUnlock:
-		return lockStateUnlocked
-	default:
-		return lockStateUnknown
-	}
+	return parseWTSInfoExLockState(unsafe.Slice(info, bytesReturned))
 }
 
 // enumerateLiveSessions returns active and disconnected non-zero WTS sessions with their

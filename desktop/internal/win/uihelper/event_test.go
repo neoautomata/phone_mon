@@ -99,7 +99,7 @@ func TestApplyEventAndJSONRoundtrip(t *testing.T) {
 	if len(snap.AppSessions) != 3 {
 		t.Fatalf("AppSessions len = %d, want 3 (screen_on + Chrome + wsl): %+v", len(snap.AppSessions), snap.AppSessions)
 	}
-	if len(snap.PipSessions) != 1 || snap.PipSessions[0].PipPackage != "win.vlc.exe" || snap.PipSessions[0].UnderPackage != "win.chrome.exe" {
+	if len(snap.PipSessions) != 1 || snap.PipSessions[0].PipPackage != "win.vlc.exe" || snap.PipSessions[0].UnderPackage != "win.chrome.exe" || snap.PipSessions[0].Source != "accessibility" {
 		t.Fatalf("unexpected PipSessions: %+v", snap.PipSessions)
 	}
 }

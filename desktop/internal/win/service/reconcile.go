@@ -1,6 +1,7 @@
 package service
 
 import (
+	"encoding/binary"
 	"fmt"
 	"sort"
 
@@ -16,6 +17,17 @@ const (
 	wtsSessionLogoff     = 6
 	wtsSessionLock       = 7
 	wtsSessionUnlock     = 8
+
+	// WTSINFOEXW layout on Windows (MSVC default 8-byte alignment for LARGE_INTEGER
+	// inside WTSINFOEX_LEVEL1_W):
+	//   offset  0..3:  DWORD Level
+	//   offset  4..7:  4 bytes of struct padding before WTSINFOEX_LEVEL_W union
+	//   offset  8..11: ULONG SessionId
+	//   offset 12..15: WTS_CONNECTSTATE_CLASS SessionState
+	//   offset 16..19: LONG SessionFlags
+	wtsInfoExMinBytes     = 20
+	wtsSessionStateLock   = 0
+	wtsSessionStateUnlock = 1
 )
 
 type sessionLockState int
@@ -25,6 +37,26 @@ const (
 	lockStateLocked
 	lockStateUnlocked
 )
+
+// parseWTSInfoExLockState extracts the session lock state from a raw Win32 WTSINFOEXW buffer.
+func parseWTSInfoExLockState(raw []byte) sessionLockState {
+	if len(raw) < wtsInfoExMinBytes {
+		return lockStateUnknown
+	}
+	level := binary.LittleEndian.Uint32(raw[0:4])
+	if level != 1 {
+		return lockStateUnknown
+	}
+	sessionFlags := int32(binary.LittleEndian.Uint32(raw[16:20]))
+	switch sessionFlags {
+	case wtsSessionStateLock:
+		return lockStateLocked
+	case wtsSessionStateUnlock:
+		return lockStateUnlocked
+	default:
+		return lockStateUnknown
+	}
+}
 
 type liveSession struct {
 	SessionID uint32

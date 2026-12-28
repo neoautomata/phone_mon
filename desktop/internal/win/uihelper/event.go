@@ -160,7 +160,7 @@ func ApplyEvent(accountID string, ev Event, eng *tracker.Engine, nowMs int64) st
 		if pipLabel == "" {
 			_, pipLabel = NormalizeApp(strings.TrimPrefix(pipID, "win."))
 		}
-		eng.SetPip(accountID, pipID, pipLabel, appID, appLabel, "win_topmost", nowMs)
+		eng.SetPip(accountID, pipID, pipLabel, appID, appLabel, "accessibility", nowMs)
 	} else {
 		eng.SetPip(accountID, "", "", "", "", "", nowMs)
 	}

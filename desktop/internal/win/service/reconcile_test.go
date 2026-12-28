@@ -1,12 +1,14 @@
 package service
 
 import (
+	"encoding/binary"
 	"errors"
 	"sync"
 	"testing"
 
 	"phone_mon/desktop/internal/config"
 	"phone_mon/desktop/internal/tracker"
+	"phone_mon/desktop/internal/win/uihelper"
 )
 
 func testMonitoredUsers() map[string]config.MonitoredUser {
@@ -329,4 +331,127 @@ func TestReconcileSessions_ConcurrentRaceSafe(t *testing.T) {
 		}(i)
 	}
 	wg.Wait()
+}
+
+func makeRawWTSInfoEx(level, sessionID, sessionState uint32, sessionFlags int32) []byte {
+	// Mirror MSVC WTSINFOEXW layout:
+	//   offset  0..3:  DWORD Level
+	//   offset  4..7:  4 bytes of padding before 8-byte aligned WTSINFOEX_LEVEL_W
+	//   offset  8..11: ULONG SessionId
+	//   offset 12..15: WTS_CONNECTSTATE_CLASS SessionState
+	//   offset 16..19: LONG SessionFlags
+	buf := make([]byte, 32)
+	binary.LittleEndian.PutUint32(buf[0:4], level)
+	binary.LittleEndian.PutUint32(buf[8:12], sessionID)
+	binary.LittleEndian.PutUint32(buf[12:16], sessionState)
+	binary.LittleEndian.PutUint32(buf[16:20], uint32(sessionFlags))
+	return buf
+}
+
+func TestParseWTSInfoExLockState(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+		want sessionLockState
+	}{
+		{
+			// Active unlocked session has SessionState=0 (WTSActive) at offset 12 and
+			// SessionFlags=1 (WTS_SESSIONSTATE_UNLOCK) at offset 16.
+			name: "active unlocked session",
+			raw:  makeRawWTSInfoEx(1, 1, 0, 1),
+			want: lockStateUnlocked,
+		},
+		{
+			name: "active locked session",
+			raw:  makeRawWTSInfoEx(1, 1, 0, 0),
+			want: lockStateLocked,
+		},
+		{
+			name: "disconnected locked session",
+			raw:  makeRawWTSInfoEx(1, 2, 4, 0),
+			want: lockStateLocked,
+		},
+		{
+			name: "disconnected unlocked session",
+			raw:  makeRawWTSInfoEx(1, 2, 4, 1),
+			want: lockStateUnlocked,
+		},
+		{
+			name: "unknown flags -1",
+			raw:  makeRawWTSInfoEx(1, 1, 0, -1),
+			want: lockStateUnknown,
+		},
+		{
+			name: "unknown flags 2",
+			raw:  makeRawWTSInfoEx(1, 1, 0, 2),
+			want: lockStateUnknown,
+		},
+		{
+			name: "unsupported level 0",
+			raw:  makeRawWTSInfoEx(0, 1, 0, 1),
+			want: lockStateUnknown,
+		},
+		{
+			name: "unsupported level 2",
+			raw:  makeRawWTSInfoEx(2, 1, 0, 1),
+			want: lockStateUnknown,
+		},
+		{
+			name: "nil buffer",
+			raw:  nil,
+			want: lockStateUnknown,
+		},
+		{
+			name: "truncated 16-byte buffer missing padded SessionFlags",
+			raw:  makeRawWTSInfoEx(1, 1, 0, 1)[:16],
+			want: lockStateUnknown,
+		},
+		{
+			name: "truncated 19-byte buffer",
+			raw:  makeRawWTSInfoEx(1, 1, 0, 1)[:19],
+			want: lockStateUnknown,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := parseWTSInfoExLockState(tc.raw); got != tc.want {
+				t.Fatalf("parseWTSInfoExLockState() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestReconcileSessions_RawWTSInfoExActiveUnlockedRecordsUsage(t *testing.T) {
+	monitored := testMonitoredUsers()
+	childSID := "S-1-5-21-1000-1001"
+	eng := tracker.NewEngine(map[string]string{childSID: "win-child-a"})
+
+	// Simulate an active unlocked Windows 11 session (SessionState=WTSActive=0, SessionFlags=UNLOCK=1).
+	raw := makeRawWTSInfoEx(1, 1, 0, 1)
+	lockState := parseWTSInfoExLockState(raw)
+	if lockState != lockStateUnlocked {
+		t.Fatalf("parseWTSInfoExLockState = %v, want lockStateUnlocked", lockState)
+	}
+
+	res := reconcileSessions(nil, []liveSession{
+		{SessionID: 1, SID: childSID, Active: true, LockState: lockState},
+	}, monitored, 0)
+	if res.NextSessions[1].Locked {
+		t.Fatalf("expected active unlocked session to have Locked=false")
+	}
+
+	t0 := int64(1_760_000_000_000)
+	eng.SetScreenActive(childSID, true, t0)
+	uihelper.ApplyEvent(childSID, uihelper.Event{
+		Type:    "focus",
+		TSMs:    t0,
+		ExePath: `C:\Program Files\Google\Chrome\Application\chrome.exe`,
+		IdleMs:  100,
+	}, eng, t0)
+
+	snap := eng.FlushAndChunk("win-child-a", t0+60_000)
+	if len(snap.AppSessions) != 2 {
+		t.Fatalf("expected screen_on and foreground sessions, got %+v", snap.AppSessions)
+	}
 }

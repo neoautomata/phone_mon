@@ -39,7 +39,7 @@ func Evaluate(icssvcRunning bool, adapters []AdapterInfo) Snapshot {
 			if classify.IsMobileHotspotActive(false, icssvcRunning, isWifiDirect, ip) {
 				snap.HotspotActive = true
 				if snap.HotspotSource == "" {
-					snap.HotspotSource = "ics"
+					snap.HotspotSource = "interface"
 				}
 			}
 		}
@@ -48,7 +48,7 @@ func Evaluate(icssvcRunning bool, adapters []AdapterInfo) Snapshot {
 		if isTether {
 			snap.HotspotActive = true
 			if snap.HotspotSource == "" {
-				snap.HotspotSource = "usb_tether"
+				snap.HotspotSource = "interface"
 			}
 		}
 		if isVPN && desc != "" {

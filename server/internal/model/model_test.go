@@ -349,6 +349,7 @@ func TestReportBatchValidateExtended(t *testing.T) {
 					{TimestampMs: 1700000060000, Source: "sleep", DeviceClass: "desktop", Platform: "windows", OSVersion: "Windows 11 24H2"},
 					{TimestampMs: 1700000120000, Source: "wake", DeviceClass: "desktop", Platform: "linux"},
 					{TimestampMs: 1700000180000, Source: "user_logout", DeviceClass: "desktop", Platform: "windows"},
+					{TimestampMs: 1700000240000, Source: "update", DeviceClass: "desktop", Platform: "windows"},
 				}
 			},
 		},
@@ -528,6 +529,7 @@ func TestIsDesktopInactiveSource(t *testing.T) {
 		{source: "lock", want: false},
 		{source: "unlock", want: false},
 		{source: "boot", want: false},
+		{source: "update", want: false},
 		{source: "", want: false},
 	}
 

@@ -22,8 +22,8 @@ func TestEvaluateHotspotAndVPN(t *testing.T) {
 	}
 
 	snap := Evaluate(true, adapters)
-	if !snap.HotspotActive || snap.HotspotSource != "ics" {
-		t.Fatalf("expected active ICS hotspot, got %+v", snap)
+	if !snap.HotspotActive || snap.HotspotSource != "interface" {
+		t.Fatalf("expected active ICS hotspot with source interface, got %+v", snap)
 	}
 	if len(snap.VPNAlerts) != 1 || snap.VPNAlerts[0] != "win_vpn_adapter:wireguard tunnel" {
 		t.Fatalf("unexpected VPNAlerts: %+v", snap.VPNAlerts)
@@ -37,7 +37,7 @@ func TestEvaluateHotspotAndVPN(t *testing.T) {
 			Up:          true,
 		},
 	})
-	if !tetherSnap.HotspotActive || tetherSnap.HotspotSource != "usb_tether" {
-		t.Fatalf("expected usb_tether hotspot, got %+v", tetherSnap)
+	if !tetherSnap.HotspotActive || tetherSnap.HotspotSource != "interface" {
+		t.Fatalf("expected USB tether hotspot with source interface, got %+v", tetherSnap)
 	}
 }

@@ -95,7 +95,7 @@ type Heartbeat struct {
 	AndroidSDK                int    `json:"android_sdk"`
 	DeviceModel               string `json:"device_model"`
 	ReportIntervalMinutes     int    `json:"report_interval_minutes,omitempty"`
-	Source                    string `json:"source,omitempty"`       // "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", or "unlock"
+	Source                    string `json:"source,omitempty"`       // "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", "unlock", or "update"
 	DeviceClass               string `json:"device_class,omitempty"` // "", "mobile", or "desktop"
 	Platform                  string `json:"platform,omitempty"`     // "", "android", "linux", or "windows"
 	OSVersion                 string `json:"os_version,omitempty"`
@@ -459,9 +459,9 @@ func validateHeartbeat(hb Heartbeat) error {
 		return fmt.Errorf("source must not exceed %d bytes", maxFieldBytes)
 	}
 	switch hb.Source {
-	case "", "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", "unlock":
+	case "", "periodic", "boot", "sync", "manual", "shutdown", "sleep", "wake", "user_login", "user_logout", "lock", "unlock", "update":
 	default:
-		return errors.New("source must be periodic, boot, sync, manual, shutdown, sleep, wake, user_login, user_logout, lock, or unlock")
+		return errors.New("source must be periodic, boot, sync, manual, shutdown, sleep, wake, user_login, user_logout, lock, unlock, or update")
 	}
 	switch hb.DeviceClass {
 	case "", "mobile", "desktop":
