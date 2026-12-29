@@ -60,6 +60,22 @@
         </select>
         <button id="refreshBtn" type="button" class="btn-primary">Refresh</button>
       </div>
+      <button id="themeToggleBtn" type="button" class="btn-icon" aria-label="Switch to light mode" title="Switch to light mode" aria-pressed="false">
+        <svg id="themeIconSun" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="4"></circle>
+          <path d="M12 2v2"></path>
+          <path d="M12 20v2"></path>
+          <path d="m4.93 4.93 1.41 1.41"></path>
+          <path d="m17.66 17.66 1.41 1.41"></path>
+          <path d="M2 12h2"></path>
+          <path d="M20 12h2"></path>
+          <path d="m6.34 17.66-1.41 1.41"></path>
+          <path d="m19.07 4.93-1.41 1.41"></path>
+        </svg>
+        <svg id="themeIconMoon" viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true" hidden>
+          <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"></path>
+        </svg>
+      </button>
       <button id="settingsBtn" type="button" class="btn-icon" aria-label="Open settings" title="Settings" aria-pressed="false">
         <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <circle cx="12" cy="12" r="3"></circle>
@@ -213,6 +229,22 @@
         </div>
         <button id="backToDashboardBtn" type="button">&larr; Back to Dashboard</button>
       </div>
+
+      <section class="card" id="appearancePanel">
+        <div class="section-head">
+          <h2>Appearance</h2>
+        </div>
+        <div class="appearance-row">
+          <div>
+            <div class="appearance-label">Color Theme</div>
+            <p class="appearance-desc">Choose light or dark mode. Your choice is saved in a browser cookie.</p>
+          </div>
+          <div class="segmented-toggle" role="group" aria-label="Color theme">
+            <button type="button" id="themeDarkBtn" class="seg-btn active" aria-pressed="true">Dark</button>
+            <button type="button" id="themeLightBtn" class="seg-btn" aria-pressed="false">Light</button>
+          </div>
+        </div>
+      </section>
 
       <section class="card" id="profilePanel">
         <div class="section-head">

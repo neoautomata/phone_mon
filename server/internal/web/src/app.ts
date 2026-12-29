@@ -231,6 +231,17 @@ const autoRefreshSelect = document.getElementById(
 	"autoRefreshSelect",
 ) as HTMLSelectElement | null;
 const refreshBtn = requireElement<HTMLButtonElement>("refreshBtn");
+const themeToggleBtn = document.getElementById(
+	"themeToggleBtn",
+) as HTMLButtonElement | null;
+const themeIconSun = document.getElementById("themeIconSun");
+const themeIconMoon = document.getElementById("themeIconMoon");
+const themeDarkBtn = document.getElementById(
+	"themeDarkBtn",
+) as HTMLButtonElement | null;
+const themeLightBtn = document.getElementById(
+	"themeLightBtn",
+) as HTMLButtonElement | null;
 const settingsBtn = requireElement<HTMLButtonElement>("settingsBtn");
 const backToDashboardBtn =
 	requireElement<HTMLButtonElement>("backToDashboardBtn");
@@ -297,6 +308,8 @@ const {
 	buildTimelineQueryParams,
 	parseDashboardUrlState,
 	buildDashboardUrl,
+	parseThemeCookie,
+	buildThemeCookie,
 } = H;
 
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
@@ -3276,6 +3289,50 @@ function setActiveView(view: "dashboard" | "settings", syncUrl = true): void {
 		syncUrlState(true);
 	}
 }
+
+let currentTheme: "light" | "dark" = "dark";
+
+function applyTheme(theme: "light" | "dark", persistCookie: boolean): void {
+	currentTheme = theme === "light" ? "light" : "dark";
+	document.documentElement.dataset.theme = currentTheme;
+	const isLight = currentTheme === "light";
+	if (themeToggleBtn) {
+		const label = isLight ? "Switch to dark mode" : "Switch to light mode";
+		themeToggleBtn.setAttribute("aria-label", label);
+		themeToggleBtn.setAttribute("title", label);
+		themeToggleBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+	}
+	if (themeIconSun) themeIconSun.hidden = isLight;
+	if (themeIconMoon) themeIconMoon.hidden = !isLight;
+	if (themeDarkBtn) {
+		themeDarkBtn.classList.toggle("active", !isLight);
+		themeDarkBtn.setAttribute("aria-pressed", !isLight ? "true" : "false");
+	}
+	if (themeLightBtn) {
+		themeLightBtn.classList.toggle("active", isLight);
+		themeLightBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+	}
+	if (persistCookie) {
+		// biome-ignore lint/suspicious/noDocumentCookie: buildThemeCookie formats a fixed safe cookie and works on plain HTTP and all browsers.
+		document.cookie = buildThemeCookie(
+			currentTheme,
+			window.location.protocol === "https:",
+		);
+	}
+}
+
+const savedCookieTheme = parseThemeCookie(document.cookie);
+applyTheme(savedCookieTheme || "dark", false);
+
+themeToggleBtn?.addEventListener("click", () => {
+	applyTheme(currentTheme === "light" ? "dark" : "light", true);
+});
+themeDarkBtn?.addEventListener("click", () => {
+	applyTheme("dark", true);
+});
+themeLightBtn?.addEventListener("click", () => {
+	applyTheme("light", true);
+});
 
 settingsBtn.addEventListener("click", () => {
 	setActiveView(settingsView.hidden ? "settings" : "dashboard");

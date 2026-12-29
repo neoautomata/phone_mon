@@ -1447,3 +1447,19 @@ test("fmtIsoDateTime formats local timestamps with zero-padded fields", () => {
 		"2026-06-15 00:00",
 	);
 });
+
+test("parseThemeCookie and buildThemeCookie handle valid, missing, and invalid theme cookies", () => {
+	assert.equal(H.parseThemeCookie(""), "");
+	assert.equal(H.parseThemeCookie("other=1; foo=bar"), "");
+	assert.equal(H.parseThemeCookie("phonemon_theme=light"), "light");
+	assert.equal(H.parseThemeCookie("a=1; phonemon_theme=DARK; b=2"), "dark");
+	assert.equal(H.parseThemeCookie("phonemon_theme=sepia"), "");
+	assert.equal(
+		H.buildThemeCookie("light", false),
+		"phonemon_theme=light; Path=/; Max-Age=31536000; SameSite=Lax",
+	);
+	assert.equal(
+		H.buildThemeCookie("dark", true),
+		"phonemon_theme=dark; Path=/; Max-Age=31536000; SameSite=Lax; Secure",
+	);
+});

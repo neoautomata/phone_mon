@@ -239,6 +239,8 @@ interface PhoneMonHelpersModule {
 		pathname: string,
 		state: Partial<DashboardUrlState>,
 	): string;
+	parseThemeCookie(cookieHeader: string): "light" | "dark" | "";
+	buildThemeCookie(theme: "light" | "dark", isHttps: boolean): string;
 }
 
 interface Window {
@@ -1399,6 +1401,32 @@ interface Window {
 		return pairs.length > 0 ? `${base}?${pairs.join("&")}` : base;
 	}
 
+	function parseThemeCookie(cookieHeader: string): "light" | "dark" | "" {
+		if (!cookieHeader) return "";
+		for (const part of cookieHeader.split(";")) {
+			const trimmed = part.trim();
+			if (!trimmed) continue;
+			const eq = trimmed.indexOf("=");
+			if (eq < 0) continue;
+			const name = trimmed.slice(0, eq).trim();
+			if (name !== "phonemon_theme") continue;
+			const value = trimmed
+				.slice(eq + 1)
+				.trim()
+				.toLowerCase();
+			if (value === "light" || value === "dark") {
+				return value;
+			}
+		}
+		return "";
+	}
+
+	function buildThemeCookie(theme: "light" | "dark", isHttps: boolean): string {
+		const normalized = theme === "light" ? "light" : "dark";
+		const secure = isHttps ? "; Secure" : "";
+		return `phonemon_theme=${normalized}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+	}
+
 	global.PhoneMonHelpers = {
 		classifyReportFreshness,
 		formatLastSeenText,
@@ -1429,5 +1457,7 @@ interface Window {
 		buildTimelineQueryParams,
 		parseDashboardUrlState,
 		buildDashboardUrl,
+		parseThemeCookie,
+		buildThemeCookie,
 	};
 })(globalThis as typeof globalThis & Window);

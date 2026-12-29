@@ -20,6 +20,11 @@ const rangeSelect = requireElement("rangeSelect");
 const bucketSelect = requireElement("bucketSelect");
 const autoRefreshSelect = document.getElementById("autoRefreshSelect");
 const refreshBtn = requireElement("refreshBtn");
+const themeToggleBtn = document.getElementById("themeToggleBtn");
+const themeIconSun = document.getElementById("themeIconSun");
+const themeIconMoon = document.getElementById("themeIconMoon");
+const themeDarkBtn = document.getElementById("themeDarkBtn");
+const themeLightBtn = document.getElementById("themeLightBtn");
 const settingsBtn = requireElement("settingsBtn");
 const backToDashboardBtn = requireElement("backToDashboardBtn");
 const dashboardControls = requireElement("dashboardControls");
@@ -46,7 +51,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
 const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
 const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
@@ -2582,6 +2587,45 @@ function setActiveView(view, syncUrl = true) {
         syncUrlState(true);
     }
 }
+let currentTheme = "dark";
+function applyTheme(theme, persistCookie) {
+    currentTheme = theme === "light" ? "light" : "dark";
+    document.documentElement.dataset.theme = currentTheme;
+    const isLight = currentTheme === "light";
+    if (themeToggleBtn) {
+        const label = isLight ? "Switch to dark mode" : "Switch to light mode";
+        themeToggleBtn.setAttribute("aria-label", label);
+        themeToggleBtn.setAttribute("title", label);
+        themeToggleBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+    }
+    if (themeIconSun)
+        themeIconSun.hidden = isLight;
+    if (themeIconMoon)
+        themeIconMoon.hidden = !isLight;
+    if (themeDarkBtn) {
+        themeDarkBtn.classList.toggle("active", !isLight);
+        themeDarkBtn.setAttribute("aria-pressed", !isLight ? "true" : "false");
+    }
+    if (themeLightBtn) {
+        themeLightBtn.classList.toggle("active", isLight);
+        themeLightBtn.setAttribute("aria-pressed", isLight ? "true" : "false");
+    }
+    if (persistCookie) {
+        // biome-ignore lint/suspicious/noDocumentCookie: buildThemeCookie formats a fixed safe cookie and works on plain HTTP and all browsers.
+        document.cookie = buildThemeCookie(currentTheme, window.location.protocol === "https:");
+    }
+}
+const savedCookieTheme = parseThemeCookie(document.cookie);
+applyTheme(savedCookieTheme || "dark", false);
+themeToggleBtn?.addEventListener("click", () => {
+    applyTheme(currentTheme === "light" ? "dark" : "light", true);
+});
+themeDarkBtn?.addEventListener("click", () => {
+    applyTheme("dark", true);
+});
+themeLightBtn?.addEventListener("click", () => {
+    applyTheme("light", true);
+});
 settingsBtn.addEventListener("click", () => {
     setActiveView(settingsView.hidden ? "settings" : "dashboard");
 });

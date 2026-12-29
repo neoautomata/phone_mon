@@ -990,6 +990,34 @@
         const base = pathname || "/";
         return pairs.length > 0 ? `${base}?${pairs.join("&")}` : base;
     }
+    function parseThemeCookie(cookieHeader) {
+        if (!cookieHeader)
+            return "";
+        for (const part of cookieHeader.split(";")) {
+            const trimmed = part.trim();
+            if (!trimmed)
+                continue;
+            const eq = trimmed.indexOf("=");
+            if (eq < 0)
+                continue;
+            const name = trimmed.slice(0, eq).trim();
+            if (name !== "phonemon_theme")
+                continue;
+            const value = trimmed
+                .slice(eq + 1)
+                .trim()
+                .toLowerCase();
+            if (value === "light" || value === "dark") {
+                return value;
+            }
+        }
+        return "";
+    }
+    function buildThemeCookie(theme, isHttps) {
+        const normalized = theme === "light" ? "light" : "dark";
+        const secure = isHttps ? "; Secure" : "";
+        return `phonemon_theme=${normalized}; Path=/; Max-Age=31536000; SameSite=Lax${secure}`;
+    }
     global.PhoneMonHelpers = {
         classifyReportFreshness,
         formatLastSeenText,
@@ -1020,5 +1048,7 @@
         buildTimelineQueryParams,
         parseDashboardUrlState,
         buildDashboardUrl,
+        parseThemeCookie,
+        buildThemeCookie,
     };
 })(globalThis);
