@@ -1164,6 +1164,29 @@ test("summarizeMediaSessionTotals computes merged combined, locked, and unlocked
 	assert.equal(got.lockedMs, 10 * min);
 	assert.equal(got.unlockedMs, 20 * min);
 	assert.equal(got.combinedMs, 25 * min);
+
+	const byApp = JSON.parse(
+		JSON.stringify(
+			H.summarizeMediaSessionTotalsByApp(sessions, t0, t0 + 30 * min),
+		),
+	);
+	assert.deepEqual(byApp, [
+		{
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			combinedMs: 20 * min,
+			lockedMs: 10 * min,
+			unlockedMs: 10 * min,
+		},
+		{
+			package_name: "com.google.android.youtube",
+			app_label: "YouTube",
+			combinedMs: 10 * min,
+			lockedMs: 0,
+			unlockedMs: 10 * min,
+		},
+	]);
+	assert.deepEqual([...H.summarizeMediaSessionTotalsByApp([])], []);
 });
 
 test("mergeMediaSessionsForDisplay merges consecutive unlocked fragments of the same video while keeping distinct videos separate", () => {

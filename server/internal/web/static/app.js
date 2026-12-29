@@ -51,7 +51,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, toggleTimelineLock, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, toggleTimelineLock, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, summarizeMediaSessionTotalsByApp, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
 const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
 const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
@@ -1581,6 +1581,11 @@ function clearSummary() {
     requireElement("mediaTotalCombined").textContent = "--";
     requireElement("mediaTotalLocked").textContent = "--";
     requireElement("mediaTotalUnlocked").textContent = "--";
+    const mediaAppTotalsEl = document.getElementById("mediaAppTotals");
+    if (mediaAppTotalsEl) {
+        mediaAppTotalsEl.hidden = true;
+        mediaAppTotalsEl.innerHTML = "";
+    }
     requireElement("metricHotspot").textContent = "--";
     requireElement("metricHealth").textContent = "--";
     requireElement("timeline").innerHTML = "";
@@ -2295,6 +2300,33 @@ function renderSummary(data) {
     requireElement("mediaTotalCombined").textContent = fmtDuration(mediaTotals.combinedMs);
     requireElement("mediaTotalLocked").textContent = fmtDuration(mediaTotals.lockedMs);
     requireElement("mediaTotalUnlocked").textContent = fmtDuration(mediaTotals.unlockedMs);
+    const mediaAppTotalsEl = document.getElementById("mediaAppTotals");
+    if (mediaAppTotalsEl) {
+        const appMediaTotals = summarizeMediaSessionTotalsByApp(rawMedia, data.window_start_ms, data.window_end_ms);
+        if (appMediaTotals.length === 0) {
+            mediaAppTotalsEl.hidden = true;
+            mediaAppTotalsEl.innerHTML = "";
+        }
+        else {
+            mediaAppTotalsEl.hidden = false;
+            mediaAppTotalsEl.innerHTML = appMediaTotals
+                .map((item) => {
+                const breakdownParts = [];
+                if (item.unlockedMs > 0)
+                    breakdownParts.push(`Unlocked ${fmtDuration(item.unlockedMs)}`);
+                if (item.lockedMs > 0)
+                    breakdownParts.push(`Locked ${fmtDuration(item.lockedMs)}`);
+                const titleText = breakdownParts.length > 0
+                    ? `${item.package_name} (${breakdownParts.join(", ")})`
+                    : item.package_name;
+                return (`<div class="summary-badge" title="${escapeHtml(titleText)}">` +
+                    `<span class="summary-badge-label">${escapeHtml(item.app_label)}</span>` +
+                    `<span class="summary-badge-value">${fmtDuration(item.combinedMs)}</span>` +
+                    `</div>`);
+            })
+                .join("");
+        }
+    }
     const allMedia = displayMedia.slice(0, 60);
     renderTable("mediaSessionsWrap", allMedia, isMultiDevice
         ? [

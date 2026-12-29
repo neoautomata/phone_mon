@@ -309,6 +309,7 @@ const {
 	mergePipSessionsForDisplay,
 	aggregatePipTotalsForDisplay,
 	summarizeMediaSessionTotals,
+	summarizeMediaSessionTotalsByApp,
 	parseDashboardSelection,
 	serializeDashboardSelection,
 	buildTimelineQueryParams,
@@ -2066,6 +2067,11 @@ function clearSummary(): void {
 	requireElement<HTMLElement>("mediaTotalCombined").textContent = "--";
 	requireElement<HTMLElement>("mediaTotalLocked").textContent = "--";
 	requireElement<HTMLElement>("mediaTotalUnlocked").textContent = "--";
+	const mediaAppTotalsEl = document.getElementById("mediaAppTotals");
+	if (mediaAppTotalsEl) {
+		mediaAppTotalsEl.hidden = true;
+		mediaAppTotalsEl.innerHTML = "";
+	}
 	requireElement<HTMLElement>("metricHotspot").textContent = "--";
 	requireElement<HTMLElement>("metricHealth").textContent = "--";
 	requireElement<HTMLElement>("timeline").innerHTML = "";
@@ -2949,6 +2955,40 @@ function renderSummary(data: TimelineSummary): void {
 	requireElement<HTMLElement>("mediaTotalUnlocked").textContent = fmtDuration(
 		mediaTotals.unlockedMs,
 	);
+
+	const mediaAppTotalsEl = document.getElementById("mediaAppTotals");
+	if (mediaAppTotalsEl) {
+		const appMediaTotals = summarizeMediaSessionTotalsByApp(
+			rawMedia,
+			data.window_start_ms,
+			data.window_end_ms,
+		);
+		if (appMediaTotals.length === 0) {
+			mediaAppTotalsEl.hidden = true;
+			mediaAppTotalsEl.innerHTML = "";
+		} else {
+			mediaAppTotalsEl.hidden = false;
+			mediaAppTotalsEl.innerHTML = appMediaTotals
+				.map((item) => {
+					const breakdownParts: string[] = [];
+					if (item.unlockedMs > 0)
+						breakdownParts.push(`Unlocked ${fmtDuration(item.unlockedMs)}`);
+					if (item.lockedMs > 0)
+						breakdownParts.push(`Locked ${fmtDuration(item.lockedMs)}`);
+					const titleText =
+						breakdownParts.length > 0
+							? `${item.package_name} (${breakdownParts.join(", ")})`
+							: item.package_name;
+					return (
+						`<div class="summary-badge" title="${escapeHtml(titleText)}">` +
+						`<span class="summary-badge-label">${escapeHtml(item.app_label)}</span>` +
+						`<span class="summary-badge-value">${fmtDuration(item.combinedMs)}</span>` +
+						`</div>`
+					);
+				})
+				.join("");
+		}
+	}
 
 	const allMedia = displayMedia.slice(0, 60);
 	renderTable(

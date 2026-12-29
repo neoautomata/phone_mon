@@ -1106,6 +1106,77 @@
             unlockedMs: sumMergedIntervals(unlockedIntervals),
         };
     }
+    function summarizeMediaSessionTotalsByApp(sessions, windowStartMs, windowEndMs) {
+        if (!sessions || sessions.length === 0) {
+            return [];
+        }
+        const hasBounds = typeof windowStartMs === "number" &&
+            typeof windowEndMs === "number" &&
+            Number.isFinite(windowStartMs) &&
+            Number.isFinite(windowEndMs) &&
+            windowEndMs > windowStartMs;
+        const byPkg = Object.create(null);
+        for (const s of sessions) {
+            if (!s ||
+                !Number.isFinite(s.start_ms) ||
+                !Number.isFinite(s.end_ms) ||
+                s.end_ms <= s.start_ms) {
+                continue;
+            }
+            let start = s.start_ms;
+            let end = s.end_ms;
+            if (hasBounds) {
+                if (start < windowStartMs)
+                    start = windowStartMs;
+                if (end > windowEndMs)
+                    end = windowEndMs;
+                if (end <= start)
+                    continue;
+            }
+            const pkg = s.package_name || "";
+            let acc = byPkg[pkg];
+            if (!acc) {
+                acc = {
+                    package_name: pkg,
+                    labels: [],
+                    all: [],
+                    locked: [],
+                    unlocked: [],
+                };
+                byPkg[pkg] = acc;
+            }
+            if (s.app_label) {
+                acc.labels.push(s.app_label);
+            }
+            acc.all.push([start, end]);
+            if (s.screen_state === "locked") {
+                acc.locked.push([start, end]);
+            }
+            else {
+                acc.unlocked.push([start, end]);
+            }
+        }
+        const result = [];
+        for (const pkg of Object.keys(byPkg)) {
+            const acc = byPkg[pkg];
+            if (!acc)
+                continue;
+            const combinedMs = sumMergedIntervals(acc.all);
+            if (combinedMs <= 0)
+                continue;
+            result.push({
+                package_name: acc.package_name,
+                app_label: resolvePreferredLabel(acc.package_name, acc.labels, acc.package_name || "Unknown"),
+                combinedMs,
+                lockedMs: sumMergedIntervals(acc.locked),
+                unlockedMs: sumMergedIntervals(acc.unlocked),
+            });
+        }
+        result.sort((a, b) => b.combinedMs - a.combinedMs ||
+            a.app_label.localeCompare(b.app_label) ||
+            a.package_name.localeCompare(b.package_name));
+        return result;
+    }
     function parseQueryString(search) {
         const out = {};
         const raw = (search || "").replace(/^\?/, "");
@@ -1239,6 +1310,7 @@
         mergePipSessionsForDisplay,
         aggregatePipTotalsForDisplay,
         summarizeMediaSessionTotals,
+        summarizeMediaSessionTotalsByApp,
         parseDashboardSelection,
         serializeDashboardSelection,
         buildTimelineQueryParams,

@@ -571,6 +571,15 @@ main {
   gap: 8px;
 }
 
+.media-app-totals {
+  margin-bottom: 12px;
+}
+
+.media-app-totals .summary-badge-label {
+  text-transform: none;
+  letter-spacing: 0.01em;
+}
+
 .summary-badge {
   display: inline-flex;
   align-items: center;
