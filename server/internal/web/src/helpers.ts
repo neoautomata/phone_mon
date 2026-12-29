@@ -264,6 +264,7 @@ interface PhoneMonHelpersModule {
 		buckets: readonly BucketWindow[],
 		nowMs?: number,
 	): number;
+	toggleTimelineLock(lockedIdx: number, clickedIdx: number): number;
 	getHoldRepeatTiming(
 		kind: "day" | "period",
 		reducedMotion: boolean,
@@ -1017,6 +1018,13 @@ interface Window {
 			}
 		}
 		return -1;
+	}
+
+	function toggleTimelineLock(lockedIdx: number, clickedIdx: number): number {
+		if (!Number.isInteger(clickedIdx) || clickedIdx < 0) {
+			return -1;
+		}
+		return lockedIdx === clickedIdx ? -1 : clickedIdx;
 	}
 
 	function getHoldRepeatTiming(
@@ -1786,6 +1794,7 @@ interface Window {
 		canStepForwardPeriod,
 		findContiguousBucketIndex,
 		findLastNonFutureBucketIndex,
+		toggleTimelineLock,
 		getHoldRepeatTiming,
 		escapeHtml,
 		formatPairingTokenHtml,

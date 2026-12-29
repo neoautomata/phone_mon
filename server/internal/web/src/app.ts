@@ -295,6 +295,7 @@ const {
 	canStepForwardPeriod,
 	findContiguousBucketIndex,
 	findLastNonFutureBucketIndex,
+	toggleTimelineLock,
 	getHoldRepeatTiming,
 	escapeHtml,
 	formatPairingTokenHtml,
@@ -2192,6 +2193,7 @@ function renderSummary(data: TimelineSummary): void {
 
 	const barColsByIdx: HTMLElement[][] = buckets.map(() => []);
 	let selectedIdx = -1;
+	let lockedIdx = -1;
 	const detailRefs: {
 		prevBtn: HTMLButtonElement | null;
 		nextBtn: HTMLButtonElement | null;
@@ -2202,6 +2204,23 @@ function renderSummary(data: TimelineSummary): void {
 		nextBtn: null,
 		headerMeta: null,
 		body: null,
+	};
+
+	const setLockedBucket = (nextLockedIdx: number): void => {
+		if (lockedIdx >= 0) {
+			for (const el of barColsByIdx[lockedIdx] ?? []) {
+				el.classList.remove("locked");
+				el.setAttribute("aria-pressed", "false");
+			}
+		}
+		lockedIdx =
+			nextLockedIdx >= 0 && nextLockedIdx < buckets.length ? nextLockedIdx : -1;
+		if (lockedIdx >= 0) {
+			for (const el of barColsByIdx[lockedIdx] ?? []) {
+				el.classList.add("locked");
+				el.setAttribute("aria-pressed", "true");
+			}
+		}
 	};
 
 	const stepPeriod = (
@@ -2216,7 +2235,11 @@ function renderSummary(data: TimelineSummary): void {
 		}
 		if (dir === "prev") {
 			if (selectedIdx > 0) {
-				selectBucket(selectedIdx - 1);
+				const nextIdx = selectedIdx - 1;
+				if (lockedIdx >= 0) {
+					setLockedBucket(nextIdx);
+				}
+				selectBucket(nextIdx);
 				return "stepped";
 			}
 			const prevDay = shiftLocalISO(dateInput.value, -1);
@@ -2245,7 +2268,11 @@ function renderSummary(data: TimelineSummary): void {
 			return "stopped";
 		}
 		if (selectedIdx + 1 < buckets.length) {
-			selectBucket(selectedIdx + 1);
+			const nextIdx = selectedIdx + 1;
+			if (lockedIdx >= 0) {
+				setLockedBucket(nextIdx);
+			}
+			selectBucket(nextIdx);
 			return "stepped";
 		}
 		const nextDay = shiftLocalISO(dateInput.value, 1);
@@ -2381,10 +2408,16 @@ function renderSummary(data: TimelineSummary): void {
 		);
 		nextBtn.disabled = !canGoNext;
 
+		const lockedBadgeHtml =
+			lockedIdx === idx
+				? '<button type="button" class="pill locked-pill" data-unlock-bucket="1" title="Click to unlock timeline selection">Locked &times;</button>'
+				: "";
+
 		if (isFuture && isEmptyFutureBucket(b, nowMs)) {
 			headerMeta.innerHTML =
 				`<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
-				`<span class="pill future">Future period</span>`;
+				`<span class="pill future">Future period</span>` +
+				lockedBadgeHtml;
 			body.innerHTML = `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
 		} else {
 			const sortBucketEntries = (
@@ -2435,6 +2468,7 @@ function renderSummary(data: TimelineSummary): void {
 			headerMeta.innerHTML =
 				`<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
 				`<span class="pill ${statusPillCls}">${statusText}</span>` +
+				lockedBadgeHtml +
 				(isFuture
 					? '<span class="pill warn">Future timestamp / clock skew</span>'
 					: "") +
@@ -2528,6 +2562,17 @@ function renderSummary(data: TimelineSummary): void {
 					? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>`
 					: "");
 		}
+		const unlockBtn = headerMeta.querySelector<HTMLButtonElement>(
+			'[data-unlock-bucket="1"]',
+		);
+		if (unlockBtn) {
+			unlockBtn.addEventListener("click", () => {
+				setLockedBucket(-1);
+				if (selectedIdx >= 0) {
+					selectBucket(selectedIdx);
+				}
+			});
+		}
 	};
 
 	const buildBucketColumn = (
@@ -2539,6 +2584,7 @@ function renderSummary(data: TimelineSummary): void {
 		col.className = "bar-col";
 		col.setAttribute("tabindex", "0");
 		col.setAttribute("role", "button");
+		col.setAttribute("aria-pressed", "false");
 		col.setAttribute(
 			"aria-label",
 			`${deviceLabelPrefix ? `${deviceLabelPrefix}: ` : ""}${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`,
@@ -2616,10 +2662,15 @@ function renderSummary(data: TimelineSummary): void {
 		statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? "future" : st}`;
 		col.appendChild(statusStrip);
 
-		const showDetail = (): void => {
+		const toggleLockForBucket = (): void => {
+			const nextLocked = toggleTimelineLock(lockedIdx, idx);
+			setLockedBucket(nextLocked);
 			selectBucket(idx);
 		};
 		col.addEventListener("mouseenter", () => {
+			if (lockedIdx >= 0) {
+				return;
+			}
 			const nowMs = Date.now();
 			const combinedBucket = buckets[idx];
 			if (combinedBucket && isEmptyFutureBucket(combinedBucket, nowMs)) {
@@ -2633,12 +2684,22 @@ function renderSummary(data: TimelineSummary): void {
 			}
 			selectBucket(idx);
 		});
-		col.addEventListener("click", showDetail);
-		col.addEventListener("focus", showDetail);
+		col.addEventListener("click", toggleLockForBucket);
+		col.addEventListener("focus", () => {
+			if (lockedIdx >= 0) {
+				return;
+			}
+			selectBucket(idx);
+		});
 		col.addEventListener("keydown", (ev: KeyboardEvent) => {
 			if (ev.key === "Enter" || ev.key === " ") {
 				ev.preventDefault();
-				showDetail();
+				toggleLockForBucket();
+			} else if (ev.key === "Escape" && lockedIdx >= 0) {
+				setLockedBucket(-1);
+				if (selectedIdx >= 0) {
+					selectBucket(selectedIdx);
+				}
 			}
 		});
 		barColsByIdx[idx]?.push(col);

@@ -51,7 +51,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, toggleTimelineLock, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
 const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
 const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
@@ -1667,11 +1667,28 @@ function renderSummary(data) {
     };
     const barColsByIdx = buckets.map(() => []);
     let selectedIdx = -1;
+    let lockedIdx = -1;
     const detailRefs = {
         prevBtn: null,
         nextBtn: null,
         headerMeta: null,
         body: null,
+    };
+    const setLockedBucket = (nextLockedIdx) => {
+        if (lockedIdx >= 0) {
+            for (const el of barColsByIdx[lockedIdx] ?? []) {
+                el.classList.remove("locked");
+                el.setAttribute("aria-pressed", "false");
+            }
+        }
+        lockedIdx =
+            nextLockedIdx >= 0 && nextLockedIdx < buckets.length ? nextLockedIdx : -1;
+        if (lockedIdx >= 0) {
+            for (const el of barColsByIdx[lockedIdx] ?? []) {
+                el.classList.add("locked");
+                el.setAttribute("aria-pressed", "true");
+            }
+        }
     };
     const stepPeriod = (dir) => {
         if (selectedIdx < 0 || selectedIdx >= buckets.length) {
@@ -1683,7 +1700,11 @@ function renderSummary(data) {
         }
         if (dir === "prev") {
             if (selectedIdx > 0) {
-                selectBucket(selectedIdx - 1);
+                const nextIdx = selectedIdx - 1;
+                if (lockedIdx >= 0) {
+                    setLockedBucket(nextIdx);
+                }
+                selectBucket(nextIdx);
                 return "stepped";
             }
             const prevDay = shiftLocalISO(dateInput.value, -1);
@@ -1704,7 +1725,11 @@ function renderSummary(data) {
             return "stopped";
         }
         if (selectedIdx + 1 < buckets.length) {
-            selectBucket(selectedIdx + 1);
+            const nextIdx = selectedIdx + 1;
+            if (lockedIdx >= 0) {
+                setLockedBucket(nextIdx);
+            }
+            selectBucket(nextIdx);
             return "stepped";
         }
         const nextDay = shiftLocalISO(dateInput.value, 1);
@@ -1821,10 +1846,14 @@ function renderSummary(data) {
             : "missing";
         const canGoNext = canStepForwardPeriod(buckets, idx, dateInput.value, todayLocalISO(), nowMs);
         nextBtn.disabled = !canGoNext;
+        const lockedBadgeHtml = lockedIdx === idx
+            ? '<button type="button" class="pill locked-pill" data-unlock-bucket="1" title="Click to unlock timeline selection">Locked &times;</button>'
+            : "";
         if (isFuture && isEmptyFutureBucket(b, nowMs)) {
             headerMeta.innerHTML =
                 `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
-                    `<span class="pill future">Future period</span>`;
+                    `<span class="pill future">Future period</span>` +
+                    lockedBadgeHtml;
             body.innerHTML = `<div>This time period is in the future. No activity or heartbeat data exists yet.</div>`;
         }
         else {
@@ -1872,6 +1901,7 @@ function renderSummary(data) {
             headerMeta.innerHTML =
                 `<span class="detail-time">${fmtDateTime(b.start_ms, multiDay)} – ${fmtClock(b.end_ms)}</span>` +
                     `<span class="pill ${statusPillCls}">${statusText}</span>` +
+                    lockedBadgeHtml +
                     (isFuture
                         ? '<span class="pill warn">Future timestamp / clock skew</span>'
                         : "") +
@@ -1960,12 +1990,22 @@ function renderSummary(data) {
                         ? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>`
                         : "");
         }
+        const unlockBtn = headerMeta.querySelector('[data-unlock-bucket="1"]');
+        if (unlockBtn) {
+            unlockBtn.addEventListener("click", () => {
+                setLockedBucket(-1);
+                if (selectedIdx >= 0) {
+                    selectBucket(selectedIdx);
+                }
+            });
+        }
     };
     const buildBucketColumn = (b, idx, deviceLabelPrefix = "") => {
         const col = document.createElement("div");
         col.className = "bar-col";
         col.setAttribute("tabindex", "0");
         col.setAttribute("role", "button");
+        col.setAttribute("aria-pressed", "false");
         col.setAttribute("aria-label", `${deviceLabelPrefix ? `${deviceLabelPrefix}: ` : ""}${fmtDateTime(b.start_ms, multiDay)} to ${fmtClock(b.end_ms)}`);
         const bucketWidthMs = Math.max(1, b.end_ms - b.start_ms || defaultBucketWidthMs);
         const screenMs = Math.max(b.screen_on_ms || 0, b.foreground_ms || 0);
@@ -2026,10 +2066,15 @@ function renderSummary(data) {
         const isEmptyFutureAtRender = isEmptyFutureBucket(b);
         statusStrip.className = `status-bar status-${isEmptyFutureAtRender ? "future" : st}`;
         col.appendChild(statusStrip);
-        const showDetail = () => {
+        const toggleLockForBucket = () => {
+            const nextLocked = toggleTimelineLock(lockedIdx, idx);
+            setLockedBucket(nextLocked);
             selectBucket(idx);
         };
         col.addEventListener("mouseenter", () => {
+            if (lockedIdx >= 0) {
+                return;
+            }
             const nowMs = Date.now();
             const combinedBucket = buckets[idx];
             if (combinedBucket && isEmptyFutureBucket(combinedBucket, nowMs)) {
@@ -2043,12 +2088,23 @@ function renderSummary(data) {
             }
             selectBucket(idx);
         });
-        col.addEventListener("click", showDetail);
-        col.addEventListener("focus", showDetail);
+        col.addEventListener("click", toggleLockForBucket);
+        col.addEventListener("focus", () => {
+            if (lockedIdx >= 0) {
+                return;
+            }
+            selectBucket(idx);
+        });
         col.addEventListener("keydown", (ev) => {
             if (ev.key === "Enter" || ev.key === " ") {
                 ev.preventDefault();
-                showDetail();
+                toggleLockForBucket();
+            }
+            else if (ev.key === "Escape" && lockedIdx >= 0) {
+                setLockedBucket(-1);
+                if (selectedIdx >= 0) {
+                    selectBucket(selectedIdx);
+                }
             }
         });
         barColsByIdx[idx]?.push(col);

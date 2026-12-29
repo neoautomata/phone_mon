@@ -680,6 +680,14 @@ test("findLastNonFutureBucketIndex returns the last bucket starting at or before
 	assert.equal(H.findLastNonFutureBucketIndex([], now), -1);
 });
 
+test("toggleTimelineLock locks clicked bucket, switches lock to another bucket, and unlocks on second click", () => {
+	assert.equal(H.toggleTimelineLock(-1, 5), 5);
+	assert.equal(H.toggleTimelineLock(5, 8), 8);
+	assert.equal(H.toggleTimelineLock(8, 8), -1);
+	assert.equal(H.toggleTimelineLock(5, -1), -1);
+	assert.equal(H.toggleTimelineLock(-1, Number.NaN), -1);
+});
+
 test("getHoldRepeatTiming returns accessible standard and reduced-motion intervals", () => {
 	assert.deepEqual(
 		{ ...H.getHoldRepeatTiming("period", false) },

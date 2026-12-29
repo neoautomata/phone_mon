@@ -567,6 +567,12 @@
         }
         return -1;
     }
+    function toggleTimelineLock(lockedIdx, clickedIdx) {
+        if (!Number.isInteger(clickedIdx) || clickedIdx < 0) {
+            return -1;
+        }
+        return lockedIdx === clickedIdx ? -1 : clickedIdx;
+    }
     function getHoldRepeatTiming(kind, reducedMotion) {
         if (kind === "day") {
             return {
@@ -1218,6 +1224,7 @@
         canStepForwardPeriod,
         findContiguousBucketIndex,
         findLastNonFutureBucketIndex,
+        toggleTimelineLock,
         getHoldRepeatTiming,
         escapeHtml,
         formatPairingTokenHtml,

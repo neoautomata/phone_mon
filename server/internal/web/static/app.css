@@ -853,6 +853,24 @@ main {
   outline-offset: -1px;
 }
 
+.bar-col.locked {
+  background: rgba(59, 130, 246, 0.28);
+  outline: 2px solid var(--color-screen);
+  outline-offset: -2px;
+}
+
+.locked-pill {
+  border: 1px solid var(--color-screen);
+  background: rgba(59, 130, 246, 0.2);
+  color: var(--color-foreground);
+  min-height: 0;
+  cursor: pointer;
+}
+
+.locked-pill:hover {
+  background: rgba(59, 130, 246, 0.32);
+}
+
 .bar-seg {
   width: 100%;
   min-height: 0;
