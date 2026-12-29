@@ -21,24 +21,42 @@ for cmd in go tar sha256sum python3; do
   fi
 done
 
-compute_build_version() {
-  local ts commit
-  ts="$(date -u +%Y.%m.%d_%H%M)"
+compute_subtree_version() {
+  local ts commit line epoch
   if command -v git >/dev/null 2>&1; then
-    commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
-    if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
-      echo "${ts}-${commit,,}"
-      return
+    line="$(git -C "$ROOT_DIR" log -1 --format='%ct %h' -- "$@" 2>/dev/null || true)"
+    if [[ "$line" =~ ^([0-9]+)[[:space:]]+([0-9a-fA-F]+)$ ]]; then
+      epoch="${BASH_REMATCH[1]}"
+      commit="${BASH_REMATCH[2]:0:7}"
+      ts="$(date -u -d "@${epoch}" +%Y.%m.%d_%H%M 2>/dev/null || true)"
+      if [[ -n "$ts" ]]; then
+        echo "${ts}-${commit,,}"
+        return
+      fi
     fi
   fi
-  echo "${ts}"
+  date -u +%Y.%m.%d_%H%M
 }
 
-BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"
-if [[ ! "$BUILD_VERSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
-  echo "Error: BUILD_VERSION must match ^[a-zA-Z0-9._-]+$." >&2
-  exit 1
-fi
+LINUX_VERSION="${PHONEMON_VERSION:-$(compute_subtree_version \
+  desktop/go.mod desktop/go.sum desktop/cmd/phonemon-agentd desktop/cmd/phonemonctl \
+  desktop/internal/clock desktop/internal/config desktop/internal/crypto desktop/internal/linux \
+  desktop/internal/localui desktop/internal/runner desktop/internal/store desktop/internal/syncclient \
+  desktop/internal/tracker desktop/internal/updater desktop/internal/version desktop/internal/wire \
+  install-linux.sh)}"
+WINDOWS_VERSION="${PHONEMON_VERSION:-$(compute_subtree_version \
+  desktop/go.mod desktop/go.sum desktop/cmd/phonemon-winservice \
+  desktop/internal/clock desktop/internal/config desktop/internal/crypto desktop/internal/win \
+  desktop/internal/localui desktop/internal/runner desktop/internal/store desktop/internal/syncclient \
+  desktop/internal/tracker desktop/internal/updater desktop/internal/version desktop/internal/wire \
+  windows/install-windows.ps1)}"
+
+for ver in "$LINUX_VERSION" "$WINDOWS_VERSION"; do
+  if [[ ! "$ver" =~ ^[a-zA-Z0-9._-]+$ ]]; then
+    echo "Error: Build version '${ver}' must match ^[a-zA-Z0-9._-]+$." >&2
+    exit 1
+  fi
+done
 WORK_DIR="$(mktemp -d)"
 TMP_DIRS=()
 cleanup() {
@@ -61,21 +79,21 @@ package_linux() {
   local target="linux-${arch}"
   local target_dir="${OUT_DIR}/${target}"
   local stage_dir="${WORK_DIR}/${target}"
-  local bundle_name="phonemon-${target}-${BUILD_VERSION}.tar.gz"
+  local bundle_name="phonemon-${target}-${LINUX_VERSION}.tar.gz"
   local tmp_dir
 
   mkdir -p -- "$target_dir" "$stage_dir"
   tmp_dir="$(mktemp -d "${target_dir}/.tmp-package-XXXXXX")"
   TMP_DIRS+=("$tmp_dir")
 
-  echo "Building ${target} (${BUILD_VERSION})..."
+  echo "Building ${target} (${LINUX_VERSION})..."
   (
     cd -- "$ROOT_DIR/desktop"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
+      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${LINUX_VERSION}" \
       -o "${tmp_dir}/phonemon-agentd" ./cmd/phonemon-agentd
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
-      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
+      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${LINUX_VERSION}" \
       -o "${tmp_dir}/phonemonctl" ./cmd/phonemonctl
   )
   chmod 0755 -- "${tmp_dir}/phonemon-agentd" "${tmp_dir}/phonemonctl"
@@ -92,7 +110,7 @@ package_linux() {
 
   cat > "${tmp_dir}/latest.json" <<EOF
 {
-  "version": "${BUILD_VERSION}",
+  "version": "${LINUX_VERSION}",
   "target": "${target}",
   "artifacts": [
     {
@@ -127,18 +145,18 @@ package_windows() {
   local target="windows-${arch}"
   local target_dir="${OUT_DIR}/${target}"
   local stage_dir="${WORK_DIR}/${target}"
-  local bundle_name="phonemon-${target}-${BUILD_VERSION}.zip"
+  local bundle_name="phonemon-${target}-${WINDOWS_VERSION}.zip"
   local tmp_dir
 
   mkdir -p -- "$target_dir" "$stage_dir"
   tmp_dir="$(mktemp -d "${target_dir}/.tmp-package-XXXXXX")"
   TMP_DIRS+=("$tmp_dir")
 
-  echo "Building ${target} (${BUILD_VERSION})..."
+  echo "Building ${target} (${WINDOWS_VERSION})..."
   (
     cd -- "$ROOT_DIR/desktop"
     CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath \
-      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
+      -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${WINDOWS_VERSION}" \
       -o "${tmp_dir}/phonemon-winservice.exe" ./cmd/phonemon-winservice
   )
   chmod 0644 -- "${tmp_dir}/phonemon-winservice.exe"
@@ -163,7 +181,7 @@ PY
 
   cat > "${tmp_dir}/latest.json" <<EOF
 {
-  "version": "${BUILD_VERSION}",
+  "version": "${WINDOWS_VERSION}",
   "target": "${target}",
   "artifacts": [
     {
@@ -192,4 +210,4 @@ package_linux arm64
 package_windows amd64
 package_windows arm64
 
-echo "Packaged client releases (${BUILD_VERSION}) in ${OUT_DIR}"
+echo "Packaged client releases (linux=${LINUX_VERSION}, windows=${WINDOWS_VERSION}) in ${OUT_DIR}"

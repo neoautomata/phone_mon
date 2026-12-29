@@ -13,24 +13,28 @@ fun computeBuildVersion(): String {
     if (!override.isNullOrEmpty()) {
         return override
     }
-    val timestamp = DateTimeFormatter.ofPattern("yyyy.MM.dd_HHmm")
-        .withZone(ZoneOffset.UTC)
-        .format(Instant.now())
-    val commitHash = try {
-        val process = ProcessBuilder("git", "rev-parse", "--short=7", "HEAD")
+    val formatter = DateTimeFormatter.ofPattern("yyyy.MM.dd_HHmm").withZone(ZoneOffset.UTC)
+    val gitVersion = try {
+        val process = ProcessBuilder("git", "log", "-1", "--format=%ct %h", "--", "android")
             .directory(rootProject.projectDir.parentFile)
             .redirectErrorStream(true)
             .start()
         val output = process.inputStream.bufferedReader().use { it.readText() }.trim()
-        if (process.waitFor() == 0 && output.matches(Regex("^[0-9a-fA-F]+$"))) {
-            output.lowercase()
+        val match = Regex("^(\\d+)\\s+([0-9a-fA-F]+)$").matchEntire(output)
+        if (process.waitFor() == 0 && match != null) {
+            val epoch = match.groupValues[1].toLong()
+            val hash = match.groupValues[2].take(7).lowercase()
+            "${formatter.format(Instant.ofEpochSecond(epoch))}-$hash"
         } else {
             ""
         }
     } catch (_: Exception) {
         ""
     }
-    return if (commitHash.isNotEmpty()) "$timestamp-$commitHash" else timestamp
+    if (gitVersion.isNotEmpty()) {
+        return gitVersion
+    }
+    return formatter.format(Instant.now())
 }
 
 android {
@@ -41,7 +45,7 @@ android {
         applicationId = "com.neoautomata.phonemon.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 9
+        versionCode = 10
         versionName = computeBuildVersion()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

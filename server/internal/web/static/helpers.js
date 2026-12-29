@@ -163,6 +163,21 @@
             return direct;
         return (device?.latest_heartbeat?.app_version ?? "").trim();
     }
+    function resolveExpectedDeviceVersion(device, serverVersion = "", clientVersions) {
+        const rawPlatform = (device?.platform ||
+            device?.latest_heartbeat?.platform ||
+            "")
+            .trim()
+            .toLowerCase();
+        const platformKey = rawPlatform === "linux" || rawPlatform === "windows"
+            ? rawPlatform
+            : "android";
+        const published = (clientVersions?.[platformKey] ?? "").trim();
+        if (published) {
+            return published;
+        }
+        return (serverVersion ?? "").trim();
+    }
     function normalizeVersionToken(raw) {
         const trimmed = (raw ?? "").trim();
         return trimmed.replace(/^[vV](?=\d)/, "");
@@ -287,7 +302,7 @@
         }
         return 0;
     }
-    function buildCombinedHealthRollup(devices, nowMs = Date.now(), serverVersion = "") {
+    function buildCombinedHealthRollup(devices, nowMs = Date.now(), serverVersion = "", clientVersions) {
         const sorted = devices.slice().sort(compareDeviceNames);
         const issues = [];
         let healthyCount = 0;
@@ -327,14 +342,15 @@
                     label: "unpaired",
                 });
             }
-            if (serverVersion &&
-                classifyDeviceVersion(resolveDeviceVersion(d), serverVersion) ===
+            const expectedVersion = resolveExpectedDeviceVersion(d, serverVersion, clientVersions);
+            if (expectedVersion &&
+                classifyDeviceVersion(resolveDeviceVersion(d), expectedVersion) ===
                     "behind") {
                 devIssues.push({
                     device_id: d.device_id,
                     device_name: name,
                     severity: "stale",
-                    label: "version behind server",
+                    label: "update available",
                 });
             }
             if (hb) {
@@ -1024,6 +1040,7 @@
         isDesktopInactiveHeartbeat,
         minReportIntervalForDevice,
         resolveDeviceVersion,
+        resolveExpectedDeviceVersion,
         classifyDeviceVersion,
         aggregateProfileFreshness,
         buildCombinedHealthRollup,

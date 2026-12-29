@@ -84,7 +84,7 @@ func NewHandler(cfg Config) http.Handler {
 	mux.HandleFunc(prefix+"/client/{target}/download/{artifact}", requireStore(cfg.Store, handleIngestClientDownload(cfg.Store, certHeader, cfg.RequireCertHeader, cfg.RequireDeviceSig, updatesDir, cfg.Now)))
 
 	// Private dashboard API routes intended for LAN-only access.
-	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version))
+	mux.HandleFunc("/api/v1/version", handleVersion(cfg.Version, apkDir, updatesDir))
 	mux.HandleFunc("/api/v1/downloads", handleDashboardDownloads(apkDir, updatesDir))
 	mux.HandleFunc("/api/v1/downloads/android", handleDashboardDownloadAndroid(apkDir))
 	mux.HandleFunc("/api/v1/downloads/{target}/{artifact}", handleDashboardDownloadClient(updatesDir))
@@ -107,15 +107,42 @@ func NewHandler(cfg Config) http.Handler {
 	return securityHeaders(trustedProxyProtect(cfg.TrustedProxies, csrfProtect(cfg.TrustedProxies, mux)))
 }
 
-func handleVersion(buildVersion string) http.HandlerFunc {
+type versionResponse struct {
+	Version        string            `json:"version"`
+	ClientVersions map[string]string `json:"client_versions,omitempty"`
+}
+
+func handleVersion(buildVersion, apkDir, updatesDir string) http.HandlerFunc {
 	trimmed := strings.TrimSpace(buildVersion)
+	targets := []string{"linux-amd64", "linux-arm64", "windows-amd64", "windows-arm64"}
 	return func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet {
 			w.Header().Set("Allow", http.MethodGet)
 			writeJSONError(w, http.StatusMethodNotAllowed, "endpoint requires the GET method")
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"version": trimmed})
+		clientVersions := make(map[string]string)
+		if rel, err := apkrelease.ResolveLatest(apkDir); err == nil && strings.TrimSpace(rel.Version) != "" {
+			clientVersions["android"] = strings.TrimSpace(rel.Version)
+		}
+		for _, target := range targets {
+			rel, err := clientrelease.ResolveLatest(updatesDir, target)
+			if err != nil || strings.TrimSpace(rel.Version) == "" {
+				continue
+			}
+			platform, _, _ := strings.Cut(target, "-")
+			if platform == "" {
+				continue
+			}
+			if _, exists := clientVersions[platform]; !exists {
+				clientVersions[platform] = strings.TrimSpace(rel.Version)
+			}
+		}
+		resp := versionResponse{Version: trimmed}
+		if len(clientVersions) > 0 {
+			resp.ClientVersions = clientVersions
+		}
+		writeJSON(w, http.StatusOK, resp)
 	}
 }
 

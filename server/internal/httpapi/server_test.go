@@ -3,9 +3,11 @@ package httpapi_test
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"crypto/tls"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"net/netip"
@@ -1583,6 +1585,49 @@ func TestVersionEndpoint(t *testing.T) {
 	h.ServeHTTP(postRec, postReq)
 	if postRec.Code != http.StatusMethodNotAllowed {
 		t.Fatalf("expected 405 for POST /api/v1/version, got %d", postRec.Code)
+	}
+
+	// With published APK and client releases, /api/v1/version includes per-platform client_versions.
+	apkDir := t.TempDir()
+	apkPayload := append([]byte{'P', 'K', 0x03, 0x04}, []byte("apk")...)
+	if err := os.WriteFile(filepath.Join(apkDir, "phonemon-2026.12.21_0800-1111111.apk"), apkPayload, 0o600); err != nil {
+		t.Fatalf("write apk: %v", err)
+	}
+	updatesDir := t.TempDir()
+	linuxDir := filepath.Join(updatesDir, "linux-amd64")
+	if err := os.MkdirAll(linuxDir, 0o700); err != nil {
+		t.Fatalf("mkdir linuxDir: %v", err)
+	}
+	binBytes := []byte("linux-agent-binary")
+	binHash := fmt.Sprintf("%x", sha256.Sum256(binBytes))
+	if err := os.WriteFile(filepath.Join(linuxDir, "phonemon-agentd"), binBytes, 0o755); err != nil {
+		t.Fatalf("write agentd: %v", err)
+	}
+	manifest := `{"version":"2026.12.24_1200-2222222","target":"linux-amd64","artifacts":[{"name":"phonemon-agentd","filename":"phonemon-agentd","sha256":"` + binHash + `"}]}`
+	if err := os.WriteFile(filepath.Join(linuxDir, "latest.json"), []byte(manifest), 0o600); err != nil {
+		t.Fatalf("write latest.json: %v", err)
+	}
+	hWithClients := httpapi.NewHandler(httpapi.Config{
+		Version:    "2026.12.29_1000-9999999",
+		APKDir:     apkDir,
+		UpdatesDir: updatesDir,
+	})
+	rec2 := httptest.NewRecorder()
+	hWithClients.ServeHTTP(rec2, httptest.NewRequest(http.MethodGet, "/api/v1/version", nil))
+	if rec2.Code != http.StatusOK {
+		t.Fatalf("expected 200 with clients, got %d: %s", rec2.Code, rec2.Body.String())
+	}
+	var fullPayload struct {
+		Version        string            `json:"version"`
+		ClientVersions map[string]string `json:"client_versions"`
+	}
+	if err := json.Unmarshal(rec2.Body.Bytes(), &fullPayload); err != nil {
+		t.Fatalf("decode full version response: %v", err)
+	}
+	if fullPayload.Version != "2026.12.29_1000-9999999" ||
+		fullPayload.ClientVersions["android"] != "2026.12.21_0800-1111111" ||
+		fullPayload.ClientVersions["linux"] != "2026.12.24_1200-2222222" {
+		t.Fatalf("unexpected /api/v1/version payload: %+v", fullPayload)
 	}
 }
 

@@ -206,7 +206,7 @@ test("buildCombinedHealthRollup flags devices behind server version as yellow st
 			device_id: "dev-old",
 			device_name: "Old Phone",
 			severity: "stale",
-			label: "version behind server",
+			label: "update available",
 		},
 	]);
 });
@@ -1462,4 +1462,54 @@ test("parseThemeCookie and buildThemeCookie handle valid, missing, and invalid t
 		H.buildThemeCookie("dark", true),
 		"phonemon_theme=dark; Path=/; Max-Age=31536000; SameSite=Lax; Secure",
 	);
+});
+
+test("resolveExpectedDeviceVersion uses per-platform published client versions before falling back to server version", () => {
+	const clients = {
+		android: "2026.12.20_0900-1111111",
+		linux: "2026.12.24_1200-2222222",
+		windows: "2026.12.26_1500-3333333",
+	};
+	const srv = "2026.12.29_1000-9999999";
+	assert.equal(
+		H.resolveExpectedDeviceVersion({ platform: "android" }, srv, clients),
+		"2026.12.20_0900-1111111",
+	);
+	assert.equal(
+		H.resolveExpectedDeviceVersion(
+			{ latest_heartbeat: { platform: "linux" } },
+			srv,
+			clients,
+		),
+		"2026.12.24_1200-2222222",
+	);
+	assert.equal(
+		H.resolveExpectedDeviceVersion({ platform: "windows" }, srv, clients),
+		"2026.12.26_1500-3333333",
+	);
+	// Falls back to server version when no published client version exists.
+	assert.equal(
+		H.resolveExpectedDeviceVersion({ platform: "linux" }, srv, {
+			android: "2026.12.20_0900-1111111",
+		}),
+		srv,
+	);
+	// Unchanged Android device stays healthy when only server version advanced.
+	const rollup = H.buildCombinedHealthRollup(
+		[
+			{
+				device_id: "pixel-8",
+				device_label: "Pixel 8",
+				last_seen_ms: 1_700_000_000_000,
+				paired: true,
+				platform: "android",
+				app_version: "2026.12.20_0900-1111111",
+			},
+		],
+		1_700_000_060_000,
+		srv,
+		clients,
+	);
+	assert.equal(rollup.healthyCount, 1);
+	assert.equal(rollup.issues.length, 0);
 });

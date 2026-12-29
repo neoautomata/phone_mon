@@ -92,16 +92,25 @@ else
   )
 
   compute_build_version() {
-    local ts commit
-    ts="$(date -u +%Y.%m.%d_%H%M)"
+    local ts commit line epoch
     if command -v git >/dev/null 2>&1; then
-      commit="$(git -C "$ROOT_DIR" rev-parse --short=7 HEAD 2>/dev/null || true)"
-      if [[ "$commit" =~ ^[0-9a-fA-F]+$ ]]; then
-        echo "${ts}-${commit,,}"
-        return
+      line="$(git -C "$ROOT_DIR" log -1 --format='%ct %h' -- \
+        desktop/go.mod desktop/go.sum desktop/cmd/phonemon-agentd desktop/cmd/phonemonctl \
+        desktop/internal/clock desktop/internal/config desktop/internal/crypto desktop/internal/linux \
+        desktop/internal/localui desktop/internal/runner desktop/internal/store desktop/internal/syncclient \
+        desktop/internal/tracker desktop/internal/updater desktop/internal/version desktop/internal/wire \
+        install-linux.sh 2>/dev/null || true)"
+      if [[ "$line" =~ ^([0-9]+)[[:space:]]+([0-9a-fA-F]+)$ ]]; then
+        epoch="${BASH_REMATCH[1]}"
+        commit="${BASH_REMATCH[2]:0:7}"
+        ts="$(date -u -d "@${epoch}" +%Y.%m.%d_%H%M 2>/dev/null || true)"
+        if [[ -n "$ts" ]]; then
+          echo "${ts}-${commit,,}"
+          return
+        fi
       fi
     fi
-    echo "${ts}"
+    date -u +%Y.%m.%d_%H%M
   }
 
   BUILD_VERSION="${PHONEMON_VERSION:-$(compute_build_version)}"

@@ -286,6 +286,7 @@ const {
 	isDesktopInactiveHeartbeat,
 	minReportIntervalForDevice,
 	resolveDeviceVersion,
+	resolveExpectedDeviceVersion,
 	classifyDeviceVersion,
 	buildCombinedHealthRollup,
 	isEmptyFutureBucket,
@@ -325,6 +326,7 @@ let profilesCache: Profile[] = [];
 let tamperCache: TamperEvent[] = [];
 let tamperError = "";
 let serverVersionCache = "";
+let clientVersionsCache: Record<string, string> = {};
 let currentSelection: DashboardSelection | null = null;
 let pendingUrlTarget = "";
 let timelineLayout: "device" | "combined" = "device";
@@ -887,14 +889,14 @@ function renderDeviceVersionBadgeHtml(
 	const displaySrv = serverVersion ? formatVersionDisplay(serverVersion) : "";
 	const status = classifyDeviceVersion(ver, serverVersion);
 	if (status === "behind") {
-		const title = ` title="Device version ${escapeHtml(displayVer)} is behind server version ${escapeHtml(displaySrv)}"`;
+		const title = ` title="Device version ${escapeHtml(displayVer)} is behind latest version ${escapeHtml(displaySrv)}"`;
 		if (compact) {
 			return `<span class="pill stale mono"${title}>${escapeHtml(displayVer)} · behind</span>`;
 		}
 		return `<span class="pill stale"${title}>Version: ${escapeHtml(displayVer)} (behind)</span>`;
 	}
 	if (status === "current") {
-		const title = ` title="Up to date with server version ${escapeHtml(displaySrv)}"`;
+		const title = ` title="Up to date with latest version ${escapeHtml(displaySrv)}"`;
 		if (compact) {
 			return `<span class="pill ok mono"${title}>${escapeHtml(displayVer)}</span>`;
 		}
@@ -944,7 +946,12 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 	}
 	const devVersion = resolveDeviceVersion(dev);
 	if (devVersion) {
-		html += renderDeviceVersionBadgeHtml(devVersion, serverVersionCache, false);
+		const expectedVer = resolveExpectedDeviceVersion(
+			dev,
+			serverVersionCache,
+			clientVersionsCache,
+		);
+		html += renderDeviceVersionBadgeHtml(devVersion, expectedVer, false);
 	}
 	if (hb) {
 		if (isDesktop) {
@@ -980,6 +987,7 @@ function renderCombinedHealthBar(
 		sortedDevs,
 		Date.now(),
 		serverVersionCache,
+		clientVersionsCache,
 	);
 
 	let summaryHtml = headerHtml;
@@ -1180,11 +1188,12 @@ function renderProfileManager(): void {
 		const tdVer = document.createElement("td");
 		const ver = resolveDeviceVersion(d);
 		if (ver) {
-			tdVer.innerHTML = renderDeviceVersionBadgeHtml(
-				ver,
+			const expectedVer = resolveExpectedDeviceVersion(
+				d,
 				serverVersionCache,
-				true,
+				clientVersionsCache,
 			);
+			tdVer.innerHTML = renderDeviceVersionBadgeHtml(ver, expectedVer, true);
 		} else {
 			tdVer.innerHTML = '<span class="section-hint">—</span>';
 		}
@@ -3462,8 +3471,14 @@ async function loadServerVersion(): Promise<void> {
 	try {
 		const res = await fetch("/api/v1/version");
 		if (!res.ok) return;
-		const data = (await res.json()) as { version?: string };
+		const data = (await res.json()) as {
+			version?: string;
+			client_versions?: Record<string, string>;
+		};
 		const ver = (data.version ?? "").trim();
+		if (data.client_versions && typeof data.client_versions === "object") {
+			clientVersionsCache = { ...data.client_versions };
+		}
 		if (ver) {
 			serverVersionCache = ver;
 			if (serverVersionEl) {
