@@ -2240,61 +2240,31 @@ function renderSummary(data) {
         escapeHtml(r.audio_output),
         `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
-    const displayPip = mergePipSessionsForDisplay(data.pip_sessions ?? []);
+    const displayPip = mergePipSessionsForDisplay(data.pip_sessions ?? []).slice(0, 30);
     const displayMedia = mergeMediaSessionsForDisplay(data.media_sessions ?? data.locked_media_sessions ?? []);
-    const mergedLockedMedia = displayMedia.filter((s) => s.locked_ms > 0);
-    const combined = [
-        ...displayPip.map((s) => {
-            const underDesc = s.under_apps.length <= 1
-                ? s.under_apps[0]?.app_label || "Home / System"
-                : s.under_apps
-                    .map((u) => `${u.app_label} (${fmtDuration(u.duration_ms)})`)
-                    .join(", ");
-            const sourceSuffix = s.sources.length > 0 ? ` (${s.sources.join(", ")})` : "";
-            return {
-                deviceId: s.device_id,
-                start: s.start_ms,
-                end: s.end_ms,
-                durationMs: s.duration_ms,
-                kind: "PiP",
-                desc: `${s.pip_app_label || s.pip_package} over ${underDesc}${sourceSuffix}`,
-            };
-        }),
-        ...mergedLockedMedia.map((s) => {
-            const trackLabel = s.tracks.length > 0 ? `: ${s.tracks.join(" · ")}` : "";
-            const outputText = s.audio_outputs.join(", ");
-            const outputSuffix = outputText ? ` (${outputText})` : "";
-            return {
-                deviceId: s.device_id,
-                start: s.start_ms,
-                end: s.end_ms,
-                durationMs: s.locked_ms,
-                kind: "Locked",
-                desc: `${s.app_label || s.package_name}${trackLabel}${outputSuffix}`,
-            };
-        }),
-    ]
-        .sort((a, b) => b.start - a.start ||
-        b.end - a.end ||
-        a.kind.localeCompare(b.kind) ||
-        a.desc.localeCompare(b.desc))
-        .slice(0, 30);
-    renderTable("sessionListWrap", combined, isMultiDevice
-        ? ["Time", "Device", "Type", "Details", "Duration"]
-        : ["Time", "Type", "Details", "Duration"], (r) => isMultiDevice
-        ? [
-            `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
-            renderDeviceChip(r.deviceId),
-            escapeHtml(r.kind),
-            escapeHtml(r.desc),
-            fmtDuration(r.durationMs),
-        ]
-        : [
-            `${fmtDateTime(r.start, multiDay)}-${fmtClock(r.end)}`,
-            escapeHtml(r.kind),
-            escapeHtml(r.desc),
-            fmtDuration(r.durationMs),
-        ]);
+    renderTable("sessionListWrap", displayPip, isMultiDevice
+        ? ["Time", "Device", "Details", "Duration"]
+        : ["Time", "Details", "Duration"], (s) => {
+        const underDesc = s.under_apps.length <= 1
+            ? s.under_apps[0]?.app_label || "Home / System"
+            : s.under_apps
+                .map((u) => `${u.app_label} (${fmtDuration(u.duration_ms)})`)
+                .join(", ");
+        const sourceSuffix = s.sources.length > 0 ? ` (${s.sources.join(", ")})` : "";
+        const desc = `${s.pip_app_label || s.pip_package} over ${underDesc}${sourceSuffix}`;
+        return isMultiDevice
+            ? [
+                `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+                renderDeviceChip(s.device_id),
+                escapeHtml(desc),
+                `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+            ]
+            : [
+                `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
+                escapeHtml(desc),
+                `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
+            ];
+    });
     const rawMedia = data.media_sessions ?? data.locked_media_sessions ?? [];
     const mediaTotals = summarizeMediaSessionTotals(rawMedia, data.window_start_ms, data.window_end_ms);
     requireElement("mediaTotalCombined").textContent = fmtDuration(mediaTotals.combinedMs);
