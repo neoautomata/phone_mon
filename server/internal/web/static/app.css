@@ -763,6 +763,35 @@ main {
   gap: 4px 6px;
 }
 
+.pip-under-list {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.pip-under-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+  font-size: 0.82rem;
+}
+
+.pip-under-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--color-foreground);
+}
+
+.pip-under-dur {
+  flex-shrink: 0;
+  color: var(--color-muted-fg);
+  font-variant-numeric: tabular-nums;
+  font-size: 0.78rem;
+}
+
 .kpi-breakdown {
   margin-top: 6px;
   font-size: 0.76rem;

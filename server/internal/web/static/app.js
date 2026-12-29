@@ -51,7 +51,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
 const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
 const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
@@ -2129,11 +2129,14 @@ function renderSummary(data) {
                 list.push({ deviceId: dt.device_id, ms: a.duration_ms });
                 appByDev.set(a.package_name, list);
             }
+            const pipByPkgForDev = new Map();
             for (const p of dt.pip_totals ?? []) {
-                const k = `${p.pip_package}\u0000${p.under_package}`;
-                const list = pipByDev.get(k) ?? [];
-                list.push({ deviceId: dt.device_id, ms: p.duration_ms });
-                pipByDev.set(k, list);
+                pipByPkgForDev.set(p.pip_package, (pipByPkgForDev.get(p.pip_package) ?? 0) + p.duration_ms);
+            }
+            for (const [pkg, ms] of pipByPkgForDev.entries()) {
+                const list = pipByDev.get(pkg) ?? [];
+                list.push({ deviceId: dt.device_id, ms });
+                pipByDev.set(pkg, list);
             }
             for (const l of dt.locked_media_totals ?? []) {
                 const k = `${l.package_name}\u0000${l.audio_output}`;
@@ -2153,27 +2156,49 @@ function renderSummary(data) {
         return chips ? `<div class="device-sub-pills">${chips}</div>` : "";
     };
     renderAppTotalsTable("appTableWrap", data.app_totals, (pkg) => renderDevPills(appByDev.get(pkg)));
-    renderTable("pipTableWrap", data.pip_totals, ["PiP App", "Over App", "Duration"], (r) => [
-        `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div>${renderDevPills(pipByDev.get(`${r.pip_package}\u0000${r.under_package}`))}</div>`,
-        `<div class="app-cell" title="${escapeHtml(r.under_package || "Home / System")}"><div class="app-title">${escapeHtml(r.under_app_label || "Home / System")}</div></div>`,
-        `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
-    ]);
+    const aggregatedPipTotals = aggregatePipTotalsForDisplay(data.pip_totals);
+    renderTable("pipTableWrap", aggregatedPipTotals, ["PiP App", "Over App", "Duration"], (r) => {
+        const underHtml = r.under_apps.length <= 1
+            ? (() => {
+                const only = r.under_apps[0];
+                const title = only?.package_name || "Home / System";
+                const label = only?.app_label || "Home / System";
+                return `<div class="app-cell" title="${escapeHtml(title)}"><div class="app-title">${escapeHtml(label)}</div></div>`;
+            })()
+            : `<div class="pip-under-list">${r.under_apps
+                .map((u) => `<div class="pip-under-row" title="${escapeHtml(u.package_name || "Home / System")}"><span class="pip-under-name">${escapeHtml(u.app_label)}</span><span class="pip-under-dur">${fmtDuration(u.duration_ms)}</span></div>`)
+                .join("")}</div>`;
+        return [
+            `<div class="app-cell" title="${escapeHtml(r.pip_package)}"><div class="app-title">${escapeHtml(r.pip_app_label)}</div><div class="app-pkg">${escapeHtml(r.pip_package)}</div>${renderDevPills(pipByDev.get(r.pip_package))}</div>`,
+            underHtml,
+            `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
+        ];
+    });
     renderTable("lockedTableWrap", data.locked_media_totals, ["Media App", "Output", "Duration"], (r) => [
         `<div class="app-cell" title="${escapeHtml(r.package_name)}"><div class="app-title">${escapeHtml(r.app_label)}</div><div class="app-pkg">${escapeHtml(r.package_name)}</div>${renderDevPills(lockedByDev.get(`${r.package_name}\u0000${r.audio_output}`))}</div>`,
         escapeHtml(r.audio_output),
         `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
+    const displayPip = mergePipSessionsForDisplay(data.pip_sessions ?? []);
     const displayMedia = mergeMediaSessionsForDisplay(data.media_sessions ?? data.locked_media_sessions ?? []);
     const mergedLockedMedia = displayMedia.filter((s) => s.locked_ms > 0);
     const combined = [
-        ...(data.pip_sessions ?? []).map((s) => ({
-            deviceId: s.device_id,
-            start: s.start_ms,
-            end: s.end_ms,
-            durationMs: s.end_ms - s.start_ms,
-            kind: "PiP",
-            desc: `${s.pip_app_label || s.pip_package} over ${s.under_app_label || s.under_package || "Home"} (${s.source})`,
-        })),
+        ...displayPip.map((s) => {
+            const underDesc = s.under_apps.length <= 1
+                ? s.under_apps[0]?.app_label || "Home / System"
+                : s.under_apps
+                    .map((u) => `${u.app_label} (${fmtDuration(u.duration_ms)})`)
+                    .join(", ");
+            const sourceSuffix = s.sources.length > 0 ? ` (${s.sources.join(", ")})` : "";
+            return {
+                deviceId: s.device_id,
+                start: s.start_ms,
+                end: s.end_ms,
+                durationMs: s.duration_ms,
+                kind: "PiP",
+                desc: `${s.pip_app_label || s.pip_package} over ${underDesc}${sourceSuffix}`,
+            };
+        }),
         ...mergedLockedMedia.map((s) => {
             const trackLabel = s.tracks.length > 0 ? `: ${s.tracks.join(" · ")}` : "";
             const outputText = s.audio_outputs.join(", ");

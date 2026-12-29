@@ -1679,3 +1679,182 @@ test("formatKpiBreakdownHtml renders each device on its own row and escapes labe
 		'<div class="kpi-breakdown-row">Pixel 8a: 1h 30m</div><div class="kpi-breakdown-row">Alex&#39;s &lt;PC&gt;: 45s</div>',
 	);
 });
+
+test("mergePipSessionsForDisplay merges consecutive same-device same-PiP sessions across different underlying apps", () => {
+	const t0 = 1_700_000_000_000;
+	const sec = 1000;
+	const merged = H.mergePipSessionsForDisplay([
+		{
+			id: "p1",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.miui.home",
+			under_app_label: "Systemlauncher",
+			start_ms: t0,
+			end_ms: t0 + 2 * sec,
+			source: "accessibility",
+		},
+		{
+			id: "p2",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.google.android.apps.maps",
+			under_app_label: "Maps",
+			start_ms: t0 + 2 * sec,
+			end_ms: t0 + 9 * sec,
+			source: "accessibility",
+		},
+		{
+			id: "p3",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.chess",
+			under_app_label: "Schach",
+			start_ms: t0 + 11 * sec,
+			end_ms: t0 + 131 * sec,
+			source: "accessibility",
+		},
+		{
+			id: "p4",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.chess",
+			under_app_label: "Schach",
+			start_ms: t0 + 132 * sec,
+			end_ms: t0 + 252 * sec,
+			source: "accessibility",
+		},
+		{
+			id: "p5",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.miui.home",
+			under_app_label: "Systemlauncher",
+			start_ms: t0 + 252 * sec,
+			end_ms: t0 + 255 * sec,
+			source: "accessibility",
+		},
+		// Separate session after an exact 60s gap stays distinct.
+		{
+			id: "p6",
+			device_id: "xiaomi-17t",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.google.android.gm",
+			under_app_label: "Gmail",
+			start_ms: t0 + 315 * sec,
+			end_ms: t0 + 345 * sec,
+			source: "accessibility",
+		},
+		// Different device stays separate even during the same time range.
+		{
+			id: "p7",
+			device_id: "pixel-8a",
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.chess",
+			under_app_label: "Schach",
+			start_ms: t0 + 10 * sec,
+			end_ms: t0 + 40 * sec,
+			source: "accessibility",
+		},
+	]);
+
+	assert.equal(merged.length, 3);
+	assert.equal(merged[0].start_ms, t0 + 315 * sec);
+	assert.equal(merged[0].duration_ms, 30 * sec);
+	assert.equal(merged[0].under_apps.length, 1);
+	assert.equal(merged[0].under_apps[0].app_label, "Gmail");
+
+	assert.equal(merged[1].device_id, "pixel-8a");
+	assert.equal(merged[1].duration_ms, 30 * sec);
+
+	assert.equal(merged[2].device_id, "xiaomi-17t");
+	assert.equal(merged[2].start_ms, t0);
+	assert.equal(merged[2].end_ms, t0 + 255 * sec);
+	// Union excludes the 2s and 1s silence gaps between segments.
+	assert.equal(merged[2].duration_ms, (2 + 7 + 120 + 120 + 3) * sec);
+	assert.equal(merged[2].merged_count, 5);
+	assert.deepEqual(JSON.parse(JSON.stringify(merged[2].under_apps)), [
+		{ package_name: "com.chess", app_label: "Schach", duration_ms: 240 * sec },
+		{
+			package_name: "com.google.android.apps.maps",
+			app_label: "Maps",
+			duration_ms: 7 * sec,
+		},
+		{
+			package_name: "com.miui.home",
+			app_label: "Systemlauncher",
+			duration_ms: 5 * sec,
+		},
+	]);
+	assert.deepEqual([...merged[2].sources], ["accessibility"]);
+	assert.deepEqual([...H.mergePipSessionsForDisplay([])], []);
+});
+
+test("aggregatePipTotalsForDisplay collapses per-pair PiP totals into one row per PiP app", () => {
+	const agg = H.aggregatePipTotalsForDisplay([
+		{
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.miui.home",
+			under_app_label: "Systemlauncher",
+			duration_ms: 26_000,
+		},
+		{
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "com.chess",
+			under_app_label: "Schach",
+			duration_ms: 423_000,
+		},
+		{
+			pip_package: "com.netflix.mediaclient",
+			pip_app_label: "Netflix",
+			under_package: "",
+			under_app_label: "",
+			duration_ms: 3_000,
+		},
+		{
+			pip_package: "com.google.android.youtube",
+			pip_app_label: "YouTube",
+			under_package: "com.google.android.gm",
+			under_app_label: "Gmail",
+			duration_ms: 60_000,
+		},
+	]);
+
+	assert.equal(agg.length, 2);
+	assert.deepEqual(JSON.parse(JSON.stringify(agg[0])), {
+		pip_package: "com.netflix.mediaclient",
+		pip_app_label: "Netflix",
+		duration_ms: 452_000,
+		under_apps: [
+			{ package_name: "com.chess", app_label: "Schach", duration_ms: 423_000 },
+			{
+				package_name: "com.miui.home",
+				app_label: "Systemlauncher",
+				duration_ms: 26_000,
+			},
+			{ package_name: "", app_label: "Home / System", duration_ms: 3_000 },
+		],
+	});
+	assert.deepEqual(JSON.parse(JSON.stringify(agg[1])), {
+		pip_package: "com.google.android.youtube",
+		pip_app_label: "YouTube",
+		duration_ms: 60_000,
+		under_apps: [
+			{
+				package_name: "com.google.android.gm",
+				app_label: "Gmail",
+				duration_ms: 60_000,
+			},
+		],
+	});
+	assert.deepEqual([...H.aggregatePipTotalsForDisplay([])], []);
+});

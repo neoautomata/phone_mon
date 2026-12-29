@@ -790,6 +790,183 @@
             a.package_name.localeCompare(b.package_name));
         return result;
     }
+    function resolvePreferredLabel(pkg, candidates, emptyFallback) {
+        let fallback = pkg || emptyFallback;
+        for (const label of candidates) {
+            if (label) {
+                if (label !== pkg) {
+                    return label;
+                }
+                fallback = label;
+            }
+        }
+        return fallback;
+    }
+    // Merge consecutive PiP sessions for the same (device, pip_app) when the silence gap is
+    // strictly less than maxGapMs, summarizing underlying apps sorted by duration descending.
+    function mergePipSessionsForDisplay(sessions, maxGapMs = DEFAULT_LOCKED_MERGE_GAP_MS) {
+        if (!sessions || sessions.length === 0) {
+            return [];
+        }
+        const gapLimit = Number.isFinite(maxGapMs) && maxGapMs >= 0
+            ? maxGapMs
+            : DEFAULT_LOCKED_MERGE_GAP_MS;
+        const byPipKey = Object.create(null);
+        for (const s of sessions) {
+            const key = `${s.device_id || ""}\u0000${s.pip_package || ""}`;
+            let bucket = byPipKey[key];
+            if (!bucket) {
+                bucket = [];
+                byPipKey[key] = bucket;
+            }
+            bucket.push(s);
+        }
+        const result = [];
+        for (const key of Object.keys(byPipKey)) {
+            const rawList = byPipKey[key];
+            if (!rawList)
+                continue;
+            const list = rawList
+                .slice()
+                .sort((a, b) => a.start_ms - b.start_ms || a.end_ms - b.end_ms);
+            const groups = [];
+            for (const s of list) {
+                const prev = groups[groups.length - 1];
+                if (prev && s.start_ms - prev.end_ms < gapLimit) {
+                    if (s.end_ms > prev.end_ms) {
+                        prev.end_ms = s.end_ms;
+                    }
+                    prev.members.push(s);
+                }
+                else {
+                    groups.push({
+                        device_id: s.device_id,
+                        pip_package: s.pip_package || "",
+                        start_ms: s.start_ms,
+                        end_ms: s.end_ms,
+                        members: [s],
+                    });
+                }
+            }
+            for (const g of groups) {
+                const sources = [];
+                const underByPkg = Object.create(null);
+                for (const m of g.members) {
+                    if (m.source) {
+                        pushUnique(sources, m.source);
+                    }
+                    const uPkg = m.under_package || "";
+                    let uList = underByPkg[uPkg];
+                    if (!uList) {
+                        uList = [];
+                        underByPkg[uPkg] = uList;
+                    }
+                    uList.push(m);
+                }
+                const underApps = [];
+                for (const uPkg of Object.keys(underByPkg)) {
+                    const uMembers = underByPkg[uPkg];
+                    if (!uMembers)
+                        continue;
+                    underApps.push({
+                        package_name: uPkg,
+                        app_label: resolvePreferredLabel(uPkg, uMembers.map((m) => m.under_app_label), "Home / System"),
+                        duration_ms: computeUnionDurationMs(uMembers),
+                    });
+                }
+                underApps.sort((a, b) => b.duration_ms - a.duration_ms ||
+                    a.app_label.localeCompare(b.app_label) ||
+                    a.package_name.localeCompare(b.package_name));
+                const entry = {
+                    pip_package: g.pip_package,
+                    pip_app_label: resolvePreferredLabel(g.pip_package, g.members.map((m) => m.pip_app_label), g.pip_package),
+                    start_ms: g.start_ms,
+                    end_ms: g.end_ms,
+                    duration_ms: computeUnionDurationMs(g.members),
+                    under_apps: underApps,
+                    sources,
+                    merged_count: g.members.length,
+                };
+                if (g.device_id) {
+                    entry.device_id = g.device_id;
+                }
+                result.push(entry);
+            }
+        }
+        result.sort((a, b) => b.start_ms - a.start_ms ||
+            b.end_ms - a.end_ms ||
+            a.pip_package.localeCompare(b.pip_package));
+        return result;
+    }
+    // Aggregate PiP overlap totals into one row per PiP app with a sorted list of underlying apps.
+    function aggregatePipTotalsForDisplay(totals) {
+        if (!totals || totals.length === 0) {
+            return [];
+        }
+        const byPip = Object.create(null);
+        for (const r of totals) {
+            const dur = Number.isFinite(r.duration_ms) && r.duration_ms > 0 ? r.duration_ms : 0;
+            const pipPkg = r.pip_package || "";
+            let acc = byPip[pipPkg];
+            if (!acc) {
+                acc = {
+                    pip_package: pipPkg,
+                    pip_labels: [],
+                    duration_ms: 0,
+                    underByPkg: Object.create(null),
+                };
+                byPip[pipPkg] = acc;
+            }
+            if (r.pip_app_label) {
+                acc.pip_labels.push(r.pip_app_label);
+            }
+            acc.duration_ms += dur;
+            const uPkg = r.under_package || "";
+            let uAcc = acc.underByPkg[uPkg];
+            if (!uAcc) {
+                uAcc = {
+                    package_name: uPkg,
+                    labels: [],
+                    duration_ms: 0,
+                };
+                acc.underByPkg[uPkg] = uAcc;
+            }
+            if (r.under_app_label) {
+                uAcc.labels.push(r.under_app_label);
+            }
+            uAcc.duration_ms += dur;
+        }
+        const result = [];
+        for (const pipPkg of Object.keys(byPip)) {
+            const acc = byPip[pipPkg];
+            if (!acc)
+                continue;
+            const underApps = [];
+            for (const uPkg of Object.keys(acc.underByPkg)) {
+                const uAcc = acc.underByPkg[uPkg];
+                if (!uAcc)
+                    continue;
+                underApps.push({
+                    package_name: uPkg,
+                    app_label: resolvePreferredLabel(uPkg, uAcc.labels, "Home / System"),
+                    duration_ms: uAcc.duration_ms,
+                });
+            }
+            underApps.sort((a, b) => b.duration_ms - a.duration_ms ||
+                a.app_label.localeCompare(b.app_label) ||
+                a.package_name.localeCompare(b.package_name));
+            result.push({
+                pip_package: acc.pip_package,
+                pip_app_label: resolvePreferredLabel(acc.pip_package, acc.pip_labels, acc.pip_package),
+                duration_ms: acc.duration_ms,
+                under_apps: underApps,
+            });
+        }
+        result.sort((a, b) => b.duration_ms - a.duration_ms ||
+            a.pip_app_label.localeCompare(b.pip_app_label) ||
+            a.pip_package.localeCompare(b.pip_package));
+        return result;
+    }
     function parseDashboardSelection(raw) {
         if (!raw)
             return null;
@@ -1052,6 +1229,8 @@
         validateAutoRefreshMinutes,
         shouldPersistPairIngestUrl,
         mergeMediaSessionsForDisplay,
+        mergePipSessionsForDisplay,
+        aggregatePipTotalsForDisplay,
         summarizeMediaSessionTotals,
         parseDashboardSelection,
         serializeDashboardSelection,
