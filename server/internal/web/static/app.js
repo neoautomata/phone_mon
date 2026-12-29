@@ -2164,7 +2164,7 @@ function renderSummary(data) {
         `<span class="col-dur">${fmtDuration(r.duration_ms)}</span>`,
     ]);
     const displayMedia = mergeMediaSessionsForDisplay(data.media_sessions ?? data.locked_media_sessions ?? []);
-    const mergedLockedMedia = displayMedia.filter((s) => s.screen_state === "locked");
+    const mergedLockedMedia = displayMedia.filter((s) => s.locked_ms > 0);
     const combined = [
         ...(data.pip_sessions ?? []).map((s) => ({
             deviceId: s.device_id,
@@ -2182,7 +2182,7 @@ function renderSummary(data) {
                 deviceId: s.device_id,
                 start: s.start_ms,
                 end: s.end_ms,
-                durationMs: s.duration_ms,
+                durationMs: s.locked_ms,
                 kind: "Locked",
                 desc: `${s.app_label || s.package_name}${trackLabel}${outputSuffix}`,
             };
@@ -2228,12 +2228,16 @@ function renderSummary(data) {
         const trackText = s.tracks.length > 0
             ? s.tracks.map((t) => escapeHtml(t)).join("<br>")
             : '<span class="section-hint">—</span>';
-        const isLocked = s.screen_state === "locked";
-        const statePill = `<span class="pill ${isLocked ? "stale" : "ok"}">${isLocked ? "Locked" : "Unlocked"}</span>`;
+        const statePills = s.screen_state === "mixed"
+            ? `<span class="pill ok">Unlocked ${fmtDuration(s.unlocked_ms)}</span><span class="pill stale">Locked ${fmtDuration(s.locked_ms)}</span>`
+            : s.screen_state === "locked"
+                ? '<span class="pill stale">Locked</span>'
+                : '<span class="pill ok">Unlocked</span>';
         const outputText = s.audio_outputs.join(", ");
         const outputLabel = outputText
-            ? ` <span class="mono">${escapeHtml(outputText)}</span>`
+            ? `<span class="mono">${escapeHtml(outputText)}</span>`
             : "";
+        const stateCell = `<div class="media-state-cell">${statePills}${outputLabel}</div>`;
         const appCell = `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`;
         return isMultiDevice
             ? [
@@ -2241,14 +2245,14 @@ function renderSummary(data) {
                 renderDeviceChip(s.device_id),
                 appCell,
                 trackText,
-                `${statePill}${outputLabel}`,
+                stateCell,
                 `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
             ]
             : [
                 `${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
                 appCell,
                 trackText,
-                `${statePill}${outputLabel}`,
+                stateCell,
                 `<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
             ];
     });

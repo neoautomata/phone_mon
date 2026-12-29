@@ -756,6 +756,13 @@ main {
   margin-top: 4px;
 }
 
+.media-state-cell {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+}
+
 .kpi-breakdown {
   margin-top: 6px;
   font-size: 0.76rem;

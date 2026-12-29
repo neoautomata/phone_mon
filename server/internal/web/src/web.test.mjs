@@ -725,10 +725,106 @@ test("PhoneMonQR.renderSvg handles Version 1, Version 12 boundary, overflow, and
 	assert.match(escapedSvg, /aria-label="Unlock &quot;A&quot; &amp; &lt;B&gt;"/);
 });
 
-test("mergeMediaSessionsForDisplay merges same-app locked sessions across brief unlocks and combines metadata", () => {
+test("mergeMediaSessionsForDisplay merges alternating locked/unlocked segments by track and merges purely locked playlists across tracks", () => {
 	const t0 = 1_700_000_000_000;
 	const sec = 1000;
-	const merged = H.mergeMediaSessionsForDisplay([
+
+	// Netflix-style alternating unlocked/locked on the same episode plus a 3s next-episode start.
+	const netflix = H.mergeMediaSessionsForDisplay([
+		{
+			id: "n1",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0,
+			end_ms: t0 + 300 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "The One with the Worst Best Man Ever",
+			media_artist: "S4:E22",
+		},
+		{
+			id: "n2",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0 + 300 * sec,
+			end_ms: t0 + 335 * sec,
+			screen_state: "locked",
+			audio_output: "earphones_bt",
+			media_title: "The One with the Worst Best Man Ever",
+			media_artist: "S4:E22",
+		},
+		{
+			id: "n3",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0 + 335 * sec,
+			end_ms: t0 + 780 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "The One with the Worst Best Man Ever",
+			media_artist: "S4:E22",
+		},
+		{
+			id: "n4",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0 + 780 * sec,
+			end_ms: t0 + 795 * sec,
+			screen_state: "locked",
+			audio_output: "earphones_bt",
+			media_title: "The One with the Worst Best Man Ever",
+			media_artist: "S4:E22",
+		},
+		{
+			id: "n5",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0 + 795 * sec,
+			end_ms: t0 + 1046 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "The One with the Worst Best Man Ever",
+			media_artist: "S4:E22",
+		},
+		{
+			id: "n6",
+			device_id: "xiaomi-17t",
+			package_name: "com.netflix.mediaclient",
+			app_label: "Netflix",
+			start_ms: t0 + 1046 * sec,
+			end_ms: t0 + 1049 * sec,
+			screen_state: "screen_on",
+			audio_output: "earphones_bt",
+			media_title: "The One with Ross's Wedding: Part 1",
+			media_artist: "S4:E23",
+		},
+	]);
+
+	assert.equal(netflix.length, 2);
+	assert.equal(netflix[0].screen_state, "screen_on");
+	assert.equal(netflix[0].duration_ms, 3 * sec);
+	assert.equal(netflix[0].unlocked_ms, 3 * sec);
+	assert.equal(netflix[0].locked_ms, 0);
+	assert.deepEqual(
+		[...netflix[0].tracks],
+		["The One with Ross's Wedding: Part 1 — S4:E23"],
+	);
+
+	assert.equal(netflix[1].screen_state, "mixed");
+	assert.equal(netflix[1].start_ms, t0);
+	assert.equal(netflix[1].end_ms, t0 + 1046 * sec);
+	assert.equal(netflix[1].duration_ms, 1046 * sec);
+	assert.equal(netflix[1].locked_ms, 50 * sec);
+	assert.equal(netflix[1].unlocked_ms, 996 * sec);
+	assert.equal(netflix[1].merged_count, 5);
+
+	// Purely locked playlist merges across tracks into one locked row.
+	const lockedPlaylist = H.mergeMediaSessionsForDisplay([
 		{
 			id: "m1",
 			package_name: "com.spotify.music",
@@ -745,17 +841,6 @@ test("mergeMediaSessionsForDisplay merges same-app locked sessions across brief 
 			package_name: "com.spotify.music",
 			app_label: "Spotify",
 			start_ms: t0 + 300 * sec,
-			end_ms: t0 + 320 * sec,
-			screen_state: "screen_on",
-			audio_output: "earphones_bt",
-			media_title: "Song A",
-			media_artist: "Artist 1",
-		},
-		{
-			id: "m3",
-			package_name: "com.spotify.music",
-			app_label: "Spotify",
-			start_ms: t0 + 320 * sec,
 			end_ms: t0 + 600 * sec,
 			screen_state: "locked",
 			audio_output: "speaker",
@@ -764,26 +849,27 @@ test("mergeMediaSessionsForDisplay merges same-app locked sessions across brief 
 		},
 	]);
 
-	assert.equal(merged.length, 1);
-	assert.equal(merged[0].package_name, "com.spotify.music");
-	assert.equal(merged[0].app_label, "Spotify");
-	assert.equal(merged[0].screen_state, "locked");
-	assert.equal(merged[0].start_ms, t0);
-	assert.equal(merged[0].end_ms, t0 + 600 * sec);
-	assert.equal(merged[0].duration_ms, 600 * sec);
-	assert.equal(merged[0].merged_count, 3);
-	assert.deepEqual([...merged[0].audio_outputs], ["earphones_bt", "speaker"]);
+	assert.equal(lockedPlaylist.length, 1);
+	assert.equal(lockedPlaylist[0].screen_state, "locked");
+	assert.equal(lockedPlaylist[0].duration_ms, 600 * sec);
+	assert.equal(lockedPlaylist[0].locked_ms, 600 * sec);
+	assert.equal(lockedPlaylist[0].unlocked_ms, 0);
+	assert.equal(lockedPlaylist[0].merged_count, 2);
 	assert.deepEqual(
-		[...merged[0].tracks],
+		[...lockedPlaylist[0].audio_outputs],
+		["earphones_bt", "speaker"],
+	);
+	assert.deepEqual(
+		[...lockedPlaylist[0].tracks],
 		["Song A — Artist 1", "Song B — Artist 2"],
 	);
 });
 
-test("mergeMediaSessionsForDisplay enforces strict < 1 min gap boundary", () => {
+test("mergeMediaSessionsForDisplay enforces strict < 1 min silence gap and never overlaps across tracks", () => {
 	const t0 = 1_700_000_000_000;
 	const sec = 1000;
 
-	// Gap of 59,999 ms merges.
+	// Silence gap of 59,999 ms merges.
 	const underOneMin = H.mergeMediaSessionsForDisplay([
 		{
 			id: "a1",
@@ -807,8 +893,10 @@ test("mergeMediaSessionsForDisplay enforces strict < 1 min gap boundary", () => 
 	assert.equal(underOneMin.length, 1);
 	// Silence gap is excluded; only actual session durations are summed.
 	assert.equal(underOneMin[0].duration_ms, 60 * sec + (60 * sec + 1));
+	assert.equal(underOneMin[0].locked_ms, 60 * sec + (60 * sec + 1));
+	assert.equal(underOneMin[0].unlocked_ms, 0);
 
-	// Exact 60,000 ms gap does not merge, and intervening 60s unlock stays visible.
+	// Exact 60,000 ms silence gap does not merge.
 	const exactOneMin = H.mergeMediaSessionsForDisplay([
 		{
 			id: "b1",
@@ -823,28 +911,56 @@ test("mergeMediaSessionsForDisplay enforces strict < 1 min gap boundary", () => 
 			id: "b2",
 			package_name: "com.spotify.music",
 			app_label: "Spotify",
-			start_ms: t0 + 60 * sec,
-			end_ms: t0 + 120 * sec,
-			screen_state: "screen_on",
-			audio_output: "speaker",
-		},
-		{
-			id: "b3",
-			package_name: "com.spotify.music",
-			app_label: "Spotify",
 			start_ms: t0 + 120 * sec,
 			end_ms: t0 + 180 * sec,
 			screen_state: "locked",
 			audio_output: "speaker",
 		},
 	]);
-	assert.equal(exactOneMin.length, 3);
+	assert.equal(exactOneMin.length, 2);
 	assert.equal(exactOneMin[0].start_ms, t0 + 120 * sec);
-	assert.equal(exactOneMin[1].screen_state, "screen_on");
-	assert.equal(exactOneMin[2].start_ms, t0);
+	assert.equal(exactOneMin[1].start_ms, t0);
+
+	// An unlocked track between two purely locked tracks keeps all three non-overlapping.
+	const noBridge = H.mergeMediaSessionsForDisplay([
+		{
+			id: "c1",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: t0,
+			end_ms: t0 + 60 * sec,
+			screen_state: "locked",
+			audio_output: "speaker",
+			media_title: "Song 1",
+		},
+		{
+			id: "c2",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: t0 + 60 * sec,
+			end_ms: t0 + 80 * sec,
+			screen_state: "screen_on",
+			audio_output: "speaker",
+			media_title: "Song 2",
+		},
+		{
+			id: "c3",
+			package_name: "com.spotify.music",
+			app_label: "Spotify",
+			start_ms: t0 + 80 * sec,
+			end_ms: t0 + 140 * sec,
+			screen_state: "locked",
+			audio_output: "speaker",
+			media_title: "Song 3",
+		},
+	]);
+	assert.equal(noBridge.length, 3);
+	assert.equal(noBridge[0].tracks[0], "Song 3");
+	assert.equal(noBridge[1].tracks[0], "Song 2");
+	assert.equal(noBridge[2].tracks[0], "Song 1");
 });
 
-test("mergeMediaSessionsForDisplay chains merges and keeps outer or different-app sessions separate", () => {
+test("mergeMediaSessionsForDisplay chains lock/unlock alternation on the same app/track while keeping different apps separate", () => {
 	const t0 = 1_700_000_000_000;
 	const sec = 1000;
 	const merged = H.mergeMediaSessionsForDisplay([
@@ -894,7 +1010,6 @@ test("mergeMediaSessionsForDisplay chains merges and keeps outer or different-ap
 			screen_state: "screen_on",
 			audio_output: "earphones_bt",
 		},
-		// Trailing unlocked session after the merged locked span stays separate.
 		{
 			id: "s6",
 			package_name: "com.spotify.music",
@@ -916,23 +1031,22 @@ test("mergeMediaSessionsForDisplay chains merges and keeps outer or different-ap
 		},
 	]);
 
-	assert.equal(merged.length, 3);
-	// Sorted descending by start_ms: s6 (300s), yt1 (105s), merged Spotify locked (0s).
-	assert.equal(merged[0].package_name, "com.spotify.music");
+	assert.equal(merged.length, 2);
+	// Sorted descending by start_ms: yt1 (105s), merged Spotify mixed (0s).
+	assert.equal(merged[0].package_name, "com.google.android.youtube");
 	assert.equal(merged[0].screen_state, "screen_on");
-	assert.equal(merged[0].start_ms, t0 + 300 * sec);
-	assert.equal(merged[0].duration_ms, 30 * sec);
+	assert.equal(merged[0].duration_ms, 20 * sec);
+	assert.equal(merged[0].unlocked_ms, 20 * sec);
+	assert.equal(merged[0].locked_ms, 0);
 
-	assert.equal(merged[1].package_name, "com.google.android.youtube");
-	assert.equal(merged[1].screen_state, "screen_on");
-	assert.equal(merged[1].duration_ms, 20 * sec);
-
-	assert.equal(merged[2].package_name, "com.spotify.music");
-	assert.equal(merged[2].screen_state, "locked");
-	assert.equal(merged[2].start_ms, t0);
-	assert.equal(merged[2].end_ms, t0 + 300 * sec);
-	assert.equal(merged[2].duration_ms, 300 * sec);
-	assert.equal(merged[2].merged_count, 5);
+	assert.equal(merged[1].package_name, "com.spotify.music");
+	assert.equal(merged[1].screen_state, "mixed");
+	assert.equal(merged[1].start_ms, t0);
+	assert.equal(merged[1].end_ms, t0 + 330 * sec);
+	assert.equal(merged[1].duration_ms, 330 * sec);
+	assert.equal(merged[1].locked_ms, 230 * sec);
+	assert.equal(merged[1].unlocked_ms, 100 * sec);
+	assert.equal(merged[1].merged_count, 6);
 
 	assert.deepEqual([...H.mergeMediaSessionsForDisplay([])], []);
 });
