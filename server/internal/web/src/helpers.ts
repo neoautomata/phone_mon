@@ -165,6 +165,16 @@ interface PhoneMonHelpersModule {
 			app_version?: string;
 		};
 	}): string;
+	formatDeviceModelInfo(hb?: {
+		device_class?: string;
+		platform?: string;
+		device_model?: string;
+		os_version?: string;
+		android_sdk?: number;
+	}): string;
+	formatKpiBreakdownHtml(
+		items: readonly { label: string; durationMs: number }[],
+	): string;
 	resolveExpectedDeviceVersion(
 		device?: {
 			platform?: string;
@@ -454,6 +464,43 @@ interface Window {
 		const direct = (device?.app_version ?? "").trim();
 		if (direct) return direct;
 		return (device?.latest_heartbeat?.app_version ?? "").trim();
+	}
+
+	function formatDeviceModelInfo(hb?: {
+		device_class?: string;
+		platform?: string;
+		device_model?: string;
+		os_version?: string;
+		android_sdk?: number;
+	}): string {
+		if (!hb) return "";
+		const isDesktop =
+			hb.device_class === "desktop" ||
+			hb.platform === "linux" ||
+			hb.platform === "windows";
+		const model = (hb.device_model ?? "").trim();
+		if (isDesktop) {
+			const osInfo = (hb.os_version || hb.platform || "desktop").trim();
+			if (model && osInfo) return `${model} (${osInfo})`;
+			return model || osInfo;
+		}
+		const sdk =
+			typeof hb.android_sdk === "number" && hb.android_sdk > 0
+				? `SDK ${hb.android_sdk}`
+				: "";
+		if (model && sdk) return `${model} (${sdk})`;
+		return model || sdk;
+	}
+
+	function formatKpiBreakdownHtml(
+		items: readonly { label: string; durationMs: number }[],
+	): string {
+		return items
+			.map(
+				(item) =>
+					`<div class="kpi-breakdown-row">${escapeHtml(item.label)}: ${fmtDuration(item.durationMs)}</div>`,
+			)
+			.join("");
 	}
 
 	function resolveExpectedDeviceVersion(
@@ -1482,6 +1529,8 @@ interface Window {
 		isDesktopInactiveHeartbeat,
 		minReportIntervalForDevice,
 		resolveDeviceVersion,
+		formatDeviceModelInfo,
+		formatKpiBreakdownHtml,
 		resolveExpectedDeviceVersion,
 		classifyDeviceVersion,
 		aggregateProfileFreshness,

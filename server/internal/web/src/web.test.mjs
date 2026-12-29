@@ -1513,3 +1513,55 @@ test("resolveExpectedDeviceVersion uses per-platform published client versions b
 	assert.equal(rollup.healthyCount, 1);
 	assert.equal(rollup.issues.length, 0);
 });
+
+test("formatDeviceModelInfo formats Android and desktop model and OS labels", () => {
+	assert.equal(H.formatDeviceModelInfo(undefined), "");
+	assert.equal(
+		H.formatDeviceModelInfo({
+			device_model: "Pixel 8a",
+			android_sdk: 35,
+		}),
+		"Pixel 8a (SDK 35)",
+	);
+	assert.equal(
+		H.formatDeviceModelInfo({
+			device_model: "Pixel 8a",
+			android_sdk: 0,
+		}),
+		"Pixel 8a",
+	);
+	assert.equal(
+		H.formatDeviceModelInfo({
+			device_class: "desktop",
+			platform: "linux",
+			device_model: "ThinkPad X1",
+			os_version: "Ubuntu 24.04",
+		}),
+		"ThinkPad X1 (Ubuntu 24.04)",
+	);
+	assert.equal(
+		H.formatDeviceModelInfo({
+			platform: "windows",
+			device_model: "Family PC",
+		}),
+		"Family PC (windows)",
+	);
+	assert.equal(
+		H.formatDeviceModelInfo({
+			device_class: "desktop",
+		}),
+		"desktop",
+	);
+});
+
+test("formatKpiBreakdownHtml renders each device on its own row and escapes labels", () => {
+	assert.equal(H.formatKpiBreakdownHtml([]), "");
+	const html = H.formatKpiBreakdownHtml([
+		{ label: "Pixel 8a", durationMs: 90 * 60_000 },
+		{ label: "Alex's <PC>", durationMs: 45_000 },
+	]);
+	assert.equal(
+		html,
+		'<div class="kpi-breakdown-row">Pixel 8a: 1h 30m</div><div class="kpi-breakdown-row">Alex&#39;s &lt;PC&gt;: 45s</div>',
+	);
+});

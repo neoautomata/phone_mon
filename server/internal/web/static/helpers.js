@@ -163,6 +163,31 @@
             return direct;
         return (device?.latest_heartbeat?.app_version ?? "").trim();
     }
+    function formatDeviceModelInfo(hb) {
+        if (!hb)
+            return "";
+        const isDesktop = hb.device_class === "desktop" ||
+            hb.platform === "linux" ||
+            hb.platform === "windows";
+        const model = (hb.device_model ?? "").trim();
+        if (isDesktop) {
+            const osInfo = (hb.os_version || hb.platform || "desktop").trim();
+            if (model && osInfo)
+                return `${model} (${osInfo})`;
+            return model || osInfo;
+        }
+        const sdk = typeof hb.android_sdk === "number" && hb.android_sdk > 0
+            ? `SDK ${hb.android_sdk}`
+            : "";
+        if (model && sdk)
+            return `${model} (${sdk})`;
+        return model || sdk;
+    }
+    function formatKpiBreakdownHtml(items) {
+        return items
+            .map((item) => `<div class="kpi-breakdown-row">${escapeHtml(item.label)}: ${fmtDuration(item.durationMs)}</div>`)
+            .join("");
+    }
     function resolveExpectedDeviceVersion(device, serverVersion = "", clientVersions) {
         const rawPlatform = (device?.platform ||
             device?.latest_heartbeat?.platform ||
@@ -1040,6 +1065,8 @@
         isDesktopInactiveHeartbeat,
         minReportIntervalForDevice,
         resolveDeviceVersion,
+        formatDeviceModelInfo,
+        formatKpiBreakdownHtml,
         resolveExpectedDeviceVersion,
         classifyDeviceVersion,
         aggregateProfileFreshness,

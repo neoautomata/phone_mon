@@ -286,6 +286,8 @@ const {
 	isDesktopInactiveHeartbeat,
 	minReportIntervalForDevice,
 	resolveDeviceVersion,
+	formatDeviceModelInfo,
+	formatKpiBreakdownHtml,
 	resolveExpectedDeviceVersion,
 	classifyDeviceVersion,
 	buildCombinedHealthRollup,
@@ -935,9 +937,6 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 		: isIrregular
 			? `<span class="pill future">Irregular check-ins · Last report: ${escapeHtml(seenText)}</span>`
 			: `<span class="pill ${freshness}">Last report: ${escapeHtml(seenText)}</span>`;
-	if (dev.client_cert_cn) {
-		html += ` <span><strong>Cert CN:</strong> <span class="mono">${escapeHtml(dev.client_cert_cn)}</span></span>`;
-	}
 	if (dev.paired) {
 		const keyLabel = dev.hardware_backed ? "HW Key" : "Key";
 		html += `<span class="pill ok">Paired (${keyLabel}: ${escapeHtml(dev.key_fingerprint ?? "")})</span>`;
@@ -959,14 +958,11 @@ function renderSingleDeviceBadgesHtml(dev: DeviceSummary): string {
 			html += permPill(hb.notification_access_granted, "Media");
 			html += permPill(hb.accessibility_enabled, "Window Tracker");
 			html += permPill(hb.battery_opt_ignored, "Watchdog");
-			const osInfo = hb.os_version || hb.platform || "desktop";
-			html += `<span class="mono">${escapeHtml(hb.device_model)} (${escapeHtml(osInfo)})</span>`;
 		} else {
 			html += permPill(hb.usage_access_granted, "Usage");
 			html += permPill(hb.notification_access_granted, "Notifications");
 			html += permPill(hb.accessibility_enabled, "Accessibility/PiP");
 			html += permPill(hb.battery_opt_ignored, "No Battery Opt");
-			html += `<span class="mono">${escapeHtml(hb.device_model)} (SDK ${hb.android_sdk})</span>`;
 		}
 	}
 	return html;
@@ -1162,7 +1158,7 @@ function renderProfileManager(): void {
 	}
 	const table = document.createElement("table");
 	table.innerHTML =
-		"<thead><tr><th>Device</th><th>Version</th><th>Profile</th><th>Report Interval</th><th>Check-ins</th></tr></thead>";
+		"<thead><tr><th>Device</th><th>Version</th><th>Model / OS</th><th>Cert CN</th><th>Profile</th><th>Report Interval</th><th>Check-ins</th></tr></thead>";
 	const tbody = document.createElement("tbody");
 	for (const d of devicesCache) {
 		const tr = document.createElement("tr");
@@ -1196,6 +1192,24 @@ function renderProfileManager(): void {
 			tdVer.innerHTML = renderDeviceVersionBadgeHtml(ver, expectedVer, true);
 		} else {
 			tdVer.innerHTML = '<span class="section-hint">—</span>';
+		}
+
+		const tdModel = document.createElement("td");
+		const modelInfo = formatDeviceModelInfo(d.latest_heartbeat);
+		if (modelInfo) {
+			tdModel.className = "mono";
+			tdModel.textContent = modelInfo;
+		} else {
+			tdModel.innerHTML = '<span class="section-hint">—</span>';
+		}
+
+		const tdCert = document.createElement("td");
+		const certCn = (d.client_cert_cn ?? "").trim();
+		if (certCn) {
+			tdCert.className = "mono";
+			tdCert.textContent = certCn;
+		} else {
+			tdCert.innerHTML = '<span class="section-hint">—</span>';
 		}
 
 		const tdSel = document.createElement("td");
@@ -1297,7 +1311,7 @@ function renderProfileManager(): void {
 		});
 		tdMode.appendChild(modeSel);
 
-		tr.append(tdDev, tdVer, tdSel, tdInterval, tdMode);
+		tr.append(tdDev, tdVer, tdModel, tdCert, tdSel, tdInterval, tdMode);
 		tbody.appendChild(tr);
 	}
 	table.appendChild(tbody);
@@ -2010,20 +2024,19 @@ function renderKpiBreakdown(
 		el.textContent = "";
 		return;
 	}
-	const parts = deviceTimelines
-		.map((dt) => ({ id: dt.device_id, ms: pickMs(dt) }))
-		.filter((item) => showZero || item.ms > 0)
-		.map(
-			(item) =>
-				`${escapeHtml(deviceDisplayName(item.id))}: ${fmtDuration(item.ms)}`,
-		);
-	if (parts.length === 0) {
+	const items = deviceTimelines
+		.map((dt) => ({
+			label: deviceDisplayName(dt.device_id),
+			durationMs: pickMs(dt),
+		}))
+		.filter((item) => showZero || item.durationMs > 0);
+	if (items.length === 0) {
 		el.hidden = true;
 		el.textContent = "";
 		return;
 	}
 	el.hidden = false;
-	el.innerHTML = parts.join(" · ");
+	el.innerHTML = formatKpiBreakdownHtml(items);
 }
 
 function clearSummary(): void {
