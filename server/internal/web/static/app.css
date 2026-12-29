@@ -573,6 +573,7 @@ main {
 
 .media-app-totals {
   margin-bottom: 12px;
+  justify-content: flex-end;
 }
 
 .media-app-totals .summary-badge-label {
