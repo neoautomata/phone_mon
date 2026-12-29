@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sys/windows"
 
+	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 )
 
@@ -40,8 +41,11 @@ func TestNamedPipeOverlappedReadWrite(t *testing.T) {
 	}
 	h := windows.Handle(hPipe)
 	defer func() {
+		// Ignore disconnect error because the client may close the pipe first.
 		_, _, _ = procDisconnectNamedPipe.Call(uintptr(h))
-		_ = windows.CloseHandle(h)
+		if closeErr := windows.CloseHandle(h); closeErr != nil {
+			t.Errorf("CloseHandle: %v", closeErr)
+		}
 	}()
 
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
@@ -70,7 +74,11 @@ func TestNamedPipeOverlappedReadWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("open named pipe: %v", err)
 	}
-	defer func() { _ = f.Close() }()
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			t.Errorf("f.Close: %v", closeErr)
+		}
+	}()
 
 	if _, err := f.Write([]byte("GET\n")); err != nil {
 		t.Fatalf("write named pipe: %v", err)
@@ -89,6 +97,11 @@ func TestNamedPipeOverlappedReadWrite(t *testing.T) {
 }
 
 func TestActivityNamedPipeRoundtrip(t *testing.T) {
+	if runningUnderWine() {
+		// Skip under Wine because Wine does not implement ImpersonateNamedPipeClient for SID authentication.
+		t.Skip("skipping SID-impersonated pipe roundtrip under Wine")
+	}
+
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -100,8 +113,9 @@ func TestActivityNamedPipeRoundtrip(t *testing.T) {
 		},
 	}
 
+	srvErrCh := make(chan error, 1)
 	go func() {
-		_ = ServeActivityPipe(ctx, func(_ context.Context, sid string) (store.LocalActivitySummary, bool, error) {
+		srvErrCh <- ServeActivityPipe(ctx, func(_ context.Context, sid string) (store.LocalActivitySummary, bool, error) {
 			if sid == "" {
 				return store.LocalActivitySummary{}, false, nil
 			}
@@ -117,16 +131,66 @@ func TestActivityNamedPipeRoundtrip(t *testing.T) {
 		if err == nil {
 			break
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	cancel()
+	if srvErr := <-srvErrCh; srvErr != nil {
+		t.Fatalf("ServeActivityPipe returned error: %v", srvErr)
+	}
 	if err != nil {
-		if runningUnderWine() {
-			t.Skipf("skipping SID-impersonated pipe roundtrip under Wine (ImpersonateNamedPipeClient unsupported): %v", err)
-		}
 		t.Fatalf("QueryActivity over Windows Named Pipe failed: %v", err)
 	}
 	if got.DeviceID != want.DeviceID || got.TotalScreenOnMs != want.TotalScreenOnMs || len(got.AppTotals) != 1 {
 		t.Fatalf("QueryActivity = %+v, want %+v", got, want)
+	}
+}
+
+func TestControlPipeRoundtrip(t *testing.T) {
+	if runningUnderWine() {
+		// Skip under Wine because Wine does not implement ImpersonateNamedPipeClient for SID authentication.
+		t.Skip("skipping SID-impersonated control pipe roundtrip under Wine")
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	srvErrCh := make(chan error, 1)
+	go func() {
+		srvErrCh <- ServeControlPipe(ctx, nil, func(_ context.Context, sid string, req localui.ControlRequest) localui.ControlResponse {
+			if sid == "" {
+				return localui.ControlResponse{Monitored: false}
+			}
+			return localui.ControlResponse{
+				Monitored: true,
+				Status: &localui.StatusSnapshot{
+					DeviceLabel: "Win Test",
+					Healthy:     req.Action == localui.ActionStatus,
+				},
+			}
+		})
+	}()
+
+	cli := ControlClient{PipeName: ActivityPipeName}
+	var resp localui.ControlResponse
+	var callErr error
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		reqCtx, reqCancel := context.WithTimeout(ctx, time.Second)
+		resp, callErr = cli.Do(reqCtx, localui.ControlRequest{Action: localui.ActionStatus})
+		reqCancel()
+		if callErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	cancel()
+	if srvErr := <-srvErrCh; srvErr != nil {
+		t.Fatalf("ServeControlPipe returned error: %v", srvErr)
+	}
+	if callErr != nil {
+		t.Fatalf("ControlClient.Do over Windows Named Pipe failed: %v", callErr)
+	}
+	if !resp.Monitored || resp.Status == nil || resp.Status.DeviceLabel != "Win Test" || !resp.Status.Healthy {
+		t.Fatalf("unexpected ControlClient response: %+v", resp)
 	}
 }

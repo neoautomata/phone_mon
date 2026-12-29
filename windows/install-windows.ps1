@@ -21,6 +21,24 @@ $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 function Assert-NoReparsePoints {
     param([Parameter(Mandatory = $true)][string]$TargetPath)
+    $fullPath = [System.IO.Path]::GetFullPath($TargetPath)
+    $pathRoot = [System.IO.Path]::GetPathRoot($fullPath)
+    $normalized = $fullPath
+    if (-not [string]::IsNullOrEmpty($pathRoot) -and $normalized.Length -gt $pathRoot.Length) {
+        $normalized = $normalized.TrimEnd('\', '/')
+    }
+
+    $ancestor = [System.IO.Path]::GetDirectoryName($normalized)
+    while (-not [string]::IsNullOrEmpty($ancestor)) {
+        if (Test-Path -LiteralPath $ancestor) {
+            $ancestorItem = Get-Item -LiteralPath $ancestor -Force
+            if ($ancestorItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to traverse reparse point: $ancestor"
+            }
+        }
+        $ancestor = [System.IO.Path]::GetDirectoryName($ancestor)
+    }
+
     if (-not (Test-Path -LiteralPath $TargetPath)) {
         return
     }
@@ -28,9 +46,11 @@ function Assert-NoReparsePoints {
     if ($rootItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         throw "Refusing to operate on reparse point: $TargetPath"
     }
-    Get-ChildItem -LiteralPath $TargetPath -Force -Recurse -ErrorAction Stop | ForEach-Object {
-        if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
-            throw "Refusing to operate on reparse point: $($_.FullName)"
+    if ($rootItem.PSIsContainer) {
+        Get-ChildItem -LiteralPath $TargetPath -Force -Recurse -ErrorAction Stop | ForEach-Object {
+            if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to operate on reparse point: $($_.FullName)"
+            }
         }
     }
 }
@@ -71,9 +91,22 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 Assert-NoReparsePoints -TargetPath $InstallDir
 Assert-NoReparsePoints -TargetPath $DataDir
 
-# Lock C:\ProgramData\PhoneMon to SYSTEM and Administrators only (deny standard users).
+# Assign DataDir ownership to Administrators and lock ACLs to SYSTEM and Administrators.
+& icacls.exe $DataDir /setowner "*S-1-5-32-544" | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set DataDir owner with exit code $LASTEXITCODE." }
 & icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed with exit code $LASTEXITCODE" }
+if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set DataDir ACL with exit code $LASTEXITCODE." }
+
+# Check for reparse points again now that standard users cannot modify DataDir.
+Assert-NoReparsePoints -TargetPath $DataDir
+
+# Assign recursive ownership to Administrators and reset child ACLs to inherit from DataDir.
+& icacls.exe $DataDir /setowner "*S-1-5-32-544" /T | Out-Null
+if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set recursive DataDir owner with exit code $LASTEXITCODE." }
+Get-ChildItem -LiteralPath $DataDir -Force | ForEach-Object {
+    & icacls.exe $_.FullName /reset /T | Out-Null
+    if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to reset child ACLs with exit code $LASTEXITCODE." }
+}
 
 $existing = Get-Service -Name "PhoneMonService" -ErrorAction SilentlyContinue
 $wasRunning = $existing -and ($existing.Status -eq "Running" -or $existing.Status -eq "StartPending")

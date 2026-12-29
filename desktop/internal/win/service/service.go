@@ -152,11 +152,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	}
 
 	healthForUser := func(accountID string) runner.HealthStatus {
-		nowMs := clk.WallNowMs()
+		bootNowMs := clk.BootNowMs()
 		return runner.HealthStatus{
 			SessionMonitorOK:  true,
-			MediaHelperOK:     sup.IsMediaHelperHealthy(accountID, nowMs),
-			WindowTrackerOK:   sup.IsWindowTrackerHealthy(accountID, nowMs),
+			MediaHelperOK:     sup.IsMediaHelperHealthy(accountID, bootNowMs),
+			WindowTrackerOK:   sup.IsWindowTrackerHealthy(accountID, bootNowMs),
 			ServiceWatchdogOK: true,
 		}
 	}
@@ -689,10 +689,16 @@ func checkAndApplyWinUpdate(
 	}
 	installDir := filepath.Dir(exePath)
 
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
 	var auth updater.Auth
 	if len(cfg.MonitoredUsers) > 0 {
 		devID := cfg.MonitoredUsers[0].DeviceID
 		if signer := signers[devID]; signer != nil {
+			if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
+				return false, "", fmt.Errorf("ensure initial seal: %w", err)
+			}
 			auth = updater.Auth{
 				DeviceID: devID,
 				Signer:   signer,
@@ -700,9 +706,6 @@ func checkAndApplyWinUpdate(
 			}
 		}
 	}
-
-	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
 
 	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {

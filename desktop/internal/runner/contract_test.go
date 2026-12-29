@@ -31,7 +31,11 @@ func TestWindowsProducersProduceServerValidBatch(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+	})
 
 	signer, err := crypto.NewSoftwareSigner()
 	if err != nil {

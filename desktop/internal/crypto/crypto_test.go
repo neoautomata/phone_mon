@@ -85,6 +85,14 @@ func TestLoadOrCreateSoftwareSignerPersistsAndRejectsSymlink(t *testing.T) {
 	if info.Mode().Perm() != 0o600 {
 		t.Fatalf("key file mode = %o, want 0600", info.Mode().Perm())
 	}
+
+	// Verify overly permissive mode is rejected on Unix.
+	if err := os.Chmod(keyPath, 0o644); err != nil {
+		t.Fatalf("Chmod 0644: %v", err)
+	}
+	if _, err := LoadOrCreateSoftwareSigner(keyPath); err == nil {
+		t.Fatalf("expected group/world-readable key file to be rejected")
+	}
 }
 
 func TestSignPayloadHashTokenAndCanonicalPairPayload(t *testing.T) {

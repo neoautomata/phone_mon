@@ -165,7 +165,7 @@ func TestPingReturnsLastReportedPointMsAfterReport(t *testing.T) {
 	}
 
 	pairCanonical := deviceauth.CanonicalPairPayload(deviceID, deviceauth.HashToken(tokResp.PairingToken), nowMs, deviceauth.SHA256Hex(spki))
-	pairBody, _ := json.Marshal(model.PairRequest{
+	pairBody, err := json.Marshal(model.PairRequest{
 		PairingToken:     tokResp.PairingToken,
 		DeviceID:         deviceID,
 		DeviceLabel:      "Cursor PC",
@@ -175,6 +175,9 @@ func TestPingReturnsLastReportedPointMsAfterReport(t *testing.T) {
 		Platform:         "windows",
 		DeviceClass:      "desktop",
 	})
+	if err != nil {
+		t.Fatalf("marshal pair request: %v", err)
+	}
 	pairReq := httptest.NewRequest(http.MethodPost, "/ingest/v1/pair", bytes.NewReader(pairBody))
 	pairReq.Header.Set("Content-Type", "application/json")
 	pairReq.Header.Set("X-Client-Cert-CN", deviceID)

@@ -11,6 +11,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"math/big"
 	"os"
 	"path/filepath"
@@ -76,19 +77,37 @@ func NewSoftwareSigner() (*SoftwareSigner, error) {
 	return &SoftwareSigner{priv: priv, spkiDER: spki}, nil
 }
 
+const maxSoftwareKeyBytes = 64 * 1024
+
 // LoadOrCreateSoftwareSigner loads a PKCS#8 DER key from path or generates one with mode 0600.
 func LoadOrCreateSoftwareSigner(path string) (*SoftwareSigner, error) {
-	if info, err := os.Lstat(path); err == nil {
-		if info.Mode()&os.ModeSymlink != 0 {
-			return nil, errors.New("key path must not be a symlink")
+	f, err := openReadNoFollow(path)
+	if err == nil {
+		defer func() {
+			// Read errors are checked explicitly before closing.
+			_ = f.Close()
+		}()
+		info, statErr := f.Stat()
+		if statErr != nil {
+			return nil, fmt.Errorf("stat software key: %w", statErr)
 		}
-		raw, err := os.ReadFile(path)
-		if err != nil {
-			return nil, fmt.Errorf("read software key: %w", err)
+		if !info.Mode().IsRegular() {
+			return nil, errors.New("software key path must be a regular file")
+		}
+		if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+			return nil, errors.New("software key file permissions must not allow group or world access")
+		}
+		raw, readErr := io.ReadAll(io.LimitReader(f, maxSoftwareKeyBytes+1))
+		if readErr != nil {
+			return nil, fmt.Errorf("read software key: %w", readErr)
+		}
+		if len(raw) > maxSoftwareKeyBytes {
+			return nil, errors.New("software key file exceeds maximum size")
 		}
 		return ParseSoftwareSigner(raw)
-	} else if !errors.Is(err, os.ErrNotExist) {
-		return nil, fmt.Errorf("stat software key: %w", err)
+	}
+	if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("open software key: %w", err)
 	}
 
 	signer, err := NewSoftwareSigner()

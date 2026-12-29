@@ -260,6 +260,7 @@ func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider Activi
 		if err := json.Unmarshal(trimmed, &req); err != nil {
 			resp := localui.ControlResponse{Error: "invalid request"}
 			if raw, mErr := json.Marshal(resp); mErr == nil {
+				// Ignore write error if the client disconnected before reading the error response.
 				_ = writePipeWithTimeout(ctx, hPipe, append(raw, '\n'), pipeIOTimeout)
 			}
 			return
@@ -373,6 +374,7 @@ func (c ControlClient) Do(ctx context.Context, req localui.ControlRequest) (loca
 	go func() {
 		select {
 		case <-ctx.Done():
+			// Closing the pipe file unblocks any pending read or write when ctx cancels.
 			_ = f.Close()
 		case <-done:
 		}

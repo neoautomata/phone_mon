@@ -1,6 +1,5 @@
 (function () {
-  const token = new URLSearchParams(window.location.search).get("t") || "";
-  const headers = { "X-PhoneMon-UI-Token": token };
+  const headers = { "X-PhoneMon-UI": "1" };
 
   function fmtDur(ms) {
     if (!ms || ms < 60000) return ms > 0 ? "<1m" : "0m";

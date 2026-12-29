@@ -154,3 +154,47 @@ func TestServeControlListenerRoundTrip(t *testing.T) {
 		t.Fatalf("ServeControlListener returned error: %v", err)
 	}
 }
+
+func TestServeControlSocketRoundTrip(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	sockPath := filepath.Join(t.TempDir(), "sub", "control.sock")
+	myUID := strconv.Itoa(os.Getuid())
+
+	errCh := make(chan error, 1)
+	go func() {
+		errCh <- ServeControlSocket(ctx, sockPath, func(_ context.Context, uidStr string, req localui.ControlRequest) localui.ControlResponse {
+			if uidStr != myUID {
+				return localui.ControlResponse{Monitored: false}
+			}
+			return localui.ControlResponse{
+				Monitored: true,
+				Action:    &localui.ActionResult{OK: true, Message: "action:" + req.Action},
+			}
+		})
+	}()
+
+	cli := ControlClient{SocketPath: sockPath}
+	var resp localui.ControlResponse
+	var callErr error
+	deadline := time.Now().Add(2 * time.Second)
+	for time.Now().Before(deadline) {
+		resp, callErr = cli.Do(ctx, localui.ControlRequest{Action: localui.ActionSyncNow})
+		if callErr == nil {
+			break
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if callErr != nil {
+		t.Fatalf("ControlClient.Do over ServeControlSocket: %v", callErr)
+	}
+	if !resp.Monitored || resp.Action == nil || !resp.Action.OK || resp.Action.Message != "action:"+localui.ActionSyncNow {
+		t.Fatalf("unexpected control socket response: %+v", resp)
+	}
+
+	cancel()
+	if err := <-errCh; err != nil {
+		t.Fatalf("ServeControlSocket returned error: %v", err)
+	}
+}

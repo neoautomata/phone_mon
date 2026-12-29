@@ -18,13 +18,9 @@ const (
 	wtsSessionLock       = 7
 	wtsSessionUnlock     = 8
 
-	// WTSINFOEXW layout on Windows (MSVC default 8-byte alignment for LARGE_INTEGER
-	// inside WTSINFOEX_LEVEL1_W):
-	//   offset  0..3:  DWORD Level
-	//   offset  4..7:  4 bytes of struct padding before WTSINFOEX_LEVEL_W union
-	//   offset  8..11: ULONG SessionId
-	//   offset 12..15: WTS_CONNECTSTATE_CLASS SessionState
-	//   offset 16..19: LONG SessionFlags
+	// WTSINFOEXW uses 8-byte alignment for LARGE_INTEGER on Windows.
+	// Bytes 0..3 hold DWORD Level, and bytes 4..7 are union padding.
+	// Bytes 8..11 hold SessionId, bytes 12..15 hold SessionState, and bytes 16..19 hold SessionFlags.
 	wtsInfoExMinBytes     = 20
 	wtsSessionStateLock   = 0
 	wtsSessionStateUnlock = 1

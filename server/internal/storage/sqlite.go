@@ -169,12 +169,20 @@ func ensureDBFile(path string) error {
 		return err
 	}
 	for _, p := range []string{path, path + "-wal", path + "-shm"} {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_RDWR, 0o600)
+		f, err := openSQLiteFileNoFollow(p)
 		if err != nil {
 			return fmt.Errorf("create sqlite file %s: %w", p, err)
 		}
-		if err := f.Close(); err != nil {
-			return fmt.Errorf("close sqlite file %s: %w", p, err)
+		info, statErr := f.Stat()
+		closeErr := f.Close()
+		if statErr != nil {
+			return fmt.Errorf("stat sqlite file %s: %w", p, statErr)
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("sqlite file %s must be a regular file", p)
+		}
+		if closeErr != nil {
+			return fmt.Errorf("close sqlite file %s: %w", p, closeErr)
 		}
 	}
 	return nil
@@ -199,6 +207,9 @@ func rejectSymlink(path string) error {
 	}
 	if info.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("sqlite file %s must not be a symlink", path)
+	}
+	if !info.Mode().IsRegular() {
+		return fmt.Errorf("sqlite file %s must be a regular file", path)
 	}
 	return nil
 }

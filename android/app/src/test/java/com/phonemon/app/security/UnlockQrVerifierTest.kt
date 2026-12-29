@@ -231,4 +231,75 @@ class UnlockQrVerifierTest {
         )
         assertTrue(pastBoundary is UnlockQrVerifier.VerifyResult.Rejected)
     }
+
+    @Test
+    fun rejectsReplayedAndExpiredQrAfterWallClockRollbackUsingHighWaterClock() {
+        val kp = generateServerKey()
+        val pubB64 = RequestSigner.encodeBase64(kp.public.encoded)
+        val issuedAtMs = 1_700_000_000_000L
+        val nonce = "nonce-rollback-123"
+        val qr = buildSignedQr(kp, issuedAtMs, nonce, "alex-pixel")
+        val retentionMs = 15L * 60L * 1000L
+
+        // Initial use at t0 + 10s succeeds and advances high-water mark.
+        var highWaterMs = UnlockQrVerifier.effectiveNowMs(issuedAtMs + 10_000L, 0L)
+        var usedNonces = mapOf<String, Long>()
+        val firstRes = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = highWaterMs,
+            isNonceUsed = { usedNonces.containsKey(it) }
+        )
+        assertTrue(firstRes is UnlockQrVerifier.VerifyResult.Valid)
+        usedNonces = UnlockQrVerifier.pruneUsedNonces(usedNonces, highWaterMs, retentionMs) + (nonce to issuedAtMs)
+
+        // Rolling the wall clock back within the 3-minute window still keeps the nonce and rejects replay.
+        val rolledBackEarly = UnlockQrVerifier.effectiveNowMs(issuedAtMs + 5_000L, highWaterMs)
+        assertEquals(highWaterMs, rolledBackEarly)
+        val earlyReplay = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = rolledBackEarly,
+            isNonceUsed = { usedNonces.containsKey(it) }
+        )
+        assertTrue(earlyReplay is UnlockQrVerifier.VerifyResult.Rejected)
+        assertTrue((earlyReplay as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("already used"))
+
+        // After 20 minutes, high-water mark advances and prunes the old nonce.
+        highWaterMs = UnlockQrVerifier.effectiveNowMs(issuedAtMs + 20L * 60L * 1000L, highWaterMs)
+        usedNonces = UnlockQrVerifier.pruneUsedNonces(usedNonces, highWaterMs, retentionMs)
+        assertTrue(usedNonces.isEmpty())
+
+        // Rolling the wall clock back to t0 + 10s cannot revive the expired QR or pruned nonce.
+        val rolledBackLate = UnlockQrVerifier.effectiveNowMs(issuedAtMs + 10_000L, highWaterMs)
+        assertEquals(highWaterMs, rolledBackLate)
+        val lateReplay = UnlockQrVerifier.verify(
+            rawQr = qr,
+            expectedDeviceId = "alex-pixel",
+            unlockPublicKeySpkiB64 = pubB64,
+            nowMs = rolledBackLate,
+            isNonceUsed = { usedNonces.containsKey(it) }
+        )
+        assertTrue(lateReplay is UnlockQrVerifier.VerifyResult.Rejected)
+        assertTrue((lateReplay as UnlockQrVerifier.VerifyResult.Rejected).reason.contains("expired"))
+    }
+
+    @Test
+    fun clampsNegativeTimestampsAndPrunesNoncesAtExactRetentionBoundary() {
+        assertEquals(0L, UnlockQrVerifier.effectiveNowMs(-100L, -50L))
+        assertEquals(500L, UnlockQrVerifier.effectiveNowMs(200L, 500L))
+        assertEquals(900L, UnlockQrVerifier.effectiveNowMs(900L, 500L))
+
+        val effectiveNow = 2_000_000L
+        val retentionMs = 900_000L
+        val nonces = mapOf(
+            "too-old" to (effectiveNow - retentionMs - 1L),
+            "at-boundary" to (effectiveNow - retentionMs),
+            "recent" to (effectiveNow - 1_000L)
+        )
+        val pruned = UnlockQrVerifier.pruneUsedNonces(nonces, effectiveNow, retentionMs)
+        assertEquals(setOf("at-boundary", "recent"), pruned.keys)
+    }
 }

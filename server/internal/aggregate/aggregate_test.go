@@ -1330,3 +1330,150 @@ func TestAttachHealthAndMissedCheckinsSub15MinIntervals(t *testing.T) {
 		}
 	})
 }
+
+func TestBuildDeviceTimelines(t *testing.T) {
+	const base int64 = 1700000000000
+	const minMs int64 = 60 * 1000
+
+	t.Run("empty or single device returns nil", func(t *testing.T) {
+		if got := BuildDeviceTimelines(base, base+20*minMs, 5, base+20*minMs, nil, nil, nil, nil, nil, nil, nil, nil, nil); got != nil {
+			t.Fatalf("expected nil for empty deviceIDs, got %+v", got)
+		}
+		if got := BuildDeviceTimelines(base, base+20*minMs, 5, base+20*minMs, []string{"dev-a"}, nil, nil, nil, nil, nil, nil, nil, nil); got != nil {
+			t.Fatalf("expected nil for single deviceID, got %+v", got)
+		}
+	})
+
+	t.Run("multi-device isolates sessions, health, and tamper events", func(t *testing.T) {
+		apps := []model.AppSession{
+			{ID: "a-scr", DeviceID: "dev-a", PackageName: "_screen_", StartMs: base, EndMs: base + 10*minMs, Category: "screen_on"},
+			{ID: "a-fg", DeviceID: "dev-a", PackageName: "com.alpha", AppLabel: "Alpha", StartMs: base, EndMs: base + 6*minMs, Category: "foreground"},
+			{ID: "b-fg", DeviceID: "dev-b", PackageName: "com.beta", AppLabel: "Beta", StartMs: base + 5*minMs, EndMs: base + 9*minMs, Category: "foreground"},
+			{ID: "c-fg", DeviceID: "dev-c", PackageName: "com.other", AppLabel: "Other", StartMs: base, EndMs: base + 10*minMs, Category: "foreground"},
+		}
+		pips := []model.PipSession{
+			{ID: "a-pip", DeviceID: "dev-a", PipPackage: "com.yt", PipAppLabel: "YouTube", UnderPackage: "com.alpha", StartMs: base + minMs, EndMs: base + 4*minMs, Source: "accessibility"},
+		}
+		media := []model.MediaSession{
+			{ID: "a-med", DeviceID: "dev-a", PackageName: "com.spotify", AppLabel: "Spotify", StartMs: base + 10*minMs, EndMs: base + 15*minMs, ScreenState: "locked", AudioOutput: "earphones_bt"},
+		}
+		hotspots := []model.HotspotSession{
+			{ID: "a-hs", DeviceID: "dev-a", StartMs: base, EndMs: base + 5*minMs},
+		}
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:                  "dev-a",
+				TimestampMs:               base + 2*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+			},
+			{
+				DeviceID:                  "dev-b",
+				TimestampMs:               base + 6*minMs,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "dev-a", ReceivedAtMs: base + 2*minMs, Endpoint: "report"},
+			{DeviceID: "dev-a", ReceivedAtMs: base + 12*minMs, Endpoint: "ping"},
+			{DeviceID: "dev-b", ReceivedAtMs: base + 6*minMs, Endpoint: "report"},
+		}
+		tampers := []model.TamperEvent{
+			{ID: 1, DeviceID: "dev-a", EventType: "sig_invalid", Details: "bad sig", TimestampMs: base + 3*minMs},
+			{ID: 2, DeviceID: "dev-c", EventType: "sig_invalid", Details: "ignored", TimestampMs: base + 3*minMs},
+		}
+
+		timelines := BuildDeviceTimelines(
+			base, base+20*minMs, 5, base+20*minMs,
+			[]string{"dev-a", "dev-b"}, nil,
+			apps, pips, media, hotspots, hbs, checkins, tampers,
+		)
+		if len(timelines) != 2 {
+			t.Fatalf("len(timelines) = %d, want 2", len(timelines))
+		}
+
+		ta := timelines[0]
+		if ta.DeviceID != "dev-a" {
+			t.Fatalf("timelines[0].DeviceID = %q, want dev-a", ta.DeviceID)
+		}
+		if ta.TotalScreenOnMs != 10*minMs || ta.TotalForegroundMs != 6*minMs || ta.TotalPipMs != 3*minMs || ta.TotalLockedMediaMs != 5*minMs || ta.TotalHotspotMs != 5*minMs {
+			t.Fatalf("unexpected dev-a totals: %+v", ta)
+		}
+		if ta.TotalHeartbeats != 1 || ta.TotalServerCheckins != 2 || ta.TotalTamperEvents != 1 {
+			t.Fatalf("unexpected dev-a health/tamper counts: hb=%d ck=%d tamper=%d", ta.TotalHeartbeats, ta.TotalServerCheckins, ta.TotalTamperEvents)
+		}
+		if len(ta.AppTotals) != 1 || ta.AppTotals[0].PackageName != "com.alpha" {
+			t.Fatalf("unexpected dev-a AppTotals: %+v", ta.AppTotals)
+		}
+
+		tb := timelines[1]
+		if tb.DeviceID != "dev-b" {
+			t.Fatalf("timelines[1].DeviceID = %q, want dev-b", tb.DeviceID)
+		}
+		if tb.TotalScreenOnMs != 0 || tb.TotalForegroundMs != 4*minMs || tb.TotalPipMs != 0 || tb.TotalLockedMediaMs != 0 || tb.TotalHotspotMs != 0 {
+			t.Fatalf("unexpected dev-b totals: %+v", tb)
+		}
+		if tb.TotalHeartbeats != 1 || tb.TotalServerCheckins != 1 || tb.TotalTamperEvents != 0 {
+			t.Fatalf("unexpected dev-b health/tamper counts: hb=%d ck=%d tamper=%d", tb.TotalHeartbeats, tb.TotalServerCheckins, tb.TotalTamperEvents)
+		}
+		if len(tb.AppTotals) != 1 || tb.AppTotals[0].PackageName != "com.beta" {
+			t.Fatalf("unexpected dev-b AppTotals: %+v", tb.AppTotals)
+		}
+	})
+
+	t.Run("irregularDeviceIDs marks uncovered buckets inactive without missed checkins", func(t *testing.T) {
+		hbs := []model.Heartbeat{
+			{
+				DeviceID:                  "dev-reg",
+				TimestampMs:               base,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     5,
+			},
+			{
+				DeviceID:                  "dev-irreg",
+				TimestampMs:               base,
+				UsageAccessGranted:        true,
+				NotificationAccessGranted: true,
+				AccessibilityEnabled:      true,
+				BatteryOptIgnored:         true,
+				ReportIntervalMinutes:     5,
+			},
+		}
+		checkins := []model.ServerCheckin{
+			{DeviceID: "dev-reg", ReceivedAtMs: base, Endpoint: "report"},
+			{DeviceID: "dev-irreg", ReceivedAtMs: base, Endpoint: "report"},
+		}
+
+		timelines := BuildDeviceTimelines(
+			base, base+30*minMs, 5, base+30*minMs,
+			[]string{"dev-reg", "dev-irreg"}, []string{"dev-irreg"},
+			nil, nil, nil, nil, hbs, checkins, nil,
+		)
+		if len(timelines) != 2 {
+			t.Fatalf("len(timelines) = %d, want 2", len(timelines))
+		}
+
+		reg := timelines[0]
+		irreg := timelines[1]
+		if reg.Buckets[5].Status != "missing" {
+			t.Fatalf("dev-reg last bucket status = %q, want missing", reg.Buckets[5].Status)
+		}
+		if reg.TotalMissedCheckins == 0 {
+			t.Fatalf("expected dev-reg to record missed checkins")
+		}
+		if irreg.Buckets[5].Status != "inactive" {
+			t.Fatalf("dev-irreg last bucket status = %q, want inactive", irreg.Buckets[5].Status)
+		}
+		if irreg.TotalMissedCheckins != 0 {
+			t.Fatalf("dev-irreg TotalMissedCheckins = %d, want 0", irreg.TotalMissedCheckins)
+		}
+	})
+}

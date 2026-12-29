@@ -29,7 +29,8 @@ class PersistentConfigStore(private val file: File) {
         val pendingIntegrityAlerts: List<String> = emptyList(),
         val clockBaselineWallMs: Long = 0L,
         val clockBaselineElapsedMs: Long = 0L,
-        val clockBaselineBootCount: Int = -1
+        val clockBaselineBootCount: Int = -1,
+        val unlockClockHighWaterMs: Long = 0L
     )
 
     fun load(): Snapshot? {
@@ -118,6 +119,7 @@ class PersistentConfigStore(private val file: File) {
                 .put("clock_baseline_wall_ms", s.clockBaselineWallMs)
                 .put("clock_baseline_elapsed_ms", s.clockBaselineElapsedMs)
                 .put("clock_baseline_boot_count", s.clockBaselineBootCount)
+                .put("unlock_clock_high_water_ms", s.unlockClockHighWaterMs)
                 .toString()
         }
 
@@ -169,7 +171,8 @@ class PersistentConfigStore(private val file: File) {
                 pendingIntegrityAlerts = alerts,
                 clockBaselineWallMs = obj.optLong("clock_baseline_wall_ms", 0L).coerceAtLeast(0L),
                 clockBaselineElapsedMs = obj.optLong("clock_baseline_elapsed_ms", 0L).coerceAtLeast(0L),
-                clockBaselineBootCount = obj.optInt("clock_baseline_boot_count", -1)
+                clockBaselineBootCount = obj.optInt("clock_baseline_boot_count", -1),
+                unlockClockHighWaterMs = obj.optLong("unlock_clock_high_water_ms", 0L).coerceAtLeast(0L)
             )
         }
     }

@@ -366,8 +366,6 @@ object SyncRunner {
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
-        // Keep connectivity pings and data reports separate: ping records live server check-in first.
-        ping(context)
         return syncOnce(context, recordHeartbeat = false)
     }
 
@@ -392,7 +390,6 @@ object SyncRunner {
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
-        ping(context)
         return syncOnce(context, recordHeartbeat = false)
     }
 
@@ -585,6 +582,8 @@ object SyncRunner {
                 if (resp.isSuccessful) {
                     val obj = JSONObject(body)
                     if (obj.optString("status") == "paired") {
+                        // Keep the candidate key once the server binds it, even if local persistence fails.
+                        aliasSwitched = true
                         val previousAlias = config.activeKeyAlias
                         val unlockPubB64 = obj.optString("unlock_public_key_spki_b64", "").trim()
                         val lastReportedPointMs = obj.optLong("last_reported_point_ms", 0L)
@@ -595,7 +594,6 @@ object SyncRunner {
                             unlockPublicKeySpkiB64 = unlockPubB64,
                             lastReportedPointMs = lastReportedPointMs
                         )
-                        aliasSwitched = true
                         val database = (context.applicationContext as? PhoneMonApp)?.database
                         if (lastReportedPointMs > 0L) {
                             database?.markUnsyncedRowsBeforeAsSynced(lastReportedPointMs)
@@ -669,6 +667,8 @@ object SyncRunner {
                 val snippet = SyncProtocol.truncateStatus(body)
                 val msg = if (snippet.isEmpty()) "HTTP ${resp.code}" else "HTTP ${resp.code}: $snippet"
                 if (resp.isSuccessful) {
+                    val cursor = SyncProtocol.parsePingCursor(body)
+                    advanceUnlockClockSafely(config, phoneTimeMs, cursor.serverTimeMs)
                     maybeCacheUnlockPublicKey(config, body)
                     maybeApplyServerReportInterval(context, config, body)
                     Outcome(true, msg, SyncOutcomeKind.SUCCESS)
@@ -824,6 +824,7 @@ object SyncRunner {
                                 context = context,
                                 client = client,
                                 db = db,
+                                baseUrl = baseUrl,
                                 reportUrl = reportUrl,
                                 deviceId = deviceId,
                                 config = config,
@@ -832,10 +833,13 @@ object SyncRunner {
                                 media = heldMedia,
                                 hotspots = heldHotspots,
                                 heartbeats = heldHeartbeats,
-                                kind = SyncProtocol.classifyReportRejection(heldRes.httpCode, heldRes.body),
                                 pingCursor = pingCursor,
                                 nowMs = heldNowMs
                             )
+                            if (rescue409.transientFailure != null) {
+                                config.lastSyncStatus = SyncProtocol.truncateStatus(rescue409.transientFailure.message)
+                                return rescue409.transientFailure
+                            }
                             totalApps += rescue409.syncedApps
                             totalPips += rescue409.syncedPips
                             totalMedia += rescue409.syncedMedia
@@ -972,6 +976,7 @@ object SyncRunner {
                                 context = context,
                                 client = client,
                                 db = db,
+                                baseUrl = baseUrl,
                                 reportUrl = reportUrl,
                                 deviceId = deviceId,
                                 config = config,
@@ -980,17 +985,22 @@ object SyncRunner {
                                 media = pendingMedia,
                                 hotspots = pendingHotspots,
                                 heartbeats = pendingHeartbeats,
-                                kind = rejKind,
                                 pingCursor = pingCursor,
                                 nowMs = pageNowMs
                             )
+                            if (rescue409.transientFailure != null) {
+                                config.lastSyncStatus = SyncProtocol.truncateStatus(rescue409.transientFailure.message)
+                                return rescue409.transientFailure
+                            }
                             totalApps += rescue409.syncedApps
                             totalPips += rescue409.syncedPips
                             totalMedia += rescue409.syncedMedia
                             totalHotspots += rescue409.syncedHotspots
                             totalHeartbeats += rescue409.syncedHeartbeats
-                            if (rescue409.rescued) {
+                            if (rescue409.advancedCursor) {
                                 dropRemainingHeldRows(pageNowMs)
+                            }
+                            if (rescue409.rescued) {
                                 if (pageLimitMs == null) {
                                     break
                                 }
@@ -1015,8 +1025,10 @@ object SyncRunner {
                     retainAfterMs = pageNowMs - SEVEN_DAYS_MS
                 )
 
-                // Fresh rows succeeded, so the server's high-water mark has advanced past any remaining held rows.
-                dropRemainingHeldRows(pageNowMs)
+                if (hasBatchRows) {
+                    // Fresh rows succeeded, so the server high-water mark moved past remaining held rows.
+                    dropRemainingHeldRows(pageNowMs)
+                }
 
                 totalApps += pendingApps.size
                 totalPips += pendingPips.size
@@ -1025,11 +1037,18 @@ object SyncRunner {
                 totalHeartbeats += pendingHeartbeats.size
 
                 if (pageLimitMs == null) {
+                    if (!hasBatchRows && heldRemains) {
+                        val msg = SyncProtocol.truncateStatus("Held batch rejected (HTTP $heldRejectHttpCode).")
+                        config.lastSyncStatus = msg
+                        return Outcome(false, msg, SyncOutcomeKind.TRANSIENT_FAILURE)
+                    }
                     break
                 }
             }
 
-            config.lastSyncMs = System.currentTimeMillis()
+            val completedAtMs = System.currentTimeMillis()
+            config.lastSyncMs = completedAtMs
+            advanceUnlockClockSafely(config, completedAtMs)
             val msg = SyncProtocol.truncateStatus(
                 "Synced $totalApps app, $totalPips PiP, $totalMedia media, $totalHotspots hotspot, and $totalHeartbeats heartbeats."
             )
@@ -1133,6 +1152,14 @@ object SyncRunner {
         }
     }
 
+    private fun advanceUnlockClockSafely(config: AppConfig, vararg candidateTimestampsMs: Long) {
+        try {
+            config.advanceUnlockClockHighWaterMs(*candidateTimestampsMs)
+        } catch (_: Exception) {
+            // Keep sync running when updating the secondary unlock high-water mark fails.
+        }
+    }
+
     private fun deleteKeySafely(keyStore: DeviceKeyStore, alias: String) {
         try {
             keyStore.deleteKey(alias)
@@ -1153,6 +1180,7 @@ object SyncRunner {
         val syncedMedia: Int = 0,
         val syncedHotspots: Int = 0,
         val syncedHeartbeats: Int = 0,
+        val syncedAny: Boolean = false,
         val remainingApps: List<AppSessionRecord> = emptyList(),
         val remainingPips: List<PipSessionRecord> = emptyList(),
         val remainingMedia: List<MediaSessionRecord> = emptyList(),
@@ -1163,11 +1191,13 @@ object SyncRunner {
 
     private data class TimestampRescueResult(
         val rescued: Boolean,
+        val advancedCursor: Boolean = false,
         val syncedApps: Int = 0,
         val syncedPips: Int = 0,
         val syncedMedia: Int = 0,
         val syncedHotspots: Int = 0,
-        val syncedHeartbeats: Int = 0
+        val syncedHeartbeats: Int = 0,
+        val transientFailure: Outcome? = null
     )
 
     private fun fetchPingCursor(
@@ -1192,7 +1222,9 @@ object SyncRunner {
                 val body = SyncProtocol.readBoundedUtf8(resp.body?.byteStream())
                 maybeCacheUnlockPublicKey(config, body)
                 maybeApplyServerReportInterval(context, config, body)
-                SyncProtocol.parsePingCursor(body)
+                val cursor = SyncProtocol.parsePingCursor(body)
+                advanceUnlockClockSafely(config, phoneTimeMs, cursor.serverTimeMs)
+                cursor
             }
         } catch (_: Exception) {
             SyncProtocol.PingCursor()
@@ -1294,6 +1326,7 @@ object SyncRunner {
         var syncedMedia = 0
         var syncedHotspots = 0
         var syncedHeartbeats = 0
+        var syncedAny = false
         var remApps = apps
         var remPips = pips
         var remMedia = media
@@ -1306,6 +1339,7 @@ object SyncRunner {
                 db.markSyncedAndPrune(appIds = apps.map { it.id }, pipIds = emptyList(), mediaIds = emptyList(), retainAfterMs = nowMs - SEVEN_DAYS_MS)
                 syncedApps = apps.size
                 remApps = emptyList()
+                syncedAny = true
             } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
                 return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
             }
@@ -1316,6 +1350,7 @@ object SyncRunner {
                 db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = emptyList(), heartbeatTimestamps = heartbeats.map { it.timestampMs }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
                 syncedHeartbeats = heartbeats.size
                 remHeartbeats = emptyList()
+                syncedAny = true
             } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
                 return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
             }
@@ -1326,6 +1361,7 @@ object SyncRunner {
                 db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = media.map { it.id }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
                 syncedMedia = media.size
                 remMedia = emptyList()
+                syncedAny = true
             } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
                 return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
             }
@@ -1336,6 +1372,7 @@ object SyncRunner {
                 db.markSyncedAndPrune(appIds = emptyList(), pipIds = pips.map { it.id }, mediaIds = emptyList(), retainAfterMs = nowMs - SEVEN_DAYS_MS)
                 syncedPips = pips.size
                 remPips = emptyList()
+                syncedAny = true
             } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
                 return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
             }
@@ -1346,6 +1383,7 @@ object SyncRunner {
                 db.markSyncedAndPrune(appIds = emptyList(), pipIds = emptyList(), mediaIds = emptyList(), hotspotIds = hotspots.map { it.id }, retainAfterMs = nowMs - SEVEN_DAYS_MS)
                 syncedHotspots = hotspots.size
                 remHotspots = emptyList()
+                syncedAny = true
             } else if (SyncProtocol.classifyReportRejection(r.httpCode, r.body) == ReportRejectionKind.TRANSIENT) {
                 return CategoryRescueResult(transientFailure = Outcome(false, r.eval.message, r.eval.kind))
             }
@@ -1357,6 +1395,7 @@ object SyncRunner {
             syncedMedia = syncedMedia,
             syncedHotspots = syncedHotspots,
             syncedHeartbeats = syncedHeartbeats,
+            syncedAny = syncedAny,
             remainingApps = remApps,
             remainingPips = remPips,
             remainingMedia = remMedia,
@@ -1369,6 +1408,7 @@ object SyncRunner {
         context: Context,
         client: OkHttpClient,
         db: com.phonemon.app.storage.LocalDatabase,
+        baseUrl: String,
         reportUrl: String,
         deviceId: String,
         config: AppConfig,
@@ -1377,13 +1417,21 @@ object SyncRunner {
         media: List<MediaSessionRecord>,
         hotspots: List<HotspotSessionRecord>,
         heartbeats: List<HeartbeatRecord>,
-        kind: ReportRejectionKind,
         pingCursor: SyncProtocol.PingCursor,
         nowMs: Long
     ): TimestampRescueResult {
-        val minMs = if (kind == ReportRejectionKind.BACKDATED) pingCursor.lastReportedPointMs else 0L
-        val maxMs = if (kind == ReportRejectionKind.FUTURE && pingCursor.serverTimeMs > 0L) {
-            pingCursor.serverTimeMs + CLOCK_SKEW_WINDOW_MS
+        val refreshedCursor = fetchPingCursor(context, client, baseUrl, deviceId, config)
+        val effectiveCursor = SyncProtocol.PingCursor(
+            serverTimeMs = if (refreshedCursor.serverTimeMs > 0L) {
+                refreshedCursor.serverTimeMs
+            } else {
+                pingCursor.serverTimeMs
+            },
+            lastReportedPointMs = maxOf(refreshedCursor.lastReportedPointMs, pingCursor.lastReportedPointMs)
+        )
+        val minMs = effectiveCursor.lastReportedPointMs
+        val maxMs = if (effectiveCursor.serverTimeMs > 0L) {
+            effectiveCursor.serverTimeMs + CLOCK_SKEW_WINDOW_MS
         } else {
             0L
         }
@@ -1420,7 +1468,7 @@ object SyncRunner {
                 val hasGood = goodApps.isNotEmpty() || goodPips.isNotEmpty() ||
                     goodMedia.isNotEmpty() || goodHotspots.isNotEmpty() || goodHbs.isNotEmpty()
                 if (!hasGood) {
-                    return TimestampRescueResult(rescued = true)
+                    return TimestampRescueResult(rescued = true, advancedCursor = false)
                 }
                 val retryAlerts = config.getPendingIntegrityAlerts()
                 val retryRes = uploadReportBatch(
@@ -1448,6 +1496,7 @@ object SyncRunner {
                     )
                     return TimestampRescueResult(
                         rescued = true,
+                        advancedCursor = true,
                         syncedApps = goodApps.size,
                         syncedPips = goodPips.size,
                         syncedMedia = goodMedia.size,
@@ -1455,18 +1504,79 @@ object SyncRunner {
                         syncedHeartbeats = goodHbs.size
                     )
                 }
-                if (SyncProtocol.classifyReportRejection(retryRes.httpCode, retryRes.body) == ReportRejectionKind.TRANSIENT) {
-                    return TimestampRescueResult(rescued = false)
+                return when (SyncProtocol.classifyReportRejection(retryRes.httpCode, retryRes.body)) {
+                    ReportRejectionKind.TRANSIENT -> {
+                        TimestampRescueResult(
+                            rescued = false,
+                            transientFailure = Outcome(false, retryRes.eval.message, retryRes.eval.kind)
+                        )
+                    }
+                    ReportRejectionKind.HOLDABLE -> {
+                        val catRes = rescueBatchByCategory(
+                            context = context,
+                            client = client,
+                            db = db,
+                            reportUrl = reportUrl,
+                            deviceId = deviceId,
+                            config = config,
+                            apps = goodApps,
+                            pips = goodPips,
+                            media = goodMedia,
+                            hotspots = goodHotspots,
+                            heartbeats = goodHbs,
+                            nowMs = nowMs
+                        )
+                        if (catRes.transientFailure != null) {
+                            return TimestampRescueResult(
+                                rescued = false,
+                                syncedApps = catRes.syncedApps,
+                                syncedPips = catRes.syncedPips,
+                                syncedMedia = catRes.syncedMedia,
+                                syncedHotspots = catRes.syncedHotspots,
+                                syncedHeartbeats = catRes.syncedHeartbeats,
+                                transientFailure = catRes.transientFailure
+                            )
+                        }
+                        val hasRemaining = catRes.remainingApps.isNotEmpty() ||
+                            catRes.remainingPips.isNotEmpty() ||
+                            catRes.remainingMedia.isNotEmpty() ||
+                            catRes.remainingHotspots.isNotEmpty() ||
+                            catRes.remainingHeartbeats.isNotEmpty()
+                        if (hasRemaining) {
+                            val pruned = db.markHeldAndPrune(
+                                appIds = catRes.remainingApps.map { it.id },
+                                pipIds = catRes.remainingPips.map { it.id },
+                                mediaIds = catRes.remainingMedia.map { it.id },
+                                heartbeatTimestamps = catRes.remainingHeartbeats.map { it.timestampMs },
+                                hotspotIds = catRes.remainingHotspots.map { it.id },
+                                retainAfterMs = nowMs - SEVEN_DAYS_MS
+                            )
+                            if (pruned > 0) {
+                                config.addPendingIntegrityAlert("held_rows_expired_http_${retryRes.httpCode}")
+                            }
+                        }
+                        TimestampRescueResult(
+                            rescued = !hasRemaining,
+                            advancedCursor = catRes.syncedAny,
+                            syncedApps = catRes.syncedApps,
+                            syncedPips = catRes.syncedPips,
+                            syncedMedia = catRes.syncedMedia,
+                            syncedHotspots = catRes.syncedHotspots,
+                            syncedHeartbeats = catRes.syncedHeartbeats
+                        )
+                    }
+                    else -> {
+                        db.markSyncedAndPrune(
+                            appIds = goodApps.map { it.id },
+                            pipIds = goodPips.map { it.id },
+                            mediaIds = goodMedia.map { it.id },
+                            heartbeatTimestamps = goodHbs.map { it.timestampMs },
+                            hotspotIds = goodHotspots.map { it.id },
+                            retainAfterMs = nowMs - SEVEN_DAYS_MS
+                        )
+                        TimestampRescueResult(rescued = false)
+                    }
                 }
-                db.markSyncedAndPrune(
-                    appIds = goodApps.map { it.id },
-                    pipIds = goodPips.map { it.id },
-                    mediaIds = goodMedia.map { it.id },
-                    heartbeatTimestamps = goodHbs.map { it.timestampMs },
-                    hotspotIds = goodHotspots.map { it.id },
-                    retainAfterMs = nowMs - SEVEN_DAYS_MS
-                )
-                return TimestampRescueResult(rescued = false)
             }
         }
 

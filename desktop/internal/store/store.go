@@ -26,10 +26,15 @@ import (
 )
 
 const (
-	localRetentionMs int64 = 7 * 24 * 60 * 60 * 1000
-	maxHeldAgeMs     int64 = 7 * 24 * 60 * 60 * 1000
-	maxHeldRows      int   = 5000
+	localRetentionMs     int64 = 7 * 24 * 60 * 60 * 1000
+	maxHeldAgeMs         int64 = 7 * 24 * 60 * 60 * 1000
+	maxHeldRows          int   = 5000
+	maxPendingAgeMs      int64 = 30 * 24 * 60 * 60 * 1000
+	defaultMaxBatchRows  int   = 500
+	defaultMaxBatchBytes int   = 1_500_000
 )
+
+var maxPendingRows = 20_000
 
 // LocalActivitySummary holds the privacy-scoped 7-day activity view for one monitored user.
 // It excludes media titles, artists, tamper events, and check-in markers.
@@ -69,6 +74,7 @@ type PendingBatch struct {
 	RowIDs          map[string][]int64
 	AllRowIDs       []int64
 	SealViolated    bool
+	HasMore         bool
 }
 
 // HasTelemetry reports whether the batch contains at least one session or heartbeat row.
@@ -307,6 +313,89 @@ func (s *Store) NextSeq(ctx context.Context, deviceID string) (uint64, error) {
 	return uint64(seq), nil
 }
 
+// EnsureInitialSeal writes the initial empty integrity seal for deviceID when no seal exists yet.
+// It leaves tampered states untouched so verifySealTx still detects missing seals when rows or sequences exist.
+func (s *Store) EnsureInitialSeal(ctx context.Context, deviceID string, signer crypto.Signer) error {
+	if signer == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin initial seal tx: %w", err)
+	}
+	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
+		_ = tx.Rollback()
+	}()
+
+	var pendingCount int64
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM pending_rows WHERE device_id = ?`,
+		deviceID,
+	).Scan(&pendingCount); err != nil {
+		return fmt.Errorf("count pending rows for initial seal: %w", err)
+	}
+
+	var lastSeq, sealSeq int64
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT last_seq, seal_seq FROM device_state WHERE device_id = ?`,
+		deviceID,
+	).Scan(&lastSeq, &sealSeq)
+	if errors.Is(err, sql.ErrNoRows) {
+		if pendingCount != 0 {
+			return nil
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO device_state(device_id) VALUES (?)`, deviceID); err != nil {
+			return fmt.Errorf("init device_state for seal: %w", err)
+		}
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	if err != nil {
+		return fmt.Errorf("read seal state: %w", err)
+	}
+	if sealSeq == 0 && lastSeq == 0 && pendingCount == 0 {
+		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
+	return nil
+}
+
+// Reseal updates the integrity seal over the current pending rows for deviceID.
+func (s *Store) Reseal(ctx context.Context, deviceID string, signer crypto.Signer) error {
+	if signer == nil {
+		return nil
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin reseal tx: %w", err)
+	}
+	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
+		_ = tx.Rollback()
+	}()
+
+	if _, err := tx.ExecContext(ctx, `INSERT OR IGNORE INTO device_state(device_id) VALUES (?)`, deviceID); err != nil {
+		return fmt.Errorf("init device_state for reseal: %w", err)
+	}
+	if err := resealTx(ctx, tx, deviceID, signer); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 // LoadClockBaseline returns the persisted clock baseline for deviceID.
 func (s *Store) LoadClockBaseline(ctx context.Context, deviceID string) (clock.Baseline, error) {
 	s.mu.Lock()
@@ -477,6 +566,40 @@ func (s *Store) AppendTelemetry(
 		}
 	}
 
+	// Bound unheld non-alert pending rows by age and count so offline queues cannot grow without limit.
+	if nowMs > maxPendingAgeMs {
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM pending_rows WHERE device_id = ? AND held = 0 AND kind != 'alert' AND end_ms < ?`,
+			deviceID, nowMs-maxPendingAgeMs,
+		); err != nil {
+			return fmt.Errorf("prune expired pending rows: %w", err)
+		}
+	}
+	var pendingCount int
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM pending_rows WHERE device_id = ? AND held = 0 AND kind != 'alert'`,
+		deviceID,
+	).Scan(&pendingCount); err != nil {
+		return fmt.Errorf("count pending rows: %w", err)
+	}
+	if pendingCount > maxPendingRows {
+		excess := pendingCount - maxPendingRows
+		if _, err := tx.ExecContext(
+			ctx,
+			`DELETE FROM pending_rows WHERE id IN (
+				SELECT id FROM pending_rows
+				WHERE device_id = ? AND held = 0 AND kind != 'alert'
+				ORDER BY id ASC
+				LIMIT ?
+			)`,
+			deviceID, excess,
+		); err != nil {
+			return fmt.Errorf("prune excess pending rows: %w", err)
+		}
+	}
+
 	if signer != nil {
 		if err := resealTx(ctx, tx, deviceID, signer); err != nil {
 			return err
@@ -487,15 +610,22 @@ func (s *Store) AppendTelemetry(
 
 // LoadPending reads all unsynced rows for deviceID and checks the integrity seal.
 func (s *Store) LoadPending(ctx context.Context, deviceID string, signer crypto.Signer) (PendingBatch, int64, error) {
-	return s.loadPendingFiltered(ctx, deviceID, nil, signer)
+	return s.loadPendingFiltered(ctx, deviceID, nil, 0, 0, signer)
 }
 
-// LoadPendingByHeld reads either held (held=true) or fresh (held=false) rows for deviceID.
+// LoadPendingByHeld reads one bounded chunk of held (held=true) or fresh (held=false) rows for deviceID.
 func (s *Store) LoadPendingByHeld(ctx context.Context, deviceID string, held bool, signer crypto.Signer) (PendingBatch, int64, error) {
-	return s.loadPendingFiltered(ctx, deviceID, &held, signer)
+	return s.loadPendingFiltered(ctx, deviceID, &held, defaultMaxBatchRows, defaultMaxBatchBytes, signer)
 }
 
-func (s *Store) loadPendingFiltered(ctx context.Context, deviceID string, heldFilter *bool, signer crypto.Signer) (PendingBatch, int64, error) {
+func (s *Store) loadPendingFiltered(
+	ctx context.Context,
+	deviceID string,
+	heldFilter *bool,
+	maxRows int,
+	maxBytes int,
+	signer crypto.Signer,
+) (PendingBatch, int64, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -522,24 +652,24 @@ func (s *Store) loadPendingFiltered(ctx context.Context, deviceID string, heldFi
 		}
 	}
 
-	var rows *sql.Rows
+	var query string
+	var args []any
 	if heldFilter == nil {
-		rows, err = tx.QueryContext(
-			ctx,
-			`SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? ORDER BY id ASC`,
-			deviceID,
-		)
+		query = `SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? ORDER BY id ASC`
+		args = []any{deviceID}
 	} else {
 		heldInt := 0
 		if *heldFilter {
 			heldInt = 1
 		}
-		rows, err = tx.QueryContext(
-			ctx,
-			`SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? AND held = ? ORDER BY id ASC`,
-			deviceID, heldInt,
-		)
+		query = `SELECT id, kind, payload_json FROM pending_rows WHERE device_id = ? AND held = ? ORDER BY id ASC`
+		args = []any{deviceID, heldInt}
 	}
+	if maxRows > 0 {
+		query += ` LIMIT ?`
+		args = append(args, maxRows+1)
+	}
+	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return PendingBatch{}, 0, fmt.Errorf("query pending rows: %w", err)
 	}
@@ -549,12 +679,23 @@ func (s *Store) loadPendingFiltered(ctx context.Context, deviceID string, heldFi
 	}()
 
 	var maxRowID int64
+	var estBytes int
 	for rows.Next() {
 		var rowID int64
 		var kind, payload string
 		if err := rows.Scan(&rowID, &kind, &payload); err != nil {
 			return PendingBatch{}, 0, fmt.Errorf("scan pending row: %w", err)
 		}
+		if maxRows > 0 && len(out.AllRowIDs) >= maxRows {
+			out.HasMore = true
+			break
+		}
+		rowBytes := len(payload) + 64
+		if maxBytes > 0 && len(out.AllRowIDs) > 0 && estBytes+rowBytes > maxBytes {
+			out.HasMore = true
+			break
+		}
+		estBytes += rowBytes
 		if rowID > maxRowID {
 			maxRowID = rowID
 		}
@@ -649,6 +790,7 @@ func (s *Store) AckRowIDs(ctx context.Context, deviceID string, rowIDs []int64, 
 		return fmt.Errorf("begin ack row ids tx: %w", err)
 	}
 	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
 		_ = tx.Rollback()
 	}()
 
@@ -677,6 +819,7 @@ func (s *Store) MarkRowsHeld(ctx context.Context, deviceID string, rowIDs []int6
 		return 0, fmt.Errorf("begin mark held tx: %w", err)
 	}
 	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
 		_ = tx.Rollback()
 	}()
 
@@ -768,6 +911,7 @@ func (s *Store) DropHeldTelemetry(ctx context.Context, deviceID string, rowIDs [
 		return 0, fmt.Errorf("begin drop held tx: %w", err)
 	}
 	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
 		_ = tx.Rollback()
 	}()
 
@@ -828,6 +972,7 @@ func (s *Store) DropOutOfWindowRows(
 		return 0, fmt.Errorf("begin drop out-of-window tx: %w", err)
 	}
 	defer func() {
+		// Rollback after Commit returns sql.ErrTxDone and is safe to ignore.
 		_ = tx.Rollback()
 	}()
 
@@ -1086,18 +1231,30 @@ func computePendingDigestTx(ctx context.Context, tx *sql.Tx, deviceID string, se
 }
 
 func verifySealTx(ctx context.Context, tx *sql.Tx, deviceID string, pubSPKI []byte) (bool, error) {
-	var sealSeq int64
+	var pendingCount int64
+	if err := tx.QueryRowContext(
+		ctx,
+		`SELECT COUNT(*) FROM pending_rows WHERE device_id = ?`,
+		deviceID,
+	).Scan(&pendingCount); err != nil {
+		return false, fmt.Errorf("count pending rows for seal: %w", err)
+	}
+
+	var lastSeq, sealSeq int64
 	var storedDigest, sigB64 string
 	err := tx.QueryRowContext(
 		ctx,
-		`SELECT seal_seq, seal_digest, seal_sig_b64 FROM device_state WHERE device_id = ?`,
+		`SELECT last_seq, seal_seq, seal_digest, seal_sig_b64 FROM device_state WHERE device_id = ?`,
 		deviceID,
-	).Scan(&sealSeq, &storedDigest, &sigB64)
-	if errors.Is(err, sql.ErrNoRows) || sealSeq == 0 {
-		return true, nil
+	).Scan(&lastSeq, &sealSeq, &storedDigest, &sigB64)
+	if errors.Is(err, sql.ErrNoRows) {
+		return pendingCount == 0, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("read seal state: %w", err)
+	}
+	if sealSeq == 0 {
+		return lastSeq == 0 && pendingCount == 0, nil
 	}
 	expectedDigest, err := computePendingDigestTx(ctx, tx, deviceID, sealSeq)
 	if err != nil {

@@ -3,6 +3,8 @@ package runner
 import (
 	"context"
 	"database/sql"
+	"errors"
+	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
@@ -43,7 +45,11 @@ func newTestCoordinator(t *testing.T, tr Transport) (*Coordinator, *store.Store,
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+	})
 
 	signer, err := crypto.NewSoftwareSigner()
 	if err != nil {
@@ -324,7 +330,11 @@ func TestTamperingHeldFlagBreaksSQLiteSeal(t *testing.T) {
 	if err != nil {
 		t.Fatalf("sql.Open: %v", err)
 	}
-	defer func() { _ = rawDB.Close() }()
+	defer func() {
+		if closeErr := rawDB.Close(); closeErr != nil {
+			t.Errorf("rawDB.Close: %v", closeErr)
+		}
+	}()
 	if _, err := rawDB.Exec(`UPDATE pending_rows SET held = 1 WHERE device_id = ?`, user.DeviceID); err != nil {
 		t.Fatalf("tamper held column: %v", err)
 	}
@@ -335,5 +345,377 @@ func TestTamperingHeldFlagBreaksSQLiteSeal(t *testing.T) {
 	}
 	if !loaded.SealViolated || !slices.Contains(loaded.Alerts, "db_integrity_seal_mismatch") {
 		t.Fatalf("expected seal violation when held flag is tampered, got SealViolated=%v Alerts=%v", loaded.SealViolated, loaded.Alerts)
+	}
+}
+
+func TestSyncUserDrainsLargePendingQueueInChunks(t *testing.T) {
+	ctx := context.Background()
+	const serverNow int64 = 1_760_000_000_000
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: serverNow},
+	}
+	coord, st, _, clk, user, signer, _ := newTestCoordinator(t, tr)
+	clk.wallMs = serverNow
+
+	sessions := make([]wire.AppSession, 0, 520)
+	for i := 0; i < 520; i++ {
+		ts := serverNow - int64(520-i)*1000
+		sessions = append(sessions, wire.AppSession{
+			ID:          fmt.Sprintf("chunk-sess-%04d", i),
+			PackageName: "win.code.exe",
+			AppLabel:    "VS Code",
+			StartMs:     ts - 500,
+			EndMs:       ts,
+			Category:    "foreground",
+		})
+	}
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{AppSessions: sessions}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry 520: %v", err)
+	}
+
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser chunked: %v", err)
+	}
+	if len(tr.batches) != 2 {
+		t.Fatalf("expected 2 chunked uploads (500 + 20), got %d", len(tr.batches))
+	}
+	if len(tr.batches[0].AppSessions) != 500 || len(tr.batches[1].AppSessions) != 20 {
+		t.Fatalf("unexpected chunk sizes: %d, %d", len(tr.batches[0].AppSessions), len(tr.batches[1].AppSessions))
+	}
+	if tr.batches[0].AppSessions[0].ID != "chunk-sess-0000" || tr.batches[1].AppSessions[0].ID != "chunk-sess-0500" {
+		t.Fatalf("unexpected chunk ordering: first=%s second=%s", tr.batches[0].AppSessions[0].ID, tr.batches[1].AppSessions[0].ID)
+	}
+	remaining, maxID, err := st.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		t.Fatalf("LoadPending after chunked drain: %v", err)
+	}
+	if maxID != 0 || remaining.HasTelemetry() {
+		t.Fatalf("expected empty queue after chunked sync, got maxID=%d", maxID)
+	}
+}
+
+func TestFreshAllOutOfWindow409DoesNotDropHeldRows(t *testing.T) {
+	ctx := context.Background()
+	const serverNow int64 = 1_760_000_100_000
+	const cursorMs int64 = 1_760_000_050_000
+
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{
+			Status:              "ok",
+			ServerTimeMs:        serverNow,
+			LastReportedPointMs: cursorMs,
+		},
+		onUpload: func(batch wire.ReportBatch) (wire.ReportResponse, error) {
+			for _, p := range batch.PipSessions {
+				if p.Source == "bad_source" {
+					return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusBadRequest, Body: "invalid pip source"}
+				}
+			}
+			for _, a := range batch.AppSessions {
+				if a.EndMs > serverNow+5*60*1000 {
+					return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "report contains future data beyond the 5-minute limit"}
+				}
+			}
+			return wire.ReportResponse{Status: "accepted"}, nil
+		},
+	}
+	coord, st, _, clk, user, signer, _ := newTestCoordinator(t, tr)
+	clk.wallMs = serverNow
+
+	// Seed a held row by uploading a single-category bad PiP session.
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{
+		PipSessions: []wire.PipSession{
+			{ID: "held-pip-1", PipPackage: "win.vlc.exe", PipAppLabel: "VLC", StartMs: serverNow - 20_000, EndMs: serverNow - 10_000, Source: "bad_source"},
+		},
+	}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry held pip: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err == nil {
+		t.Fatalf("expected HTTP 400 to hold pip row")
+	}
+
+	// Now add ONLY out-of-window fresh rows (future). Rescue drops them without uploading anything.
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{
+		AppSessions: []wire.AppSession{
+			{ID: "future-only", PackageName: "win.chrome.exe", AppLabel: "Chrome", StartMs: serverNow + 86_300_000, EndMs: serverNow + 86_400_000, Category: "foreground"},
+		},
+	}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry future-only: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser with future-only fresh rows: %v", err)
+	}
+
+	// Because no fresh upload succeeded (server cursor did NOT advance), the held PiP row must still be retained.
+	heldAfter, _, err := st.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
+	if err != nil {
+		t.Fatalf("LoadPendingByHeld: %v", err)
+	}
+	if len(heldAfter.PipSessions) != 1 || heldAfter.PipSessions[0].ID != "held-pip-1" {
+		t.Fatalf("expected held-pip-1 preserved when fresh rescue made no upload, got %+v", heldAfter.PipSessions)
+	}
+}
+
+func TestTimestampConflictFiltersBothMinAndMaxBoundsSimultaneously(t *testing.T) {
+	ctx := context.Background()
+	const serverNow int64 = 1_760_000_100_000
+	const cursorMs int64 = 1_760_000_050_000
+
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{
+			Status:              "ok",
+			ServerTimeMs:        serverNow,
+			LastReportedPointMs: cursorMs,
+		},
+		onUpload: func(batch wire.ReportBatch) (wire.ReportResponse, error) {
+			for _, a := range batch.AppSessions {
+				if a.EndMs < cursorMs {
+					return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "report contains past data before the most recently reported point"}
+				}
+				if a.EndMs > serverNow+5*60*1000 {
+					return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "report contains future data beyond the 5-minute limit"}
+				}
+			}
+			return wire.ReportResponse{Status: "accepted"}, nil
+		},
+	}
+	coord, st, _, clk, user, signer, _ := newTestCoordinator(t, tr)
+	clk.wallMs = serverNow
+
+	// Batch contains a backdated row, a future row, and a valid in-window row.
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{
+		AppSessions: []wire.AppSession{
+			{ID: "past-1", PackageName: "win.chrome.exe", AppLabel: "Chrome", StartMs: cursorMs - 20_000, EndMs: cursorMs - 10_000, Category: "foreground"},
+			{ID: "valid-mid", PackageName: "win.code.exe", AppLabel: "VS Code", StartMs: cursorMs + 10_000, EndMs: cursorMs + 20_000, Category: "foreground"},
+			{ID: "future-1", PackageName: "win.chrome.exe", AppLabel: "Chrome", StartMs: serverNow + 86_300_000, EndMs: serverNow + 86_400_000, Category: "foreground"},
+		},
+	}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry mixed bounds: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser should rescue valid-mid in one pass: %v", err)
+	}
+	last := tr.batches[len(tr.batches)-1]
+	if len(last.AppSessions) != 1 || last.AppSessions[0].ID != "valid-mid" {
+		t.Fatalf("expected valid-mid rescued after filtering both bounds, got %+v", last.AppSessions)
+	}
+}
+
+func TestLastSyncStatusAndClassifyReportError(t *testing.T) {
+	ctx := context.Background()
+	failSync := false
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: 1_760_000_000_000},
+		onUpload: func(_ wire.ReportBatch) (wire.ReportResponse, error) {
+			if failSync {
+				return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusInternalServerError, Body: "boom"}
+			}
+			return wire.ReportResponse{Status: "accepted"}, nil
+		},
+	}
+	coord, _, _, clk, user, _, _ := newTestCoordinator(t, tr)
+
+	ts, ok := coord.LastSyncStatus(user.DeviceID)
+	if ts != 0 || ok {
+		t.Fatalf("initial LastSyncStatus = (%d, %v), want (0, false)", ts, ok)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser ok: %v", err)
+	}
+	if len(tr.batches) != 0 {
+		t.Fatalf("expected 0 uploaded batches on fresh empty store, got %d: %+v", len(tr.batches), tr.batches)
+	}
+	ts, ok = coord.LastSyncStatus(user.DeviceID)
+	if ts != clk.wallMs || !ok {
+		t.Fatalf("LastSyncStatus after success = (%d, %v), want (%d, true)", ts, ok, clk.wallMs)
+	}
+
+	failSync = true
+	clk.wallMs += 5_000
+	clk.bootMs += 5_000
+	tr.pingResp.ServerTimeMs = clk.wallMs
+	if err := coord.FlushAndRecord(ctx, user, "periodic", HealthStatus{SessionMonitorOK: true}, nil); err != nil {
+		t.Fatalf("FlushAndRecord: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err == nil {
+		t.Fatalf("expected SyncUser error on HTTP 500")
+	}
+	ts, ok = coord.LastSyncStatus(user.DeviceID)
+	if ts != clk.wallMs || ok {
+		t.Fatalf("LastSyncStatus after failure = (%d, %v), want (%d, false)", ts, ok, clk.wallMs)
+	}
+
+	cases := []struct {
+		name     string
+		err      error
+		wantKind rejectionKind
+		wantCode int
+	}{
+		{"non-http", errors.New("network down"), rejectionTransient, 0},
+		{"http-400", &syncclient.HTTPError{StatusCode: http.StatusBadRequest, Body: "bad"}, rejectionHoldable, http.StatusBadRequest},
+		{"http-422", &syncclient.HTTPError{StatusCode: http.StatusUnprocessableEntity, Body: "invalid"}, rejectionHoldable, http.StatusUnprocessableEntity},
+		{"http-409-seq", &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "sequence replay"}, rejectionTransient, http.StatusConflict},
+		{"http-409-skew", &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "clock skew"}, rejectionTransient, http.StatusConflict},
+		{"http-409-past", &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "past data"}, rejectionBackdated, http.StatusConflict},
+		{"http-409-future", &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "future timestamp"}, rejectionFuture, http.StatusConflict},
+		{"http-409-other", &syncclient.HTTPError{StatusCode: http.StatusConflict, Body: "conflict"}, rejectionOther409, http.StatusConflict},
+		{"http-503", &syncclient.HTTPError{StatusCode: http.StatusServiceUnavailable, Body: "busy"}, rejectionTransient, http.StatusServiceUnavailable},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			gotKind, gotCode := classifyReportError(tc.err)
+			if gotKind != tc.wantKind || gotCode != tc.wantCode {
+				t.Fatalf("classifyReportError(%v) = (%v, %d), want (%v, %d)", tc.err, gotKind, gotCode, tc.wantKind, tc.wantCode)
+			}
+		})
+	}
+}
+
+func TestEmptyQueueSealViolationUploadsOnceAndReseals(t *testing.T) {
+	ctx := context.Background()
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{Status: "ok", ServerTimeMs: 1_760_000_000_000},
+	}
+	coord, st, _, _, user, signer, dbPath := newTestCoordinator(t, tr)
+
+	// Run one clean sync so the initial seal exists, then tamper seal_seq=0 offline.
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("initial SyncUser: %v", err)
+	}
+	if len(tr.batches) != 0 {
+		t.Fatalf("expected 0 batches on initial clean sync, got %d", len(tr.batches))
+	}
+
+	rawDB, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		t.Fatalf("sql.Open: %v", err)
+	}
+	defer func() {
+		if closeErr := rawDB.Close(); closeErr != nil {
+			t.Errorf("rawDB.Close: %v", closeErr)
+		}
+	}()
+	if _, err := rawDB.ExecContext(ctx, `UPDATE device_state SET seal_seq = 0, seal_digest = '', seal_sig_b64 = '' WHERE device_id = ?`, user.DeviceID); err != nil {
+		t.Fatalf("tamper seal_seq: %v", err)
+	}
+
+	// First sync after tamper uploads the alert-only batch once and reseals the empty queue.
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser after tamper: %v", err)
+	}
+	if len(tr.batches) != 1 {
+		t.Fatalf("expected 1 alert-only batch after tamper, got %d", len(tr.batches))
+	}
+	if !slices.Contains(tr.batches[0].IntegrityAlerts, "db_integrity_seal_mismatch") {
+		t.Fatalf("expected db_integrity_seal_mismatch alert, got %+v", tr.batches[0].IntegrityAlerts)
+	}
+
+	// Second sync must not re-emit the alert because the empty queue was resealed.
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser after reseal: %v", err)
+	}
+	if len(tr.batches) != 1 {
+		t.Fatalf("expected no repeated alert batches after reseal, got %d", len(tr.batches))
+	}
+	batch, maxID, err := st.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		t.Fatalf("LoadPending after reseal: %v", err)
+	}
+	if maxID != 0 || batch.SealViolated {
+		t.Fatalf("expected clean resealed store, got maxID=%d SealViolated=%v", maxID, batch.SealViolated)
+	}
+}
+
+func TestAlertOnlyFreshBatchDoesNotDropHeldTelemetry(t *testing.T) {
+	ctx := context.Background()
+	const serverNow int64 = 1_760_000_100_000
+
+	tr := &scriptedTransport{
+		pingResp: wire.PingResponse{
+			Status:       "ok",
+			ServerTimeMs: serverNow,
+		},
+		onUpload: func(batch wire.ReportBatch) (wire.ReportResponse, error) {
+			for _, p := range batch.PipSessions {
+				if p.Source == "bad_source" {
+					return wire.ReportResponse{}, &syncclient.HTTPError{StatusCode: http.StatusBadRequest, Body: "invalid pip source"}
+				}
+			}
+			return wire.ReportResponse{Status: "accepted"}, nil
+		},
+	}
+	coord, st, _, clk, user, signer, _ := newTestCoordinator(t, tr)
+	clk.wallMs = serverNow
+
+	// Seed one held PiP row that fails with HTTP 400.
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{
+		PipSessions: []wire.PipSession{
+			{ID: "held-pip-alert-only", PipPackage: "win.vlc.exe", PipAppLabel: "VLC", StartMs: serverNow - 20_000, EndMs: serverNow - 10_000, Source: "bad_source"},
+		},
+	}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry held pip: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err == nil {
+		t.Fatalf("expected HTTP 400 to hold pip row")
+	}
+
+	// Queue an alert-only fresh row. Uploading it does not advance the server telemetry cursor.
+	tr.batches = nil
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{}, nil, []string{"clock_drift_detected"}, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry alert-only: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err == nil {
+		t.Fatalf("expected SyncUser to return heldErr when only an alert-only batch uploaded")
+	}
+
+	if _, ok := coord.LastSyncStatus(user.DeviceID); ok {
+		t.Fatalf("expected LastSyncStatus ok=false when held rows remain")
+	}
+	if len(tr.batches) != 2 {
+		t.Fatalf("expected 2 batches (rejected held + accepted alert-only), got %d", len(tr.batches))
+	}
+	if !slices.Contains(tr.batches[1].IntegrityAlerts, "clock_drift_detected") {
+		t.Fatalf("expected alert-only fresh batch uploaded, got %+v", tr.batches[1].IntegrityAlerts)
+	}
+
+	heldAfterAlert, _, err := st.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
+	if err != nil {
+		t.Fatalf("LoadPendingByHeld: %v", err)
+	}
+	if len(heldAfterAlert.PipSessions) != 1 || heldAfterAlert.PipSessions[0].ID != "held-pip-alert-only" {
+		t.Fatalf("expected held-pip-alert-only preserved after alert-only upload, got %+v", heldAfterAlert.PipSessions)
+	}
+	freshAfterAlert, _, err := st.LoadPendingByHeld(ctx, user.DeviceID, false, signer)
+	if err != nil {
+		t.Fatalf("LoadPendingByHeld fresh: %v", err)
+	}
+	if slices.Contains(freshAfterAlert.Alerts, "batch_quarantined_http_400") {
+		t.Fatalf("expected no quarantine alert before fresh telemetry lands, got %v", freshAfterAlert.Alerts)
+	}
+
+	// Once real fresh telemetry succeeds, the held row is quarantined and dropped.
+	if err := st.AppendTelemetry(ctx, user.DeviceID, tracker.Snapshot{
+		AppSessions: []wire.AppSession{
+			{ID: "fresh-valid-1", PackageName: "win.code.exe", AppLabel: "VS Code", StartMs: serverNow - 5_000, EndMs: serverNow - 1_000, Category: "foreground"},
+		},
+	}, nil, nil, signer, serverNow); err != nil {
+		t.Fatalf("AppendTelemetry fresh telemetry: %v", err)
+	}
+	if err := coord.SyncUser(ctx, user); err != nil {
+		t.Fatalf("SyncUser after fresh telemetry: %v", err)
+	}
+	heldAfterTelemetry, _, err := st.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
+	if err != nil {
+		t.Fatalf("LoadPendingByHeld after telemetry: %v", err)
+	}
+	if heldAfterTelemetry.HasTelemetry() {
+		t.Fatalf("expected held row dropped after fresh telemetry landed, got %+v", heldAfterTelemetry)
+	}
+	freshAfterTelemetry, _, err := st.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		t.Fatalf("LoadPending after telemetry: %v", err)
+	}
+	if !slices.Contains(freshAfterTelemetry.Alerts, "batch_quarantined_http_400") {
+		t.Fatalf("expected batch_quarantined_http_400 alert recorded, got %v", freshAfterTelemetry.Alerts)
 	}
 }

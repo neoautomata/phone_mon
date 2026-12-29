@@ -67,7 +67,7 @@ func LoadOrCreateSigner(stateDir, deviceID string) (crypto.Signer, error) {
 		return nil, fmt.Errorf("check TPM marker for %s: %w", deviceID, err)
 	}
 
-	hw, err := openOrCreateCNGSigner("PhoneMon-" + deviceID)
+	hw, err := openOrCreateCNGSigner("PhoneMon-"+deviceID, !hasMarker)
 	if err == nil {
 		if !hasMarker {
 			if mkErr := writeTPMMarker(markerPath); mkErr != nil {
@@ -213,11 +213,11 @@ func (s *cngSigner) SignPayload(payload []byte) ([]byte, error) {
 	return crypto.EncodeP1363ToASN1(sigBuf[:cbResult])
 }
 
-func openOrCreateCNGSigner(keyName string) (*cngSigner, error) {
+func openOrCreateCNGSigner(keyName string, allowCreate bool) (*cngSigner, error) {
 	if procNCryptOpenStorageProvider.Find() != nil {
 		return nil, errors.New("ncrypt.dll unavailable")
 	}
-	hProv, hKey, err := openCNGKey(keyName, true)
+	hProv, hKey, err := openCNGKey(keyName, allowCreate)
 	if err != nil {
 		return nil, err
 	}

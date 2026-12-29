@@ -1317,7 +1317,10 @@ test("parseDashboardUrlState and buildDashboardUrl persist view, target, date, d
 		days: "7",
 		bucket: "15",
 	});
-	assert.equal(built, "/?target=profile%3Aalex&date=2026-12-27&days=7&bucket=15");
+	assert.equal(
+		built,
+		"/?target=profile%3Aalex&date=2026-12-27&days=7&bucket=15",
+	);
 	assert.deepEqual(
 		{
 			...H.parseDashboardUrlState(
@@ -1428,4 +1431,19 @@ test("mergeMediaSessionsForDisplay keeps sessions from different devices separat
 	assert.equal(merged.length, 2);
 	const devIds = Array.from(merged, (m) => m.device_id).sort();
 	assert.deepEqual(devIds, ["family-pc", "pixel-7a"]);
+});
+
+test("fmtIsoDateTime formats local timestamps with zero-padded fields", () => {
+	assert.equal(
+		H.fmtIsoDateTime(new Date(2026, 0, 5, 4, 7, 30).getTime()),
+		"2026-01-05 04:07",
+	);
+	assert.equal(
+		H.fmtIsoDateTime(new Date(2026, 11, 31, 23, 59, 0).getTime()),
+		"2026-12-31 23:59",
+	);
+	assert.equal(
+		H.fmtIsoDateTime(new Date(2026, 5, 15, 0, 0, 0).getTime()),
+		"2026-06-15 00:00",
+	);
 });

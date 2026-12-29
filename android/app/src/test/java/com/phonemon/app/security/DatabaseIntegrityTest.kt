@@ -92,9 +92,9 @@ class DatabaseIntegrityTest {
         val heldDigest = DatabaseIntegrity.computeStateDigest(
             seq = seq,
             apps = apps,
-            pips = pips,
-            media = media,
-            hotspots = hotspots,
+            pips = emptyList(),
+            media = emptyList(),
+            hotspots = emptyList(),
             heartbeats = heartbeats,
             heldRowKeys = listOf("app_sessions:a1")
         )

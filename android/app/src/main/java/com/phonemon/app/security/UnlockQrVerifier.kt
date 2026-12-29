@@ -33,6 +33,25 @@ object UnlockQrVerifier {
         return text.toByteArray(Charsets.UTF_8)
     }
 
+    /**
+     * Computes a monotonic verification timestamp from the wall clock and stored high-water mark.
+     */
+    fun effectiveNowMs(wallNowMs: Long, highWaterMs: Long): Long {
+        return maxOf(wallNowMs.coerceAtLeast(0L), highWaterMs.coerceAtLeast(0L))
+    }
+
+    /**
+     * Prunes used nonces older than the retention window relative to the monotonic clock.
+     */
+    fun pruneUsedNonces(
+        nonces: Map<String, Long>,
+        effectiveNowMs: Long,
+        retentionMs: Long
+    ): Map<String, Long> {
+        val cutoff = effectiveNowMs - retentionMs
+        return nonces.filterValues { issuedAtMs -> issuedAtMs >= cutoff }
+    }
+
     fun parse(raw: String): ParsedUnlockQr? {
         val trimmed = raw.trim()
         if (!trimmed.startsWith("phonemon://unlock", ignoreCase = true)) {

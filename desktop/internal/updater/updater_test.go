@@ -110,13 +110,6 @@ func TestCheckAndApplyUpdate(t *testing.T) {
 	}
 }
 
-func TestCurrentTarget(t *testing.T) {
-	want := runtime.GOOS + "-" + runtime.GOARCH
-	if got := CurrentTarget(); got != want {
-		t.Fatalf("CurrentTarget() = %q, want %q", got, want)
-	}
-}
-
 func TestCleanupOldBinaries(t *testing.T) {
 	dir := t.TempDir()
 	oldExe := filepath.Join(dir, "phonemon-service.exe.old")
@@ -170,6 +163,12 @@ func TestParseManifestValidation(t *testing.T) {
 			name:          "rejects path traversal artifact name",
 			raw:           `{"version":"2026.12.21_1000","target":"linux-amd64","artifacts":[{"name":"../evil","size_bytes":10,"sha256":"` + validHash + `"}]}`,
 			wantErrSubstr: "invalid",
+		},
+		{
+			name:           "rejects empty target when expectedTarget is set",
+			raw:            `{"version":"2026.12.21_1000","target":"","artifacts":[{"name":"phonemonctl","size_bytes":10,"sha256":"` + validHash + `"}]}`,
+			expectedTarget: "linux-amd64",
+			wantErrSubstr:  "does not match",
 		},
 		{
 			name:           "rejects target mismatch",

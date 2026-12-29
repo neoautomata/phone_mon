@@ -15,7 +15,6 @@ import (
 	"net"
 	"net/http"
 	"net/url"
-	"os"
 	"strconv"
 	"strings"
 	"time"
@@ -106,8 +105,44 @@ func New(opts Options) (*Client, error) {
 	}, nil
 }
 
+const maxTLSFileBytes = 1 << 20
+
+func readBoundedRegularFile(path string, maxBytes int64) ([]byte, error) {
+	f, err := openReadNoFollow(path)
+	if err != nil {
+		return nil, err
+	}
+	defer func() {
+		// Read errors are checked explicitly before closing.
+		_ = f.Close()
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errors.New("TLS credential path must be a regular file")
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(raw)) > maxBytes {
+		return nil, fmt.Errorf("file exceeds %d bytes", maxBytes)
+	}
+	return raw, nil
+}
+
 func buildTLSConfig(certPEMPath, keyPEMPath, customCAPEMPath string) (*tls.Config, error) {
-	cert, err := tls.LoadX509KeyPair(certPEMPath, keyPEMPath)
+	certPEM, err := readBoundedRegularFile(certPEMPath, maxTLSFileBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read client cert PEM: %w", err)
+	}
+	keyPEM, err := readBoundedRegularFile(keyPEMPath, maxTLSFileBytes)
+	if err != nil {
+		return nil, fmt.Errorf("read client key PEM: %w", err)
+	}
+	cert, err := tls.X509KeyPair(certPEM, keyPEM)
 	if err != nil {
 		return nil, fmt.Errorf("load client cert/key PEM: %w", err)
 	}
@@ -117,7 +152,7 @@ func buildTLSConfig(certPEMPath, keyPEMPath, customCAPEMPath string) (*tls.Confi
 		if err != nil || pool == nil {
 			pool = x509.NewCertPool()
 		}
-		caPEM, err := os.ReadFile(customCAPEMPath)
+		caPEM, err := readBoundedRegularFile(customCAPEMPath, maxTLSFileBytes)
 		if err != nil {
 			return nil, fmt.Errorf("read custom CA PEM: %w", err)
 		}

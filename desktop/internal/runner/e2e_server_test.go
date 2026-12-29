@@ -48,6 +48,7 @@ func TestDesktopToLiveServerEndToEnd(t *testing.T) {
 		t.Fatalf("resolve server dir: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(serverDir, "go.mod")); err != nil {
+		// Skip when running the desktop module standalone without the sibling server module.
 		t.Skipf("server module not found at %s: %v", serverDir, err)
 	}
 
@@ -86,7 +87,9 @@ func TestDesktopToLiveServerEndToEnd(t *testing.T) {
 		t.Fatalf("pick free port: %v", err)
 	}
 	listenAddr := ln.Addr().String()
-	_ = ln.Close()
+	if err := ln.Close(); err != nil {
+		t.Fatalf("close probe listener: %v", err)
+	}
 
 	serverCtx, stopServer := context.WithCancel(context.Background())
 	defer stopServer()
@@ -108,6 +111,7 @@ func TestDesktopToLiveServerEndToEnd(t *testing.T) {
 	}
 	t.Cleanup(func() {
 		stopServer()
+		// Ignore wait error because stopServer terminates the child process with SIGKILL.
 		_ = srvCmd.Wait()
 	})
 
@@ -201,7 +205,11 @@ func TestDesktopToLiveServerEndToEnd(t *testing.T) {
 	if err != nil {
 		t.Fatalf("store.Open: %v", err)
 	}
-	t.Cleanup(func() { _ = st.Close() })
+	t.Cleanup(func() {
+		if closeErr := st.Close(); closeErr != nil {
+			t.Errorf("st.Close: %v", closeErr)
+		}
+	})
 
 	user := config.MonitoredUser{
 		Username:    "kid",
@@ -327,16 +335,19 @@ func TestDesktopToLiveServerEndToEnd(t *testing.T) {
 
 func waitForHealthz(t *testing.T, url string, logs *bytes.Buffer) {
 	t.Helper()
+	cli := &http.Client{Timeout: 500 * time.Millisecond}
 	deadline := time.Now().Add(10 * time.Second)
 	for time.Now().Before(deadline) {
-		resp, err := http.Get(url)
+		resp, err := cli.Get(url)
 		if err == nil {
-			_ = resp.Body.Close()
+			if closeErr := resp.Body.Close(); closeErr != nil {
+				t.Errorf("close healthz body: %v", closeErr)
+			}
 			if resp.StatusCode == http.StatusOK {
 				return
 			}
 		}
-		time.Sleep(50 * time.Millisecond)
+		time.Sleep(5 * time.Millisecond)
 	}
 	t.Fatalf("phonemon-server did not become healthy at %s\nlogs:\n%s", url, logs.String())
 }
@@ -353,7 +364,11 @@ func startPairingOnServer(t *testing.T, backendBase string) string {
 	if err != nil {
 		t.Fatalf("POST /api/v1/pairing/start: %v", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close pairing/start body: %v", closeErr)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("POST /api/v1/pairing/start returned %d", resp.StatusCode)
 	}
@@ -401,7 +416,11 @@ func queryTimelineFromServer(t *testing.T, backendBase, deviceID string, startMs
 	if err != nil {
 		t.Fatalf("GET /api/v1/timeline: %v", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close pairing/start body: %v", closeErr)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/timeline returned %d", resp.StatusCode)
 	}
@@ -418,7 +437,11 @@ func queryTamperFromServer(t *testing.T, backendBase, deviceID string) []map[str
 	if err != nil {
 		t.Fatalf("GET /api/v1/tamper: %v", err)
 	}
-	defer func() { _ = resp.Body.Close() }()
+	defer func() {
+		if closeErr := resp.Body.Close(); closeErr != nil {
+			t.Errorf("close pairing/start body: %v", closeErr)
+		}
+	}()
 	if resp.StatusCode != http.StatusOK {
 		t.Fatalf("GET /api/v1/tamper returned %d", resp.StatusCode)
 	}

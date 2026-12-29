@@ -30,6 +30,7 @@
         android:theme="@style/Theme.Material3.DayNight"
         android:usesCleartextTraffic="false">
 
+        <!-- nosemgrep: java.android.security.exported_activity.exported_activity - Android 12+ requires android:exported="true" on MAIN/LAUNCHER activities. -->
         <activity
             android:name=".ui.MainActivity"
             android:exported="true"

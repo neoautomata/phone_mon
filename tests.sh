@@ -170,18 +170,38 @@ if [[ "$RUN_WINE" -eq 1 ]]; then
             wine "$exe" -test.v -test.count=1
         done
       )
+    elif [[ "$ONLY_SET" -eq 1 ]]; then
+      echo "Error: Install Wine 9+ to run --only-wine (found: $(wine --version 2>/dev/null || echo unknown))." >&2
+      exit 1
     else
       echo "Skipping Wine tests: Wine 9+ is required for Go 1.24+ bcryptprimitives.dll (found: $(wine --version 2>/dev/null || echo unknown))."
     fi
+  elif [[ "$ONLY_SET" -eq 1 ]]; then
+    echo "Error: Install wine to run --only-wine." >&2
+    exit 1
   else
     echo "Skipping Wine tests: wine not found."
   fi
 fi
 
 if [[ "$RUN_WEB" -eq 1 ]]; then
-  echo "=== 1b. TypeScript dashboard typecheck ==="
+  echo "=== 1b. TypeScript dashboard typecheck and generated JS freshness ==="
   if command -v tsc >/dev/null 2>&1; then
     tsc --noEmit -p "$ROOT_DIR/server/internal/web/tsconfig.json"
+    WEB_TSC_OUT="$(mktemp -d)"
+    (
+      trap 'rm -rf -- "$WEB_TSC_OUT"' EXIT
+      trap 'exit 130' INT
+      trap 'exit 143' TERM
+      trap 'exit 129' HUP
+      tsc -p "$ROOT_DIR/server/internal/web/tsconfig.json" --outDir "$WEB_TSC_OUT"
+      for js_file in app.js helpers.js qr.js; do
+        diff -u "$ROOT_DIR/server/internal/web/static/${js_file}" "$WEB_TSC_OUT/${js_file}"
+      done
+    )
+  elif [[ "$ONLY_SET" -eq 1 ]]; then
+    echo "Error: Install tsc to run --only-web." >&2
+    exit 1
   else
     echo "Skipping TypeScript check: tsc not found."
   fi
@@ -189,6 +209,9 @@ if [[ "$RUN_WEB" -eq 1 ]]; then
   echo "=== 1c. Web helper unit tests ==="
   if command -v node >/dev/null 2>&1; then
     node --test "$ROOT_DIR/server/internal/web/src/web.test.mjs"
+  elif [[ "$ONLY_SET" -eq 1 ]]; then
+    echo "Error: Install node to run --only-web." >&2
+    exit 1
   else
     echo "Skipping web helper tests: node not found."
   fi
@@ -211,6 +234,9 @@ if [[ "$RUN_ANDROID" -eq 1 ]]; then
         ANDROID_HOME="${ANDROID_HOME:-/opt/android-sdk}" \
         ./gradlew "${GRADLE_ARGS[@]}"
     )
+  elif [[ "$ONLY_SET" -eq 1 ]]; then
+    echo "Error: Executable android/gradlew does not exist for --only-android." >&2
+    exit 1
   else
     echo "Skipping Android tests: gradlew not found."
   fi

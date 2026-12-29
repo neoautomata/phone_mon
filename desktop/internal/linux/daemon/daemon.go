@@ -219,7 +219,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			}
 			switch req.Action {
 			case localui.ActionStatus:
-				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 				lastMs, lastOK := coord.LastSyncStatus(u.DeviceID)
 				return localui.ControlResponse{
 					Monitored: true,
@@ -250,7 +250,7 @@ func Run(ctx context.Context, cfgPath string) error {
 						},
 					}
 				}
-				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 				alerts := drainAlerts(u.DeviceID)
 				if err := coord.FlushAndRecord(c, u, "manual", h, alerts); err != nil {
 					return localui.ControlResponse{
@@ -338,10 +338,10 @@ func Run(ctx context.Context, cfgPath string) error {
 			var health runner.HealthStatus
 			if waitForHelpers {
 				health = runner.WaitForHealthy(evCtx, helperReadyWait, helperReadyPoll, func() runner.HealthStatus {
-					return evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+					return evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 				})
 			} else {
-				health = evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				health = evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 			}
 			alerts := drainAlerts(u.DeviceID)
 			if err := coord.FlushAndRecord(evCtx, u, source, health, alerts); err != nil && runCtx.Err() == nil {
@@ -436,7 +436,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				delete(idleByUID, uid)
 				delete(screenActiveByUID, uid)
 				screenActiveMu.Unlock()
-				health := evaluateHelperHealth(&helpersMu, helpers, uid, nowMs)
+				health := evaluateHelperHealth(&helpersMu, helpers, uid, clk.BootNowMs())
 				stopHelper(&helpersMu, helpers, uid)
 				go func(user config.MonitoredUser, h runner.HealthStatus) {
 					logoutCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
@@ -460,7 +460,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				if !isUserActive(u.AccountID) {
 					continue
 				}
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, nil); err != nil {
 					log.Printf("clock-jump flush %s failed: %v", u.DeviceID, err)
 					continue
@@ -483,7 +483,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			if !isUserActive(u.AccountID) {
 				continue
 			}
-			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 			if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
 				log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
 			}
@@ -499,7 +499,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				if !isUserActive(u.AccountID) {
 					continue
 				}
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 				if err := coord.HandleLifecycleTransition(sleepCtx, u, "sleep", health); err != nil && runCtx.Err() == nil {
 					log.Printf("sleep heartbeat %s failed: %v", u.DeviceID, err)
 				}
@@ -563,7 +563,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			if !due {
 				continue
 			}
-			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.WallNowMs())
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
 			alerts := drainAlerts(u.DeviceID)
 			if err := coord.FlushAndRecord(runCtx, u, "periodic", health, alerts); err != nil {
 				log.Printf("flush %s failed: %v", u.DeviceID, err)
@@ -653,7 +653,7 @@ func ensureHelperRunning(
 	mu.Lock()
 	if existing, ok := helpers[u.AccountID]; ok {
 		existing.mu.Lock()
-		stalled := existing.lastAliveMs > 0 && clk.WallNowMs()-existing.lastAliveMs > 30_000
+		stalled := existing.lastAliveMs > 0 && clk.BootNowMs()-existing.lastAliveMs > 30_000
 		existing.mu.Unlock()
 		if !stalled {
 			mu.Unlock()
@@ -742,7 +742,7 @@ func ensureHelperRunning(
 
 	hh := &helperHandle{
 		cmd:         cmd,
-		lastAliveMs: clk.WallNowMs(),
+		lastAliveMs: clk.BootNowMs(),
 		windowOK:    false,
 		mediaOK:     true,
 		cancel:      hCancel,
@@ -778,7 +778,7 @@ func ensureHelperRunning(
 			}
 			nowMs := clk.WallNowMs()
 			hh.mu.Lock()
-			hh.lastAliveMs = nowMs
+			hh.lastAliveMs = clk.BootNowMs()
 			switch ev.Type {
 			case "focus":
 				hh.windowOK = true
@@ -999,10 +999,16 @@ func checkAndApplyLinuxUpdate(
 	}
 	installDir := filepath.Dir(exePath)
 
+	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
+	defer cancel()
+
 	var auth updater.Auth
 	if len(cfg.MonitoredUsers) > 0 {
 		devID := cfg.MonitoredUsers[0].DeviceID
 		if signer := signers[devID]; signer != nil {
+			if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
+				return false, "", fmt.Errorf("ensure initial seal: %w", err)
+			}
 			auth = updater.Auth{
 				DeviceID: devID,
 				Signer:   signer,
@@ -1010,9 +1016,6 @@ func checkAndApplyLinuxUpdate(
 			}
 		}
 	}
-
-	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
-	defer cancel()
 
 	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {

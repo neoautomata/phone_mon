@@ -269,7 +269,19 @@ func handleDashboardDownloadClient(updatesDir string) http.HandlerFunc {
 }
 
 func streamFileDownload(w http.ResponseWriter, filePath, contentType, filename string, sizeBytes int64, extraHeaders map[string]string) {
-	f, err := os.Open(filePath)
+	linfo, err := os.Lstat(filePath)
+	if err != nil {
+		log.Printf("stat download file failed: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
+	if linfo.Mode()&os.ModeSymlink != 0 || !linfo.Mode().IsRegular() {
+		log.Printf("download file %q is not a regular file", filePath)
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
+
+	f, err := openNoFollowReadOnly(filePath)
 	if err != nil {
 		log.Printf("open download file failed: %v", err)
 		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
@@ -279,6 +291,23 @@ func streamFileDownload(w http.ResponseWriter, filePath, contentType, filename s
 		// Ignore close error on this read-only file handle because streaming already completed.
 		_ = f.Close()
 	}()
+
+	info, err := f.Stat()
+	if err != nil {
+		log.Printf("stat open download file failed: %v", err)
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
+	if !info.Mode().IsRegular() {
+		log.Printf("open download file %q is not a regular file", filePath)
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
+	if info.Size() != sizeBytes {
+		log.Printf("download file %q size changed from %d to %d", filePath, sizeBytes, info.Size())
+		writeJSONError(w, http.StatusInternalServerError, "server failed to open download file")
+		return
+	}
 
 	rc := http.NewResponseController(w)
 	if err := rc.SetWriteDeadline(time.Now().Add(2 * time.Minute)); err != nil && !errors.Is(err, http.ErrNotSupported) {
@@ -1236,6 +1265,8 @@ func handleReportConflict(
 		}
 		if err != nil {
 			log.Printf("phonemon: signed rejection write failed for device=%s type=%s: %v", deviceID, eventType, err)
+			writeJSONError(w, http.StatusInternalServerError, "server failed to record rejection")
+			return
 		}
 		writeJSONError(w, http.StatusConflict, clientMsg)
 		return
@@ -2074,6 +2105,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	// The handler cannot recover write errors after it sends the response headers.
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter -- writeJSON writes JSON-encoded bytes with application/json and nosniff.
 	_, _ = w.Write(data)
 }
 

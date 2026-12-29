@@ -90,7 +90,7 @@ func resolveFromManifest(dir, manifestPath string) (Release, error) {
 		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 
-	f, err := os.Open(manifestPath)
+	f, err := openNoFollowReadOnly(manifestPath)
 	if err != nil {
 		return Release{}, fmt.Errorf("open latest.json: %w", err)
 	}
@@ -105,6 +105,9 @@ func resolveFromManifest(dir, manifestPath string) (Release, error) {
 	}
 	if !fInfo.Mode().IsRegular() {
 		return Release{}, errors.New("latest.json must be a regular file")
+	}
+	if fInfo.Size() <= 0 || fInfo.Size() > maxManifestBytes {
+		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
@@ -261,7 +264,7 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 		return 0, "", fmt.Errorf("apk file size must be between 4 and %d bytes", maxAPKBytes)
 	}
 
-	f, err := os.Open(apkPath)
+	f, err := openNoFollowReadOnly(apkPath)
 	if err != nil {
 		return 0, "", fmt.Errorf("open apk file: %w", err)
 	}
@@ -269,6 +272,17 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 		// Ignore close error on this read-only file handle because the hash read already completed.
 		_ = f.Close()
 	}()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return 0, "", fmt.Errorf("stat open apk file: %w", err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return 0, "", errors.New("apk file must be a regular file")
+	}
+	if fInfo.Size() < 4 || fInfo.Size() > maxAPKBytes {
+		return 0, "", fmt.Errorf("apk file size must be between 4 and %d bytes", maxAPKBytes)
+	}
 
 	var magic [4]byte
 	if _, err := io.ReadFull(f, magic[:]); err != nil {
@@ -280,6 +294,7 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 	}
 
 	h := sha256.New()
+	// hash.Hash.Write never returns an error.
 	_, _ = h.Write(magic[:])
 	n, err := io.Copy(h, io.LimitReader(f, maxAPKBytes))
 	if err != nil {

@@ -1343,7 +1343,9 @@ interface Window {
 				: "dashboard";
 
 		const parsedTarget = parseDashboardSelection(params.target ?? "");
-		const target = parsedTarget ? serializeDashboardSelection(parsedTarget) : "";
+		const target = parsedTarget
+			? serializeDashboardSelection(parsedTarget)
+			: "";
 
 		let date = "";
 		const rawDate = (params.date ?? "").trim();

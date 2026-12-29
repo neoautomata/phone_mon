@@ -177,6 +177,7 @@ func RunTray(ctx context.Context, client Client) error {
 		app.launcher.Close()
 		for _, h := range app.icons {
 			if h != 0 {
+				// Ignore Win32 DestroyIcon return value during tray teardown.
 				_, _, _ = procDestroyIcon.Call(uintptr(h))
 			}
 		}
@@ -193,6 +194,7 @@ func RunTray(ctx context.Context, client Client) error {
 		activeWinTrayMu.Unlock()
 	}()
 
+	// Win32 GetModuleHandleW(0) returns the current process module handle.
 	hInst, _, _ := procGetModuleHandleW.Call(0)
 	className, err := windows.UTF16PtrFromString("PhoneMonTrayWindowClass")
 	if err != nil {
@@ -206,6 +208,7 @@ func RunTray(ctx context.Context, client Client) error {
 	if err != nil {
 		return err
 	}
+	// Win32 RegisterWindowMessageW returns 0 on failure. Zero safely disables Explorer restart re-registration.
 	tbMsg, _, _ := procRegisterWindowMessageW.Call(uintptr(unsafe.Pointer(tbMsgName)))
 	app.taskbarCreatedMsg = uint32(tbMsg)
 
@@ -215,6 +218,7 @@ func RunTray(ctx context.Context, client Client) error {
 		Instance:  windows.Handle(hInst),
 		ClassName: className,
 	}
+	// Ignore RegisterClassExW error when the class already exists. CreateWindowExW checks actual failure.
 	_, _, _ = procRegisterClassExW.Call(uintptr(unsafe.Pointer(&wc)))
 
 	hwnd, _, createErr := procCreateWindowExW.Call(
@@ -238,6 +242,7 @@ func RunTray(ctx context.Context, client Client) error {
 
 	go func() {
 		<-pollCtx.Done()
+		// Ignore PostMessageW error if the tray window already closed.
 		_, _, _ = procPostMessageW.Call(uintptr(app.hwnd), wmClose, 0, 0)
 	}()
 
@@ -263,6 +268,7 @@ func RunTray(ctx context.Context, client Client) error {
 					app.status = nil
 				}
 				app.mu.Unlock()
+				// Ignore PostMessageW error during best-effort tray icon refresh.
 				_, _, _ = procPostMessageW.Call(uintptr(app.hwnd), wmTrayRefresh, 0, 0)
 			}
 		}
@@ -270,11 +276,14 @@ func RunTray(ctx context.Context, client Client) error {
 
 	var m msg
 	for {
+		// Win32 GetMessageW returns <= 0 on WM_QUIT or error, exiting the message loop.
 		ret, _, _ := procGetMessageW.Call(uintptr(unsafe.Pointer(&m)), 0, 0, 0)
 		if int32(ret) <= 0 {
 			break
 		}
+		// Win32 TranslateMessage return value only reports whether translation occurred.
 		_, _, _ = procTranslateMessage.Call(uintptr(unsafe.Pointer(&m)))
+		// Win32 DispatchMessageW return value is the window procedure result and unused here.
 		_, _, _ = procDispatchMessageW.Call(uintptr(unsafe.Pointer(&m)))
 	}
 	return nil
@@ -301,6 +310,7 @@ func winTrayWndProc(hwnd windows.Handle, message uint32, wParam, lParam uintptr)
 			switch uint32(lParam) {
 			case wmLButtonUp, wmLButtonDbl:
 				go func() {
+					// Ignore browser open error on asynchronous tray click because tray runs without interactive stderr.
 					_ = app.launcher.Open(app.client)
 				}()
 			case wmRButtonUp, wmContextMenu:
@@ -312,13 +322,16 @@ func winTrayWndProc(hwnd windows.Handle, message uint32, wParam, lParam uintptr)
 		if app != nil {
 			app.deleteIcon()
 		}
+		// Ignore DestroyWindow return value while handling WM_CLOSE.
 		_, _, _ = procDestroyWindow.Call(uintptr(hwnd))
 		return 0
 	case wmDestroy:
+		// Win32 PostQuitMessage has no error return value.
 		_, _, _ = procPostQuitMessage.Call(0)
 		return 0
 	}
 
+	// Win32 DefWindowProcW returns the default message result directly in ret.
 	ret, _, _ := procDefWindowProcW.Call(uintptr(hwnd), uintptr(message), wParam, lParam)
 	return ret
 }
@@ -338,6 +351,7 @@ func (a *winTrayApp) addOrUpdateIcon(op uintptr) {
 	state := classifyTrayState(st)
 	icon := a.icons[state]
 	if icon == 0 {
+		// Win32 LoadIconW returns a standard fallback icon handle or 0.
 		h, _, _ := procLoadIconW.Call(0, idiApplication)
 		icon = windows.Handle(h)
 	}
@@ -349,6 +363,7 @@ func (a *winTrayApp) addOrUpdateIcon(op uintptr) {
 	nid.UCallbackMessage = wmTrayCallback
 	nid.HIcon = icon
 	copyUTF16Trunc(nid.SzTip[:], trayTooltipText(st))
+	// Ignore Shell_NotifyIconW error while Explorer restarts. TaskbarCreated adds the icon again.
 	_, _, _ = procShellNotifyIconW.Call(op, uintptr(unsafe.Pointer(&nid)))
 }
 
@@ -357,20 +372,24 @@ func (a *winTrayApp) deleteIcon() {
 	nid.CbSize = uint32(unsafe.Sizeof(nid))
 	nid.Hwnd = a.hwnd
 	nid.UID = 1
+	// Ignore Shell_NotifyIconW delete error during tray shutdown.
 	_, _, _ = procShellNotifyIconW.Call(nimDelete, uintptr(unsafe.Pointer(&nid)))
 }
 
 func (a *winTrayApp) showContextMenu() {
+	// Win32 CreatePopupMenu returns 0 on failure, checked immediately below.
 	hMenu, _, _ := procCreatePopupMenu.Call()
 	if hMenu == 0 {
 		return
 	}
 	defer func() {
+		// Ignore DestroyMenu return value during context menu teardown.
 		_, _, _ = procDestroyMenu.Call(hMenu)
 	}()
 
 	st := a.currentStatus()
 	appendMenuString(hMenu, mfString|mfDisabled|mfGrayed, 0, trayStatusHeader(st))
+	// Ignore AppendMenuW error for the decorative menu separator.
 	_, _, _ = procAppendMenuW.Call(hMenu, mfSeparator, 0, 0)
 	appendMenuString(hMenu, mfString, menuCmdOpenUI, "Open Activity && Status")
 	appendMenuString(hMenu, mfString, menuCmdSyncNow, "Sync Now")
@@ -381,8 +400,11 @@ func (a *winTrayApp) showContextMenu() {
 	appendMenuString(hMenu, updateFlags, menuCmdCheckUpdate, "Check for Updates")
 
 	var pt point
+	// Ignore GetCursorPos error. Zero coordinates still let TrackPopupMenu open safely.
 	_, _, _ = procGetCursorPos.Call(uintptr(unsafe.Pointer(&pt)))
+	// Ignore SetForegroundWindow return value. Win32 needs this call for menu dismissal.
 	_, _, _ = procSetForegroundWindow.Call(uintptr(a.hwnd))
+	// Win32 TrackPopupMenu with TPM_RETURNCMD returns the selected menu command ID or 0.
 	cmd, _, _ := procTrackPopupMenu.Call(
 		hMenu,
 		tpmRightButton|tpmReturnCmd|tpmNoNotify,
@@ -392,17 +414,20 @@ func (a *winTrayApp) showContextMenu() {
 		uintptr(a.hwnd),
 		0,
 	)
+	// Ignore PostMessageW(WM_NULL) error. This message forces Win32 menu task switch cleanup.
 	_, _, _ = procPostMessageW.Call(uintptr(a.hwnd), wmNull, 0, 0)
 
 	switch cmd {
 	case menuCmdOpenUI:
 		go func() {
+			// Ignore browser open error on asynchronous menu click because tray runs without interactive stderr.
 			_ = a.launcher.Open(a.client)
 		}()
 	case menuCmdSyncNow:
 		go func() {
 			reqCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
+			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = a.client.Do(reqCtx, ControlRequest{Action: ActionSyncNow})
 			a.refreshStatusAsync()
 		}()
@@ -410,6 +435,7 @@ func (a *winTrayApp) showContextMenu() {
 		go func() {
 			reqCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
+			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = a.client.Do(reqCtx, ControlRequest{Action: ActionTriggerUpdate})
 			a.refreshStatusAsync()
 		}()
@@ -425,6 +451,7 @@ func (a *winTrayApp) refreshStatusAsync() {
 		a.status = resp.Status
 	}
 	a.mu.Unlock()
+	// Ignore PostMessageW error during best-effort tray icon refresh.
 	_, _, _ = procPostMessageW.Call(uintptr(a.hwnd), wmTrayRefresh, 0, 0)
 }
 
@@ -433,6 +460,7 @@ func appendMenuString(hMenu uintptr, flags uintptr, id uintptr, label string) {
 	if err != nil {
 		return
 	}
+	// Ignore AppendMenuW error for best-effort tray context menu items.
 	_, _, _ = procAppendMenuW.Call(hMenu, flags, id, uintptr(unsafe.Pointer(ptr)))
 }
 
@@ -454,18 +482,22 @@ func copyUTF16Trunc(dst []uint16, s string) {
 func createCircleHIcon(r, g, b byte) windows.Handle {
 	pixels := buildCircleIconRGBA(r, g, b, false)
 	mask := make([]byte, 16*2) // 16 rows x 16 bits (all 0 = opaque where alpha applies)
+	// Win32 CreateBitmap returns 0 on failure, checked immediately below.
 	hColor, _, _ := procCreateBitmap.Call(16, 16, 1, 32, uintptr(unsafe.Pointer(&pixels[0])))
 	if hColor == 0 {
 		return 0
 	}
 	defer func() {
+		// Ignore DeleteObject return value during bitmap cleanup.
 		_, _, _ = procDeleteObject.Call(hColor)
 	}()
+	// Win32 CreateBitmap returns 0 on failure, checked immediately below.
 	hMask, _, _ := procCreateBitmap.Call(16, 16, 1, 1, uintptr(unsafe.Pointer(&mask[0])))
 	if hMask == 0 {
 		return 0
 	}
 	defer func() {
+		// Ignore DeleteObject return value during bitmap cleanup.
 		_, _, _ = procDeleteObject.Call(hMask)
 	}()
 	ii := iconInfo{
@@ -473,6 +505,7 @@ func createCircleHIcon(r, g, b byte) windows.Handle {
 		HbmMask:  windows.Handle(hMask),
 		HbmColor: windows.Handle(hColor),
 	}
+	// Win32 CreateIconIndirect returns 0 on failure. Callers fall back to idiApplication when it returns 0.
 	hIcon, _, _ := procCreateIconIndirect.Call(uintptr(unsafe.Pointer(&ii)))
 	return windows.Handle(hIcon)
 }

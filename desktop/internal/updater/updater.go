@@ -96,7 +96,7 @@ func ParseManifest(raw []byte, expectedTarget string) (Manifest, error) {
 	if m.Version == "" {
 		return Manifest{}, errors.New("update manifest version is empty")
 	}
-	if expectedTarget != "" && m.Target != "" && m.Target != expectedTarget {
+	if expectedTarget != "" && m.Target != expectedTarget {
 		return Manifest{}, fmt.Errorf("update manifest target %q does not match %q", m.Target, expectedTarget)
 	}
 	if len(m.Artifacts) == 0 {
@@ -172,6 +172,7 @@ func Apply(
 	auth Auth,
 	renameSwap bool,
 ) error {
+	installDir = filepath.Clean(installDir)
 	info, err := os.Lstat(installDir)
 	if err != nil {
 		return fmt.Errorf("stat install dir %s: %w", installDir, err)

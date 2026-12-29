@@ -47,14 +47,14 @@ Place `phonemon-server` behind a reverse proxy (such as Caddy or Nginx) that enf
 
 The server enforces ten core protections:
 
-- **Trusted proxy peer and HTTPS origin check**: `-trusted-proxies` (`PHONEMON_TRUSTED_PROXIES`) defaults to empty (disabled). `phonemon-server` refuses to start (exit code `2`) on non-loopback `-listen` addresses when `-require-cert-header=true` and `-trusted-proxies` is empty. When set to comma-separated IPs or CIDRs, the server rejects unlisted peer IPs with `403`. It also requires an `https` `Origin` or `Referer` on mutating `/api/v1/*` requests when `X-Forwarded-Proto: https` is present.
+- **Trusted proxy peer and HTTPS origin check**: `-trusted-proxies` (`PHONEMON_TRUSTED_PROXIES`) defaults to empty (disabled). `phonemon-server` refuses to start (exit code `2`) on non-loopback `-listen` addresses when `-require-cert-header=true` and `-trusted-proxies` is empty. It also rejects IPv4-mapped IPv6 CIDR prefixes shorter than `/96` with exit code `2`. When set to comma-separated IPs or CIDRs, the server rejects unlisted peer IPs with `403`. It also requires an `https` `Origin` or `Referer` on mutating `/api/v1/*` requests when `X-Forwarded-Proto: https` is present.
 - **Fail-closed certificate header check**: `-require-cert-header` defaults to `true`. The server rejects ingest requests that omit the certificate header (`401`) or send duplicate headers (`400`).
 - **Fail-closed device signature check**: `-require-device-sig` defaults to `true`. `/ingest/v1/report`, `/ingest/v1/app/*`, and `/ingest/v1/client/*` fail closed with `401` on all unsigned requests.
 - **Client certificate CN normalization**: `NormalizeClientCertCN` extracts `CN=` from bare CN strings, OpenSSL slash-delimited DNs (`/CN=pm.example.com`), and RFC 2253 comma-delimited DNs (`CN=pm.example.com,O=Org`). It also unescapes RFC 2253 backslash sequences.
 - **Device ownership binding**: SQLite binds each `device_id` to its first `client_cert_cn`. Ingest requests (`ping`, `pair`, and `report`) for an existing `device_id` with a different `client_cert_cn` fail with HTTP `403`.
 - **Time and history bounds**: `POST /ingest/v1/report` rejects `sent_at_ms` drift beyond 5 minutes (`409`) and future timestamps beyond 5 minutes (`409`). It rejects batches containing sessions with `end_ms` or heartbeats before `last_reported_point_ms` (`409` and `report_backdated_data`). It logs `report_backdated_start` when a session starts more than 2 hours before `last_reported_point_ms`. It persists `integrity_alerts` atomically with accepted batches and on authenticated `409` rejections. Authenticated `409` rejections (clock drift, future data, and backdated data) also advance `last_seq` atomically so rejected requests cannot replay. `GET /ingest/v1/ping` requires signatures from paired devices (`401` and `ping_unsigned` if unsigned) and allows unsigned pre-pairing checks from unpaired devices. It logs `ping_clock_drift` when `phone_time_ms` differs from server time by more than 5 minutes.
 - **Same-origin dashboard protection**: `POST`, `DELETE`, `PUT`, and `PATCH` requests to `/api/v1/*` check `Sec-Fetch-Site` (`same-origin` or `none`) and compare `Origin` against `Host` (`403` on mismatch). They also require an `https` `Origin` (or `Referer` when `Sec-Fetch-Site` and `Origin` are absent) over TLS or when `X-Forwarded-Proto: https` arrives from a trusted proxy.
-- **JSON media type check**: `POST /ingest/v1/pair`, `/api/v1/devices/rename`, `/api/v1/profiles`, `/api/v1/devices/profile`, and non-empty `/api/v1/pairing/start` and `/api/v1/unlock/start` requests require `Content-Type: application/json` (`415` otherwise).
+- **JSON media type check**: `POST /ingest/v1/pair`, `/api/v1/devices/rename`, `/api/v1/profiles`, `/api/v1/devices/profile`, `/api/v1/devices/checkin-mode`, and `/api/v1/devices/report-interval` require `Content-Type: application/json` (`415` otherwise). Non-empty `POST /api/v1/pairing/start` and `/api/v1/unlock/start` requests also require `Content-Type: application/json`.
 - **Browser and cache headers**: All responses set `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: no-referrer`, and `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'`. All JSON responses set `Cache-Control: no-store`.
 - **Database file permissions**: `phonemon-server` sets mode `0600` on file-backed SQLite databases and their `-wal` and `-shm` sidecar files. It rejects symlinks on those paths and enables WAL mode and foreign keys.
 
@@ -104,7 +104,7 @@ PhoneMon follows seven key architectural decisions:
 - **QR provisioning with manual fallback**: The pairing QR encodes the ingest URL (default `https://<host>/ingest/v1`), device ID, name, interval, and Wi-Fi-only flag. Manual entry stays available for recovery.
 - **Separate local Activity view**: The phone shows a simple 7-day, 15-minute Activity view separated from Settings by a bottom bar. It omits tamper events, check-in markers, and media titles or artists.
 - **Per-device profile integrity and staleness awareness**: Multi-device profiles evaluate missed check-ins, heartbeat coverage, and health-bar freshness independently per device so the worst severity wins. Timeline queries anchor on each device's latest prior check-in before the window start to detect window-start and full-window silence. Empty future timeline periods show a future-period note, while future blocks with tamper events or clock-skew data still render those details. The last-report badge turns yellow after 1 missed check-in (5-minute leeway) and red after 4. When it turns red, OK permission badges turn yellow to signal stale status. The device version badge turns yellow in the health bar and **Settings** when a device runs a version behind the server.
-- **Dashboard preferences and zero-Node builds**: The dashboard provides `<` and `>` day navigation and saves preferences in `localStorage`. Saved preferences include the selected device or profile, block size, 1-day or 7-day range, and auto-refresh (`Never` or `5m` to `8h`). It also saves the pairing interval, Wi-Fi-only toggle, and custom pairing ingest URL when different from the default. The dashboard never saves the selected date. Strict TypeScript sources in `server/internal/web/src/` compile to embedded `server/internal/web/static/{helpers,qr,app}.js` via `tsc`, so Go builds need no Node.js runtime.
+- **Dashboard preferences and zero-Node builds**: The dashboard provides `<` and `>` day navigation and saves preferences in `localStorage`. Saved preferences include the selected device or profile, block size, 1-day or 7-day range, and auto-refresh (`Never` or `5m` to `8h`). It also saves the pairing interval, Wi-Fi-only toggle, and custom pairing ingest URL when different from the default. The dashboard saves `date=YYYY-MM-DD`, target (`device`, `profile`, or `devices`), view, range, block size, and layout in the URL query string. This keeps state across reloads and browser navigation without storing the selected date in `localStorage`. Strict TypeScript sources in `server/internal/web/src/` compile to embedded `server/internal/web/static/{helpers,qr,app}.js` via `tsc`, so Go builds need no Node.js runtime.
 
 ## HTTP routes
 
@@ -134,7 +134,7 @@ With the default `-ingest-prefix /ingest/v1`, `phonemon-server` serves twenty-fo
 | `POST /api/v1/unlock/start`                          | Private LAN            | Checks same-origin (`403`) and `Content-Type: application/json` (`415`) on non-empty bodies. Generates a 3-minute single-use signed settings-unlock QR code (`200`, `400`, `413`).                                                                                                                                                                                                                                                 |
 | `GET /api/v1/tamper`                                 | Private LAN            | Lists recent rejected signature, replay, clock-drift, integrity-alert, and unauthorized access alerts (`200`, `400`). Supports optional `limit` (1 to 500, default `50`), `device_id`, and `event_type` query parameters.                                                                                                                                                                                                          |
 | `GET / POST / DELETE /api/v1/profiles`               | Private LAN            | Lists, saves (`403`, `415`), or deletes (`403`, `404`) child profiles (`200`, `400`, `413`). Deleting unassigns devices and keeps telemetry.                                                                                                                                                                                                                                                                                       |
-| `GET /api/v1/timeline`                               | Private LAN            | Queries `device_id` or `profile_id`, `start_ms`, `end_ms` (\<= 31 days), and optional `bucket_minutes` (1 to 1440, default `5`) (`200`, `400`, `404`).                                                                                                                                                                                                                                                                             |
+| `GET /api/v1/timeline`                               | Private LAN            | Queries repeated `device_id` parameters (up to 64) or `profile_id`, `start_ms`, and `end_ms` (\<= 31 days) (`200`, `400`, `404`). Supports optional `bucket_minutes` (1 to 1440, default `5`).                                                                                                                                                                                                                                     |
 | `GET /`                                              | Private LAN            | Serves the embedded static web dashboard with `<` / `>` day navigation, `localStorage` preferences, and configurable auto-refresh (`Never` or 5m to 8h, default 15m). Includes timeline alerts, device management, pairing, and unlock QR views.                                                                                                                                                                                   |
 
 ## Build and install the server
@@ -182,19 +182,19 @@ To install the server binary locally for development or manual testing:
 CLI flags override environment variables.
 `phonemon-server` exits with code `2` on invalid flags, positional arguments, invalid `-trusted-proxies` entries, non-loopback `-listen` with `-require-cert-header=true` and empty `-trusted-proxies`, or non-boolean `PHONEMON_REQUIRE_CERT_HEADER` or `PHONEMON_REQUIRE_DEVICE_SIG` values.
 
-| Flag or tool           | Environment variable           | Default            | Purpose                                                                                                                                           |
-| ---------------------- | ------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `-listen`              | `PHONEMON_LISTEN`              | `127.0.0.1:8080`   | TCP listen address for HTTP requests.                                                                                                             |
-| `-db`                  | `PHONEMON_DB`                  | `./phonemon.db`    | Path to the SQLite database file.                                                                                                                 |
-| `-ingest-prefix`       | `PHONEMON_INGEST_PREFIX`       | `/ingest/v1`       | URL prefix for `/ping`, `/pair`, and `/report`.                                                                                                   |
-| `-cert-header`         | `PHONEMON_CERT_HEADER`         | `X-Client-Cert-CN` | Header carrying the client certificate CN or DN.                                                                                                  |
-| `-require-cert-header` | `PHONEMON_REQUIRE_CERT_HEADER` | `true`             | Reject ingest requests missing the cert header (fail closed).                                                                                     |
-| `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject unsigned `/report`, `/app/*`, and `/client/*` requests with `401` (fail closed).                                                           |
-| `-trusted-proxies`     | `PHONEMON_TRUSTED_PROXIES`     | Empty (opt-in)     | Comma-separated proxy IPs or CIDRs. Rejects unlisted peer IPs (`403`) and enforces `https` `Origin` or `Referer` with `X-Forwarded-Proto: https`. |
-| `-apk-dir`             | `PHONEMON_APK_DIR`             | Empty (disabled)   | Optional directory holding Android `.apk` releases (and optional `latest.json`) for in-app updates.                                               |
-| `-updates-dir`         | `PHONEMON_UPDATES_DIR`         | Empty (disabled)   | Optional root directory holding per-platform updates (`android/`, `linux-amd64/`, `linux-arm64/`, `windows-amd64/`, `windows-arm64/`).            |
-| `-version`             | —                              | `false`            | Print the server build version and exit.                                                                                                          |
-| `install.sh`           | `PHONEMON_INSTALL_DIR`         | `$HOME/.local/bin` | Target directory for the `phonemon-server` binary.                                                                                                |
+| Flag or tool           | Environment variable           | Default            | Purpose                                                                                                                                                                                                 |
+| ---------------------- | ------------------------------ | ------------------ | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `-listen`              | `PHONEMON_LISTEN`              | `127.0.0.1:8080`   | TCP listen address for HTTP requests.                                                                                                                                                                   |
+| `-db`                  | `PHONEMON_DB`                  | `./phonemon.db`    | Path to the SQLite database file.                                                                                                                                                                       |
+| `-ingest-prefix`       | `PHONEMON_INGEST_PREFIX`       | `/ingest/v1`       | URL prefix for `/ping`, `/pair`, and `/report`.                                                                                                                                                         |
+| `-cert-header`         | `PHONEMON_CERT_HEADER`         | `X-Client-Cert-CN` | Header carrying the client certificate CN or DN.                                                                                                                                                        |
+| `-require-cert-header` | `PHONEMON_REQUIRE_CERT_HEADER` | `true`             | Reject ingest requests missing the cert header (fail closed).                                                                                                                                           |
+| `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject unsigned `/report`, `/app/*`, and `/client/*` requests with `401` (fail closed).                                                                                                                 |
+| `-trusted-proxies`     | `PHONEMON_TRUSTED_PROXIES`     | Empty (opt-in)     | Comma-separated proxy IPs or CIDRs. Rejects IPv4-mapped IPv6 prefixes shorter than `/96`. Rejects unlisted peer IPs (`403`) and enforces `https` `Origin` or `Referer` with `X-Forwarded-Proto: https`. |
+| `-apk-dir`             | `PHONEMON_APK_DIR`             | Empty (disabled)   | Optional directory holding Android `.apk` releases (and optional `latest.json`) for in-app updates.                                                                                                     |
+| `-updates-dir`         | `PHONEMON_UPDATES_DIR`         | Empty (disabled)   | Optional root directory holding per-platform updates (`android/`, `linux-amd64/`, `linux-arm64/`, `windows-amd64/`, `windows-arm64/`).                                                                  |
+| `-version`             | —                              | `false`            | Print the server build version and exit.                                                                                                                                                                |
+| `install.sh`           | `PHONEMON_INSTALL_DIR`         | `$HOME/.local/bin` | Target directory for the `phonemon-server` binary.                                                                                                                                                      |
 
 ## Build versions
 
@@ -480,6 +480,15 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 - Linux (`CLOCK_BOOTTIME` + `timerfd` `TFD_TIMER_CANCEL_ON_SET`) and Windows (`NtQuerySystemInformation` for kernel-fixed `BootID`, `GetTickCount64`, and Security Event ID `4616`) detect runtime clock edits. Both platforms also detect backward BIOS clock edits across reboots and NTP steps adjusting BIOS clock drift.
 - The server records exact drift seconds on `sig_clock_skew` and `ping_clock_drift` audit events whenever local time falls outside the allowed 5-minute range.
 
+### Local UI and system tray
+
+Monitored desktop users can view local status and 7-day activity without elevated privileges:
+
+- **Linux commands**: Run `phonemonctl ui` to open the local web UI or `phonemonctl tray` to run the StatusNotifierItem system tray icon. `phonemonctl install-bridges` (and `install-linux.sh`) installs `/etc/xdg/autostart/phonemon-tray.desktop` so desktop sessions start `phonemonctl tray` automatically.
+- **Windows commands**: Run `phonemon-winservice.exe ui` to open the local web UI or `phonemon-winservice.exe tray` to run the system tray icon. `PhoneMonService` also starts `phonemon-winservice.exe tray` inside active sessions of monitored Windows accounts.
+- **Loopback security**: The local UI server binds only to `127.0.0.1:0` and exits after 10 minutes of idle time. Opening the UI generates a single-use query nonce (`?t=<nonce>`). The server exchanges that nonce for an `HttpOnly` and `SameSite=Strict` `phonemon_ui` cookie before redirecting to `/`. Local API requests also require the `X-PhoneMon-UI: 1` header.
+- **Omitted internals**: The local UI shows health state, last sync time, report interval, version, and 7-day activity. It also provides rate-limited **Sync Now** and **Check for Updates** actions. It omits tamper-oracle internals such as database seal state, integrity alerts, sequence numbers, pending or held row counts, and raw server rejection messages.
+
 ### Install on Linux (Debian testing / GNOME / KDE / X11 / wlroots)
 
 Runtime prerequisites: `systemd`, `pipewire-bin` (`pw-dump`), and `dconf-cli` (on GNOME).
@@ -539,17 +548,18 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
    sudo systemctl status phonemon-agentd.service
    ```
 
-1. Check local 7-day read-only activity as the monitored user (excludes media titles and tamper events):
+1. Check local 7-day read-only activity or open the local UI as the monitored user (excludes media titles and tamper events):
 
    ```bash
    phonemonctl status
+   phonemonctl ui
    ```
 
 1. To uninstall on Linux:
 
    ```bash
    sudo systemctl disable --now phonemon-agentd.service
-   sudo rm -f /etc/systemd/system/phonemon-agentd.service /usr/local/bin/phonemon-agentd /usr/local/bin/phonemonctl
+   sudo rm -f /etc/systemd/system/phonemon-agentd.service /usr/local/bin/phonemon-agentd /usr/local/bin/phonemonctl /etc/xdg/autostart/phonemon-tray.desktop
    sudo rm -rf /usr/share/gnome-shell/extensions/phonemon@neoautomata.local /usr/share/kwin/scripts/phonemon /etc/xdg/kwinrc.d/phonemon.conf /etc/dconf/db/local.d/00-phonemon /etc/dconf/db/local.d/locks/00-phonemon
    sudo dconf update
    sudo systemctl daemon-reload
@@ -566,7 +576,7 @@ Build prerequisites (when building from source): Go 1.26 or newer.
 
 1. Open an elevated Administrator PowerShell prompt and install `PhoneMonService` using one of two options:
 
-   - **Option A: Pre-compiled bundle (recommended, no Go, Rust, or source repository needed)**:
+   - **Option A: Pre-compiled bundle (recommended, no Go or source repository needed)**:
 
      1. Download `phonemon-windows-<arch>-<version>.zip` for your CPU architecture (`windows-amd64` or `windows-arm64`) from the dashboard (**Settings** > **Client Downloads**).
 

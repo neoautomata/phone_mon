@@ -124,8 +124,8 @@ type sessionSupervisor struct {
 
 	mu               sync.Mutex
 	helpers          map[uint32]*managedHelper
-	lastEventMs      map[string]int64    // accountID -> last ui-helper event timestamp
-	lastMediaEventMs map[string]int64    // accountID -> last media-helper event timestamp
+	lastEventMs      map[string]int64    // accountID -> last ui-helper monotonic boot timestamp
+	lastMediaEventMs map[string]int64    // accountID -> last media-helper monotonic boot timestamp
 	activeMediaPkg   map[string]string   // accountID -> currently playing media package
 	lockedSessions   map[string]bool     // accountID -> whether session is locked
 	alerts           map[string][]string // deviceID -> pending integrity/bypass alerts
@@ -503,7 +503,7 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 		}
 		nowMs := s.clk.WallNowMs()
 		s.mu.Lock()
-		s.lastEventMs[accountID] = nowMs
+		s.lastEventMs[accountID] = s.clk.BootNowMs()
 		locked := s.lockedSessions[accountID]
 		s.mu.Unlock()
 		if locked {
@@ -749,7 +749,7 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		}
 		nowMs := s.clk.WallNowMs()
 		s.mu.Lock()
-		s.lastMediaEventMs[accountID] = nowMs
+		s.lastMediaEventMs[accountID] = s.clk.BootNowMs()
 		locked := s.lockedSessions[accountID]
 		prevPkg := s.activeMediaPkg[accountID]
 		s.mu.Unlock()
@@ -873,21 +873,28 @@ func (s *sessionSupervisor) runTrayOnce(ctx context.Context, sessionID uint32, a
 	job, jobErr := createKillOnCloseJob()
 	if jobErr == nil {
 		if assignErr := windows.AssignProcessToJobObject(job, pi.Process); assignErr != nil {
+			// Ignore close error on unused job handle.
 			_ = windows.CloseHandle(job)
 			job = 0
 		}
 	}
 
 	if _, resumeErr := windows.ResumeThread(pi.Thread); resumeErr != nil {
+		// Ignore thread handle close error after resume fails.
 		_ = windows.CloseHandle(pi.Thread)
 		if job != 0 {
+			// Ignore job termination error during tray startup rollback.
 			_ = windows.TerminateJobObject(job, 1)
+			// Ignore job handle close error during tray startup rollback.
 			_ = windows.CloseHandle(job)
 		}
+		// Ignore process termination error during tray startup rollback.
 		_ = windows.TerminateProcess(pi.Process, 1)
+		// Ignore process handle close error during tray startup rollback.
 		_ = windows.CloseHandle(pi.Process)
 		return fmt.Errorf("resume tray thread session %d: %w", sessionID, resumeErr)
 	}
+	// Close the initial thread handle because the supervisor only tracks the process handle.
 	_ = windows.CloseHandle(pi.Thread)
 
 	doneCh := make(chan struct{})
@@ -897,19 +904,24 @@ func (s *sessionSupervisor) runTrayOnce(ctx context.Context, sessionID uint32, a
 		select {
 		case <-ctx.Done():
 			if job != 0 {
+				// Ignore termination error if the tray job already exited.
 				_ = windows.TerminateJobObject(job, 0)
 			}
+			// Ignore termination error if the tray process already exited.
 			_ = windows.TerminateProcess(pi.Process, 0)
 		case <-doneCh:
 		}
 	}()
 
+	// Wait until the tray process exits. The supervisor loop restarts it if ctx stays active.
 	_, _ = windows.WaitForSingleObject(pi.Process, windows.INFINITE)
 	close(doneCh)
 	<-cancelDone
 	if job != 0 {
+		// Closing the job handle terminates any remaining tray child processes.
 		_ = windows.CloseHandle(job)
 	}
+	// Ignore process handle close error during tray teardown.
 	_ = windows.CloseHandle(pi.Process)
 	return nil
 }

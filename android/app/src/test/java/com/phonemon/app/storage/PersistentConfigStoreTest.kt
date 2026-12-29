@@ -41,7 +41,8 @@ class PersistentConfigStoreTest {
                 ),
                 clockBaselineWallMs = 1_700_000_123_000L,
                 clockBaselineElapsedMs = 456_789L,
-                clockBaselineBootCount = 5
+                clockBaselineBootCount = 5,
+                unlockClockHighWaterMs = 1_700_000_999_000L
             )
             store.save(expected)
             val loaded = store.load()
@@ -88,7 +89,8 @@ class PersistentConfigStoreTest {
               "last_seq": -10,
               "db_integrity_seq": -3,
               "clock_baseline_wall_ms": -50,
-              "clock_baseline_elapsed_ms": -20
+              "clock_baseline_elapsed_ms": -20,
+              "unlock_clock_high_water_ms": -99
             }
         """.trimIndent()
         val parsed = PersistentConfigStore.parseSnapshot(raw)
@@ -105,6 +107,7 @@ class PersistentConfigStoreTest {
         assertEquals(0L, parsed.clockBaselineWallMs)
         assertEquals(0L, parsed.clockBaselineElapsedMs)
         assertEquals(-1, parsed.clockBaselineBootCount)
+        assertEquals(0L, parsed.unlockClockHighWaterMs)
 
         val highInterval = PersistentConfigStore.parseSnapshot("""{"report_interval_minutes": 99999}""")
         assertNotNull(highInterval)

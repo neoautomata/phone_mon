@@ -290,6 +290,9 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 	}
 
 	// 1. Send a live signed ping to check reachability and detect BIOS/RTC clock drift.
+	if err := c.store.EnsureInitialSeal(ctx, user.DeviceID, signer); err != nil {
+		return err
+	}
 	pingSeq, err := c.store.NextSeq(ctx, user.DeviceID)
 	if err != nil {
 		return err
@@ -319,17 +322,21 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 	}
 
 	// 2. Retry any held rows first (before new rows advance the server's last_reported_point_ms).
+	const maxSyncChunksPerCall = 50
 	var (
 		heldRemains      bool
 		heldRemainingIDs []int64
 		heldRejectStatus int
 		heldErr          error
 	)
-	heldBatch, heldMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
-	if err != nil {
-		return err
-	}
-	if heldBatch.HasTelemetry() {
+	for chunk := 0; chunk < maxSyncChunksPerCall; chunk++ {
+		heldBatch, heldMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, true, signer)
+		if err != nil {
+			return err
+		}
+		if !heldBatch.HasTelemetry() {
+			break
+		}
 		heldRes, uploadErr := c.uploadPendingBatch(ctx, user, heldBatch, heldMaxID, "held", signer)
 		if uploadErr == nil {
 			if heldRes.ReportIntervalMinutes > 0 {
@@ -338,102 +345,132 @@ func (c *Coordinator) syncUserLocked(ctx context.Context, user config.MonitoredU
 			if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, heldBatch.AllRowIDs, signer); ackErr != nil {
 				return ackErr
 			}
-		} else {
-			kind, statusCode := classifyReportError(uploadErr)
-			switch kind {
-			case rejectionTransient:
-				return uploadErr
-			case rejectionBackdated, rejectionFuture, rejectionOther409:
-				rescued, rescueErr := c.rescueTimestampConflict(
-					ctx, user, heldBatch, true, kind, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
-				)
-				if rescueErr != nil && !rescued {
-					// Keep going to try fresh rows so current telemetry is not blocked by permanently bad held rows.
-					heldErr = rescueErr
-				}
-			case rejectionHoldable:
-				remIDs, rescueErr := c.rescueBatchByCategory(ctx, user, heldBatch, signer)
-				if rescueErr != nil {
-					return rescueErr
-				}
-				if len(remIDs) > 0 {
-					heldRemains = true
-					heldRemainingIDs = remIDs
-					heldRejectStatus = statusCode
-					heldErr = uploadErr
-				}
+			if !heldBatch.HasMore {
+				break
+			}
+			continue
+		}
+		kind, statusCode := classifyReportError(uploadErr)
+		switch kind {
+		case rejectionTransient:
+			return uploadErr
+		case rejectionBackdated, rejectionFuture, rejectionOther409:
+			handled, _, rescueErr := c.rescueTimestampConflict(
+				ctx, user, heldBatch, true, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
+			)
+			if rescueErr != nil && !handled {
+				// Continue to fresh rows so permanently invalid held rows do not block current telemetry.
+				heldErr = rescueErr
+			}
+			if handled && heldBatch.HasMore {
+				continue
+			}
+		case rejectionHoldable:
+			remIDs, rescueErr := c.rescueBatchByCategory(ctx, user, heldBatch, signer)
+			if rescueErr != nil {
+				return rescueErr
+			}
+			if len(remIDs) > 0 {
+				heldRemains = true
+				heldRemainingIDs = remIDs
+				heldRejectStatus = statusCode
+				heldErr = uploadErr
 			}
 		}
+		break
 	}
 
-	// 3. Load fresh (non-held) rows and upload as one signed batch.
-	freshBatch, freshMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, false, signer)
-	if err != nil {
-		return err
-	}
-	if freshMaxID == 0 && !freshBatch.SealViolated {
-		if heldRemains {
-			return heldErr
-		}
-		return nil
-	}
-
-	freshRes, uploadErr := c.uploadPendingBatch(ctx, user, freshBatch, freshMaxID, "fresh", signer)
-	if uploadErr == nil {
-		if freshRes.ReportIntervalMinutes > 0 {
-			c.applyServerReportInterval(ctx, user.DeviceID, freshRes.ReportIntervalMinutes)
-		}
-		if err := c.ackRowIDsBestEffort(ctx, user.DeviceID, freshBatch.AllRowIDs, signer); err != nil {
+	// 3. Drain fresh (non-held) rows in bounded chunks so large offline queues stay under the server limit.
+	for chunk := 0; chunk < maxSyncChunksPerCall; chunk++ {
+		freshBatch, freshMaxID, err := c.store.LoadPendingByHeld(ctx, user.DeviceID, false, signer)
+		if err != nil {
 			return err
 		}
-		// Fresh rows succeeded, so the server's high-water mark has advanced past any remaining held rows.
-		if heldRemains && len(heldRemainingIDs) > 0 {
-			c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
-		}
-		return nil
-	}
-
-	kind, statusCode := classifyReportError(uploadErr)
-	switch kind {
-	case rejectionTransient:
-		return uploadErr
-	case rejectionBackdated, rejectionFuture, rejectionOther409:
-		rescued, rescueErr := c.rescueTimestampConflict(
-			ctx, user, freshBatch, false, kind, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
-		)
-		if rescued {
-			if heldRemains && len(heldRemainingIDs) > 0 {
-				c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
+		if freshMaxID == 0 && !freshBatch.SealViolated {
+			if chunk == 0 && heldRemains {
+				return heldErr
 			}
 			return nil
 		}
-		if rescueErr != nil {
-			return rescueErr
-		}
-		return uploadErr
-	case rejectionHoldable:
-		// New rows were also rejected: hold them instead of dropping existing held rows.
-		teleIDs := telemetryRowIDs(freshBatch)
-		if len(teleIDs) > 0 {
-			nowWall := c.sysClock.WallNowMs()
-			holdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-			pruned, holdErr := c.store.MarkRowsHeld(holdCtx, user.DeviceID, teleIDs, nowWall, signer)
-			cancel()
-			if holdErr != nil {
-				return fmt.Errorf("hold rejected batch (HTTP %d): %w", statusCode, holdErr)
+
+		freshRes, uploadErr := c.uploadPendingBatch(ctx, user, freshBatch, freshMaxID, "fresh", signer)
+		if uploadErr == nil {
+			if freshRes.ReportIntervalMinutes > 0 {
+				c.applyServerReportInterval(ctx, user.DeviceID, freshRes.ReportIntervalMinutes)
 			}
-			if pruned > 0 {
-				_ = c.store.AppendTelemetry(
-					ctx, user.DeviceID, tracker.Snapshot{}, nil,
-					[]string{fmt.Sprintf("held_rows_expired_http_%d", statusCode)},
-					signer, nowWall,
-				)
+			if err := c.ackRowIDsBestEffort(ctx, user.DeviceID, freshBatch.AllRowIDs, signer); err != nil {
+				return err
 			}
+			if freshMaxID == 0 && freshBatch.SealViolated {
+				if err := c.resealBestEffort(ctx, user.DeviceID, signer); err != nil {
+					return err
+				}
+			}
+			// Only telemetry batches advance the server cursor.
+			// Keep held rows when an alert-only batch succeeds.
+			if freshBatch.HasTelemetry() && heldRemains && len(heldRemainingIDs) > 0 {
+				c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
+				heldRemains = false
+				heldRemainingIDs = nil
+			}
+			if !freshBatch.HasMore {
+				if !freshBatch.HasTelemetry() && heldRemains {
+					return heldErr
+				}
+				return nil
+			}
+			continue
 		}
-		return uploadErr
-	default:
-		return uploadErr
+
+		kind, statusCode := classifyReportError(uploadErr)
+		switch kind {
+		case rejectionTransient:
+			return uploadErr
+		case rejectionBackdated, rejectionFuture, rejectionOther409:
+			handled, advancedCursor, rescueErr := c.rescueTimestampConflict(
+				ctx, user, freshBatch, false, pingResp.LastReportedPointMs, pingResp.ServerTimeMs, signer,
+			)
+			if advancedCursor && heldRemains && len(heldRemainingIDs) > 0 {
+				c.dropHeldAndRecordAlert(ctx, user.DeviceID, heldRemainingIDs, heldRejectStatus, signer)
+				heldRemains = false
+				heldRemainingIDs = nil
+			}
+			if handled {
+				if !freshBatch.HasMore {
+					return nil
+				}
+				continue
+			}
+			if rescueErr != nil {
+				return rescueErr
+			}
+			return uploadErr
+		case rejectionHoldable:
+			// New rows were also rejected: hold them instead of dropping existing held rows.
+			teleIDs := telemetryRowIDs(freshBatch)
+			if len(teleIDs) > 0 {
+				nowWall := c.sysClock.WallNowMs()
+				holdCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+				pruned, holdErr := c.store.MarkRowsHeld(holdCtx, user.DeviceID, teleIDs, nowWall, signer)
+				cancel()
+				if holdErr != nil {
+					return fmt.Errorf("hold rejected batch (HTTP %d): %w", statusCode, holdErr)
+				}
+				if pruned > 0 {
+					// Ignore store errors on this best-effort audit alert because the primary upload error takes precedence.
+					_ = c.store.AppendTelemetry(
+						ctx, user.DeviceID, tracker.Snapshot{}, nil,
+						[]string{fmt.Sprintf("held_rows_expired_http_%d", statusCode)},
+						signer, nowWall,
+					)
+				}
+			}
+			return uploadErr
+		default:
+			return uploadErr
+		}
 	}
+	return nil
 }
 
 type rejectionKind int
@@ -524,6 +561,12 @@ func (c *Coordinator) ackRowIDsBestEffort(ctx context.Context, deviceID string, 
 	return c.store.AckRowIDs(ackCtx, deviceID, rowIDs, signer)
 }
 
+func (c *Coordinator) resealBestEffort(ctx context.Context, deviceID string, signer crypto.Signer) error {
+	resealCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
+	defer cancel()
+	return c.store.Reseal(resealCtx, deviceID, signer)
+}
+
 func telemetryRowIDs(b store.PendingBatch) []int64 {
 	var out []int64
 	for _, kind := range []string{"app", "pip", "media", "hotspot", "heartbeat"} {
@@ -537,6 +580,7 @@ func (c *Coordinator) dropHeldAndRecordAlert(ctx context.Context, deviceID strin
 	dropped, dropErr := c.store.DropHeldTelemetry(dropCtx, deviceID, rowIDs, signer)
 	cancel()
 	if dropErr == nil && dropped > 0 {
+		// Ignore store errors on this best-effort audit alert because the primary drop already committed.
 		_ = c.store.AppendTelemetry(
 			ctx, deviceID, tracker.Snapshot{}, nil,
 			[]string{fmt.Sprintf("batch_quarantined_http_%d", statusCode)},
@@ -628,37 +672,36 @@ func (c *Coordinator) rescueBatchByCategory(
 }
 
 // rescueTimestampConflict drops only out-of-window telemetry rows (preserving alerts) and retries
-// remaining valid rows once. If no rows can be rescued, it drops the rejected telemetry rows.
+// remaining valid rows once. It returns handled=true when the conflict was resolved, and
+// advancedCursor=true only when a retry upload actually succeeded on the server.
 func (c *Coordinator) rescueTimestampConflict(
 	ctx context.Context,
 	user config.MonitoredUser,
 	batch store.PendingBatch,
 	held bool,
-	kind rejectionKind,
 	lastReportedPointMs int64,
 	serverTimeMs int64,
 	signer crypto.Signer,
-) (bool, error) {
+) (handled bool, advancedCursor bool, err error) {
 	teleIDs := telemetryRowIDs(batch)
 	var minMs, maxMs int64
-	switch kind {
-	case rejectionBackdated:
+	if lastReportedPointMs > 0 {
 		minMs = lastReportedPointMs
-	case rejectionFuture:
-		if serverTimeMs > 0 {
-			maxMs = serverTimeMs + clock.DefaultThresholdMs
-		}
+	}
+	if serverTimeMs > 0 {
+		maxMs = serverTimeMs + clock.DefaultThresholdMs
 	}
 
 	nowWall := c.sysClock.WallNowMs()
 	if minMs > 0 || maxMs > 0 {
 		dropCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 3*time.Second)
-		dropped, err := c.store.DropOutOfWindowRows(dropCtx, user.DeviceID, teleIDs, minMs, maxMs, signer)
+		dropped, dropErr := c.store.DropOutOfWindowRows(dropCtx, user.DeviceID, teleIDs, minMs, maxMs, signer)
 		cancel()
-		if err != nil {
-			return false, fmt.Errorf("filter out-of-window rows (HTTP 409): %w", err)
+		if dropErr != nil {
+			return false, false, fmt.Errorf("filter out-of-window rows (HTTP 409): %w", dropErr)
 		}
 		if dropped > 0 {
+			// Ignore store errors on this best-effort audit alert because out-of-window rows were already removed.
 			_ = c.store.AppendTelemetry(
 				ctx, user.DeviceID, tracker.Snapshot{}, nil,
 				[]string{"batch_quarantined_http_409"},
@@ -667,7 +710,7 @@ func (c *Coordinator) rescueTimestampConflict(
 			// Reload remaining in-window rows and retry once.
 			reloaded, maxID, loadErr := c.store.LoadPendingByHeld(ctx, user.DeviceID, held, signer)
 			if loadErr != nil {
-				return false, loadErr
+				return false, false, loadErr
 			}
 			if reloaded.HasTelemetry() {
 				resp, retryErr := c.uploadPendingBatch(ctx, user, reloaded, maxID, "rescue-409", signer)
@@ -676,34 +719,34 @@ func (c *Coordinator) rescueTimestampConflict(
 						c.applyServerReportInterval(ctx, user.DeviceID, resp.ReportIntervalMinutes)
 					}
 					if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, reloaded.AllRowIDs, signer); ackErr != nil {
-						return false, ackErr
+						return false, false, ackErr
 					}
-					return true, nil
+					return true, true, nil
 				}
 				retryKind, _ := classifyReportError(retryErr)
 				if retryKind == rejectionTransient {
-					return false, retryErr
+					return false, false, retryErr
 				}
 				teleIDs = telemetryRowIDs(reloaded)
 			} else {
-				return true, nil
+				return true, false, nil
 			}
 		}
 	}
 
-	// Could not isolate by timestamp window (for example cursor unknown); quarantine rejected telemetry rows
-	// while preserving any security alerts.
+	// The timestamp window could not isolate the rejected rows. Quarantine the rejected telemetry rows and keep any security alerts.
 	if len(teleIDs) > 0 {
 		if ackErr := c.ackRowIDsBestEffort(ctx, user.DeviceID, teleIDs, signer); ackErr != nil {
-			return false, fmt.Errorf("quarantine rejected batch (HTTP 409): %w", ackErr)
+			return false, false, fmt.Errorf("quarantine rejected batch (HTTP 409): %w", ackErr)
 		}
+		// Ignore store errors on this best-effort audit alert because the rejected rows were already quarantined.
 		_ = c.store.AppendTelemetry(
 			ctx, user.DeviceID, tracker.Snapshot{}, nil,
 			[]string{"batch_quarantined_http_409"},
 			signer, nowWall,
 		)
 	}
-	return false, nil
+	return false, false, nil
 }
 
 // HandleLifecycleTransition closes open user intervals, writes a clean lifecycle heartbeat

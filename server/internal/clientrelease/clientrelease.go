@@ -129,7 +129,7 @@ func ResolveLatest(updatesDir, target string) (Release, error) {
 		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 
-	f, err := os.Open(manifestPath)
+	f, err := openNoFollowReadOnly(manifestPath)
 	if err != nil {
 		return Release{}, fmt.Errorf("open latest.json: %w", err)
 	}
@@ -144,6 +144,9 @@ func ResolveLatest(updatesDir, target string) (Release, error) {
 	}
 	if !fInfo.Mode().IsRegular() {
 		return Release{}, errors.New("latest.json must be a regular file")
+	}
+	if fInfo.Size() <= 0 || fInfo.Size() > maxManifestBytes {
+		return Release{}, fmt.Errorf("latest.json size must be between 1 and %d bytes", maxManifestBytes)
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(f, maxManifestBytes+1))
@@ -355,7 +358,7 @@ func inspectArtifactFile(path string) (int64, string, error) {
 	if info.Size() <= 0 || info.Size() > maxArtifactBytes {
 		return 0, "", fmt.Errorf("artifact size must be between 1 and %d bytes", maxArtifactBytes)
 	}
-	f, err := os.Open(path)
+	f, err := openNoFollowReadOnly(path)
 	if err != nil {
 		return 0, "", fmt.Errorf("open file: %w", err)
 	}
@@ -363,6 +366,17 @@ func inspectArtifactFile(path string) (int64, string, error) {
 		// Ignore close error on this read-only file handle because the hash read already completed.
 		_ = f.Close()
 	}()
+
+	fInfo, err := f.Stat()
+	if err != nil {
+		return 0, "", fmt.Errorf("stat open file: %w", err)
+	}
+	if !fInfo.Mode().IsRegular() {
+		return 0, "", errors.New("artifact must be a regular file")
+	}
+	if fInfo.Size() <= 0 || fInfo.Size() > maxArtifactBytes {
+		return 0, "", fmt.Errorf("artifact size must be between 1 and %d bytes", maxArtifactBytes)
+	}
 
 	h := sha256.New()
 	n, err := io.Copy(h, io.LimitReader(f, maxArtifactBytes+1))

@@ -160,12 +160,14 @@ func ServeControlSocket(ctx context.Context, sockPath string, handler localui.Co
 	if err := os.MkdirAll(filepath.Dir(sockPath), 0o755); err != nil {
 		return fmt.Errorf("create control socket dir: %w", err)
 	}
+	// Ignore remove error because a stale socket file may not exist yet.
 	_ = os.Remove(sockPath)
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return fmt.Errorf("listen control socket: %w", err)
 	}
 	if err := os.Chmod(sockPath, 0o666); err != nil {
+		// Ignore close error because the chmod error takes precedence.
 		_ = ln.Close()
 		return fmt.Errorf("chmod control socket: %w", err)
 	}
@@ -176,6 +178,7 @@ func ServeControlSocket(ctx context.Context, sockPath string, handler localui.Co
 func ServeControlListener(ctx context.Context, ln net.Listener, handler localui.ControlHandler) error {
 	go func() {
 		<-ctx.Done()
+		// Close unblocks Accept when the service context cancels.
 		_ = ln.Close()
 	}()
 
@@ -198,6 +201,7 @@ func ServeControlListener(ctx context.Context, ln net.Listener, handler localui.
 		select {
 		case sem <- struct{}{}:
 		case <-ctx.Done():
+			// Ignore close error on an unserved connection during shutdown.
 			_ = conn.Close()
 			return nil
 		}
@@ -210,6 +214,7 @@ func ServeControlListener(ctx context.Context, ln net.Listener, handler localui.
 
 func handleControlConn(ctx context.Context, conn net.Conn, handler localui.ControlHandler) {
 	defer func() {
+		// Ignore close error after completing the control socket exchange.
 		_ = conn.Close()
 	}()
 	if err := conn.SetDeadline(time.Now().Add(35 * time.Second)); err != nil {
@@ -226,12 +231,14 @@ func handleControlConn(ctx context.Context, conn net.Conn, handler localui.Contr
 	}
 	var req localui.ControlRequest
 	if err := json.Unmarshal(scanner.Bytes(), &req); err != nil {
+		// Ignore write error if the client disconnected before reading the error response.
 		_ = json.NewEncoder(conn).Encode(localui.ControlResponse{Error: "invalid control request"})
 		return
 	}
 	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
 	defer cancel()
 	resp := handler(reqCtx, strconv.FormatUint(uint64(uid), 10), req)
+	// Ignore write error if the client disconnected before reading the response.
 	_ = json.NewEncoder(conn).Encode(resp)
 }
 
@@ -248,12 +255,17 @@ func (c ControlClient) Do(ctx context.Context, req localui.ControlRequest) (loca
 		return localui.ControlResponse{}, err
 	}
 	defer func() {
+		// Ignore close error after reading or failing to read the control response.
 		_ = conn.Close()
 	}()
 	if deadline, ok := ctx.Deadline(); ok {
-		_ = conn.SetDeadline(deadline)
+		if err := conn.SetDeadline(deadline); err != nil {
+			return localui.ControlResponse{}, err
+		}
 	} else {
-		_ = conn.SetDeadline(time.Now().Add(35 * time.Second))
+		if err := conn.SetDeadline(time.Now().Add(35 * time.Second)); err != nil {
+			return localui.ControlResponse{}, err
+		}
 	}
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return localui.ControlResponse{}, err

@@ -363,7 +363,7 @@ func TestParseConfigTrustedProxies(t *testing.T) {
 	}
 
 	// Malformed entries must fail with usageError.
-	for _, bad := range []string{"not-an-ip", "127.0.0.1/33", "127.0.0.1,", ",127.0.0.1"} {
+	for _, bad := range []string{"not-an-ip", "127.0.0.1/33", "127.0.0.1,", ",127.0.0.1", "::ffff:10.0.0.0/64", "::ffff:10.0.0.1/0", "::ffff:127.0.0.1/95"} {
 		_, err := parseConfig([]string{"-trusted-proxies", bad}, mapGetenv(nil), io.Discard)
 		if err == nil {
 			t.Fatalf("expected error for -trusted-proxies=%q", bad)
@@ -372,6 +372,44 @@ func TestParseConfigTrustedProxies(t *testing.T) {
 		if !errors.As(err, &uErr) {
 			t.Fatalf("expected usageError for %q, got %T: %v", bad, err, err)
 		}
+	}
+
+	// Valid IPv4-mapped IPv6 prefixes (/96 and longer) unmap to IPv4 prefixes.
+	cfg, err = parseConfig([]string{"-trusted-proxies", "::ffff:10.0.0.5/104,::ffff:0.0.0.0/96"}, mapGetenv(nil), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with valid IPv4-mapped prefixes failed: %v", err)
+	}
+	if len(cfg.trustedProxies) != 2 || cfg.trustedProxies[0].String() != "10.0.0.0/8" || cfg.trustedProxies[1].String() != "0.0.0.0/0" {
+		t.Fatalf("unexpected unmapped prefixes: %v", cfg.trustedProxies)
+	}
+}
+
+func TestEnvOrDefaultPreservesExplicitEmptyValue(t *testing.T) {
+	if got := envOrDefault(mapGetenv(nil), "PHONEMON_LISTEN", "127.0.0.1:8080"); got != "127.0.0.1:8080" {
+		t.Fatalf("unset env = %q, want fallback", got)
+	}
+	if got := envOrDefault(mapGetenv(map[string]string{"PHONEMON_LISTEN": ""}), "PHONEMON_LISTEN", "127.0.0.1:8080"); got != "" {
+		t.Fatalf("empty env = %q, want empty string", got)
+	}
+
+	_, err := parseConfig(nil, mapGetenv(map[string]string{"PHONEMON_LISTEN": ""}), io.Discard)
+	if err == nil {
+		t.Fatalf("expected usageError when PHONEMON_LISTEN is explicitly empty")
+	}
+	var uErr usageError
+	if !errors.As(err, &uErr) {
+		t.Fatalf("expected usageError, got %T: %v", err, err)
+	}
+
+	cfg, err := parseConfig(nil, mapGetenv(map[string]string{
+		"PHONEMON_REQUIRE_CERT_HEADER": "false",
+		"PHONEMON_CERT_HEADER":         "",
+	}), io.Discard)
+	if err != nil {
+		t.Fatalf("parseConfig with optional empty PHONEMON_CERT_HEADER failed: %v", err)
+	}
+	if cfg.certHeader != "" {
+		t.Fatalf("certHeader = %q, want empty string", cfg.certHeader)
 	}
 }
 

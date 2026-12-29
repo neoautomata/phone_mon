@@ -76,6 +76,7 @@ func RunTray(ctx context.Context, client Client) error {
 		return fmt.Errorf("connect session D-Bus: %w", err)
 	}
 	defer func() {
+		// Ignore session D-Bus close error on tray exit.
 		_ = conn.Close()
 	}()
 
@@ -165,6 +166,7 @@ func RunTray(ctx context.Context, client Client) error {
 	}
 
 	watcher := conn.Object("org.kde.StatusNotifierWatcher", "/StatusNotifierWatcher")
+	// Ignore registration error when no StatusNotifierWatcher is running in the desktop session.
 	_ = watcher.Call("org.kde.StatusNotifierWatcher.RegisterStatusNotifierItem", 0, conn.Names()[0]).Err
 
 	ticker := time.NewTicker(30 * time.Second)
@@ -210,8 +212,11 @@ func (a *linuxTrayApp) setStatus(st *StatusSnapshot, ok bool) {
 		a.sniProps.SetMust(sniInterface, "IconPixmap", a.currentPixmap())
 		a.sniProps.SetMust(sniInterface, "ToolTip", a.currentTooltip())
 	}
+	// Ignore D-Bus signal emit errors during best-effort tray UI refreshes.
 	_ = a.conn.Emit(sniObjectPath, sniInterface+".NewIcon")
+	// Ignore D-Bus signal emit errors during best-effort tray UI refreshes.
 	_ = a.conn.Emit(sniObjectPath, sniInterface+".NewToolTip")
+	// Ignore D-Bus signal emit errors during best-effort tray UI refreshes.
 	_ = a.conn.Emit(menuObjectPath, menuInterface+".LayoutUpdated", rev, int32(0))
 }
 
@@ -255,6 +260,7 @@ type sniHandler struct {
 
 func (h *sniHandler) Activate(_, _ int32) *dbus.Error {
 	go func() {
+		// Ignore browser open error on asynchronous tray click because tray runs without interactive stderr.
 		_ = h.app.launcher.Open(h.app.client)
 	}()
 	return nil
@@ -377,12 +383,14 @@ func (m *menuHandler) Event(id int32, eventID string, _ dbus.Variant, _ uint32) 
 	switch id {
 	case linuxMenuOpenUIID:
 		go func() {
+			// Ignore browser open error on asynchronous menu click because tray runs without interactive stderr.
 			_ = m.app.launcher.Open(m.app.client)
 		}()
 	case linuxMenuSyncNowID:
 		go func() {
 			reqCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
 			defer cancel()
+			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = m.app.client.Do(reqCtx, ControlRequest{Action: ActionSyncNow})
 			m.app.refreshStatusAsync()
 		}()
@@ -390,6 +398,7 @@ func (m *menuHandler) Event(id int32, eventID string, _ dbus.Variant, _ uint32) 
 		go func() {
 			reqCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
 			defer cancel()
+			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = m.app.client.Do(reqCtx, ControlRequest{Action: ActionTriggerUpdate})
 			m.app.refreshStatusAsync()
 		}()

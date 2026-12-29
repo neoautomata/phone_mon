@@ -167,12 +167,11 @@ func parseTrustedProxies(raw string) ([]netip.Prefix, error) {
 			}
 			addr := prefix.Addr()
 			if addr.Is4In6() {
-				unmapped := addr.Unmap()
-				bits := prefix.Bits() - 96
-				if bits < 0 {
-					bits = 0
+				if prefix.Bits() < 96 {
+					return nil, fmt.Errorf("trusted-proxies entry %q has an IPv4-mapped prefix shorter than /96", item)
 				}
-				prefix = netip.PrefixFrom(unmapped, bits)
+				unmapped := addr.Unmap()
+				prefix = netip.PrefixFrom(unmapped, prefix.Bits()-96)
 			}
 			prefixes = append(prefixes, prefix.Masked())
 			continue
@@ -308,7 +307,7 @@ func finishShutdownError(srv *http.Server, shutdownErr error) error {
 }
 
 func envOrDefault(getenv func(string) (string, bool), key, fallback string) string {
-	if v, ok := getenv(key); ok && v != "" {
+	if v, ok := getenv(key); ok {
 		return v
 	}
 	return fallback

@@ -163,6 +163,26 @@ class AppConfig(context: Context) {
             }
         }
 
+    val unlockClockHighWaterMs: Long
+        get() = prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L).coerceAtLeast(0L)
+
+    fun advanceUnlockClockHighWaterMs(vararg candidateTimestampsMs: Long): Long {
+        synchronized(configLock) {
+            val current = prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L).coerceAtLeast(0L)
+            var next = current
+            for (ts in candidateTimestampsMs) {
+                if (ts > next) {
+                    next = ts
+                }
+            }
+            if (next > current) {
+                commitOrThrow(prefs.edit().putLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, next))
+                mirrorToDiskLocked()
+            }
+            return next
+        }
+    }
+
     var dbIntegritySeq: Long
         get() = prefs.getLong(KEY_DB_INTEGRITY_SEQ, 0L)
         private set(value) {
@@ -296,18 +316,24 @@ class AppConfig(context: Context) {
         synchronized(configLock) {
             val nonces = loadUsedUnlockNoncesLocked()?.toMutableMap()
                 ?: throw IOException("Stored unlock nonce map is corrupt.")
-            // Prune nonces older than 15 minutes (well past the 3-minute unlock window).
-            val cutoff = nowMs - UNLOCK_NONCE_RETENTION_MS
-            val iter = nonces.entries.iterator()
-            while (iter.hasNext()) {
-                if (iter.next().value < cutoff) {
-                    iter.remove()
-                }
-            }
-            nonces[nonce] = issuedAtMs
+            val effectiveNow = com.phonemon.app.security.UnlockQrVerifier.effectiveNowMs(
+                nowMs,
+                prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L)
+            )
+            // Prune nonces older than 15 minutes relative to the monotonic high-water clock.
+            val pruned = com.phonemon.app.security.UnlockQrVerifier.pruneUsedNonces(
+                nonces,
+                effectiveNow,
+                UNLOCK_NONCE_RETENTION_MS
+            ).toMutableMap()
+            pruned[nonce] = issuedAtMs
             val obj = JSONObject()
-            for ((k, v) in nonces) obj.put(k, v)
-            commitOrThrow(prefs.edit().putString(KEY_USED_UNLOCK_NONCES, obj.toString()))
+            for ((k, v) in pruned) obj.put(k, v)
+            commitOrThrow(
+                prefs.edit()
+                    .putString(KEY_USED_UNLOCK_NONCES, obj.toString())
+                    .putLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, effectiveNow)
+            )
             mirrorToDiskLocked()
         }
     }
@@ -342,11 +368,16 @@ class AppConfig(context: Context) {
 
     fun saveClockBaseline(baseline: com.phonemon.app.security.ClockJumpDetector.Baseline) {
         synchronized(configLock) {
+            val nextHighWater = maxOf(
+                prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L).coerceAtLeast(0L),
+                baseline.wallMs.coerceAtLeast(0L)
+            )
             commitOrThrow(
                 prefs.edit()
                     .putLong(KEY_CLOCK_WALL_MS, baseline.wallMs)
                     .putLong(KEY_CLOCK_ELAPSED_MS, baseline.elapsedMs)
                     .putInt(KEY_CLOCK_BOOT_COUNT, baseline.bootCount)
+                    .putLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, nextHighWater)
             )
             mirrorToDiskLocked()
         }
@@ -389,6 +420,7 @@ class AppConfig(context: Context) {
             val missingAlerts = disk.pendingIntegrityAlerts.any { !prefAlerts.contains(it) }
             val missingClockBaseline = prefs.getLong(KEY_CLOCK_WALL_MS, 0L) <= 0L &&
                 disk.clockBaselineWallMs > 0L
+            val prefUnlockHighWater = prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L).coerceAtLeast(0L)
 
             val needsRestore =
                 (prefUrl.isBlank() && disk.ingestBaseUrl.isNotBlank()) ||
@@ -398,7 +430,8 @@ class AppConfig(context: Context) {
                 (prefUnlockKey.isBlank() && disk.unlockPublicKeySpkiB64.isNotBlank()) ||
                 missingNonces ||
                 missingAlerts ||
-                missingClockBaseline
+                missingClockBaseline ||
+                (prefUnlockHighWater < disk.unlockClockHighWaterMs)
 
             if (!needsRestore) {
                 mirrorRestored.set(true)
@@ -469,6 +502,9 @@ class AppConfig(context: Context) {
                 editor.putLong(KEY_CLOCK_ELAPSED_MS, disk.clockBaselineElapsedMs)
                 editor.putInt(KEY_CLOCK_BOOT_COUNT, disk.clockBaselineBootCount)
             }
+            if (prefUnlockHighWater < disk.unlockClockHighWaterMs) {
+                editor.putLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, disk.unlockClockHighWaterMs)
+            }
             if (editor.commit()) {
                 mirrorRestored.set(true)
             } else {
@@ -501,7 +537,8 @@ class AppConfig(context: Context) {
             pendingIntegrityAlerts = loadPendingIntegrityAlertsLocked(),
             clockBaselineWallMs = prefs.getLong(KEY_CLOCK_WALL_MS, 0L).coerceAtLeast(0L),
             clockBaselineElapsedMs = prefs.getLong(KEY_CLOCK_ELAPSED_MS, 0L).coerceAtLeast(0L),
-            clockBaselineBootCount = prefs.getInt(KEY_CLOCK_BOOT_COUNT, -1)
+            clockBaselineBootCount = prefs.getInt(KEY_CLOCK_BOOT_COUNT, -1),
+            unlockClockHighWaterMs = prefs.getLong(KEY_UNLOCK_CLOCK_HIGH_WATER_MS, 0L).coerceAtLeast(0L)
         )
         try {
             persistentStore.save(snap)
@@ -591,6 +628,7 @@ class AppConfig(context: Context) {
         private const val KEY_CLOCK_WALL_MS = "clock_baseline_wall_ms"
         private const val KEY_CLOCK_ELAPSED_MS = "clock_baseline_elapsed_ms"
         private const val KEY_CLOCK_BOOT_COUNT = "clock_baseline_boot_count"
+        private const val KEY_UNLOCK_CLOCK_HIGH_WATER_MS = "unlock_clock_high_water_ms"
         private const val MAX_PENDING_ALERTS = 16
         private const val UNLOCK_NONCE_RETENTION_MS = 15L * 60L * 1000L
         private const val CORRUPT_ALERTS_SENTINEL =

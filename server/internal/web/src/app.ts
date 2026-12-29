@@ -1013,16 +1013,7 @@ function renderCombinedHealthBar(
 		devBtn.textContent = d.device_label || d.device_id;
 		devBtn.title = `Inspect ${d.device_label || d.device_id} (${d.device_id})`;
 		devBtn.addEventListener("click", () => {
-			pendingPeriodNav = null;
-			setMultiDeviceMenuOpen(false);
-			currentSelection = { kind: "device", id: d.device_id };
-			writePref(
-				PREF_SELECTED_TARGET,
-				serializeDashboardSelection(currentSelection),
-			);
-			syncDeviceSelectCustomOption();
-			renderMultiDevicePicker();
-			void loadTimeline();
+			jumpToSingleDevice(d.device_id);
 		});
 
 		const badgesSpan = document.createElement("span");
@@ -2001,7 +1992,8 @@ function renderKpiBreakdown(
 		.map((dt) => ({ id: dt.device_id, ms: pickMs(dt) }))
 		.filter((item) => showZero || item.ms > 0)
 		.map(
-			(item) => `${escapeHtml(deviceDisplayName(item.id))}: ${fmtDuration(item.ms)}`,
+			(item) =>
+				`${escapeHtml(deviceDisplayName(item.id))}: ${fmtDuration(item.ms)}`,
 		);
 	if (parts.length === 0) {
 		el.hidden = true;
@@ -2448,9 +2440,7 @@ function renderSummary(data: TimelineSummary): void {
 								if ((db.pip_ms || 0) > 0)
 									devMetrics.push(`PiP ${fmtDuration(db.pip_ms)}`);
 								if ((db.locked_media_ms || 0) > 0)
-									devMetrics.push(
-										`Locked ${fmtDuration(db.locked_media_ms)}`,
-									);
+									devMetrics.push(`Locked ${fmtDuration(db.locked_media_ms)}`);
 								if ((db.hotspot_ms || 0) > 0)
 									devMetrics.push(`Hotspot ${fmtDuration(db.hotspot_ms)}`);
 								const devTamper = (db.tamper_events ?? [])
@@ -2472,9 +2462,7 @@ function renderSummary(data: TimelineSummary): void {
 							})
 							.filter(Boolean)
 							.join("");
-						return rows
-							? `<div class="detail-device-list">${rows}</div>`
-							: "";
+						return rows ? `<div class="detail-device-list">${rows}</div>` : "";
 					})()
 				: "";
 
@@ -2694,7 +2682,10 @@ function renderSummary(data: TimelineSummary): void {
 	// Build per-device breakdown maps for totals tables when viewing multiple devices.
 	const appByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
 	const pipByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
-	const lockedByDev = new Map<string, Array<{ deviceId: string; ms: number }>>();
+	const lockedByDev = new Map<
+		string,
+		Array<{ deviceId: string; ms: number }>
+	>();
 	if (isMultiDevice) {
 		for (const dt of deviceTimelines) {
 			for (const a of dt.app_totals ?? []) {
@@ -2834,7 +2825,14 @@ function renderSummary(data: TimelineSummary): void {
 		"mediaSessionsWrap",
 		allMedia,
 		isMultiDevice
-			? ["Time", "Device", "App", "Title / Artist", "State / Output", "Duration"]
+			? [
+					"Time",
+					"Device",
+					"App",
+					"Title / Artist",
+					"State / Output",
+					"Duration",
+				]
 			: ["Time", "App", "Title / Artist", "State / Output", "Duration"],
 		(s) => {
 			const trackText =

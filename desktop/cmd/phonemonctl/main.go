@@ -391,6 +391,9 @@ func runUpdate(args []string) error {
 		return err
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
 	var auth updater.Auth
 	var st *store.Store
 	if len(cfg.MonitoredUsers) > 0 {
@@ -408,15 +411,15 @@ func runUpdate(args []string) error {
 			// Ignore store close error after update completes.
 			_ = st.Close()
 		}()
+		if err := st.EnsureInitialSeal(ctx, devID, signer); err != nil {
+			return fmt.Errorf("ensure initial seal: %w", err)
+		}
 		auth = updater.Auth{
 			DeviceID: devID,
 			Signer:   signer,
 			NextSeq:  st.NextSeq,
 		}
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 
 	manifest, available, err := updater.CheckLatest(ctx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {

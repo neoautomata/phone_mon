@@ -23,10 +23,16 @@ func TestWindowsClockMonotonicAndBootID(t *testing.T) {
 		t.Fatalf("BootNowMs() = %d, want >= 0", b1)
 	}
 
-	time.Sleep(50 * time.Millisecond)
-
-	b2 := clk.BootNowMs()
-	if b2 < b1 {
-		t.Fatalf("BootNowMs() moved backward: %d -> %d", b1, b2)
+	deadline := time.Now().Add(200 * time.Millisecond)
+	b2 := b1
+	for time.Now().Before(deadline) {
+		b2 = clk.BootNowMs()
+		if b2 > b1 {
+			break
+		}
+		time.Sleep(2 * time.Millisecond)
+	}
+	if b2 <= b1 {
+		t.Fatalf("BootNowMs() did not advance: %d -> %d", b1, b2)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/url"
 	"os"
 	"os/signal"
 	"os/user"
@@ -176,10 +177,19 @@ func runPair(args []string) error {
 		return usageError{msg: "pair accepts no positional arguments"}
 	}
 
+	visited := make(map[string]bool)
+	fs.Visit(func(f *flag.Flag) {
+		visited[f.Name] = true
+	})
+
+	pairURIHasInterval := false
 	if *pairURI != "" {
 		parsed, err := config.ParsePairingURI(*pairURI)
 		if err != nil {
 			return err
+		}
+		if u, err := url.Parse(strings.TrimSpace(*pairURI)); err == nil {
+			pairURIHasInterval = strings.TrimSpace(u.Query().Get("interval")) != ""
 		}
 		if *token == "" {
 			*token = parsed.Token
@@ -193,7 +203,7 @@ func runPair(args []string) error {
 		if *deviceLabel == "" {
 			*deviceLabel = parsed.DeviceLabel
 		}
-		if parsed.ReportIntervalMinutes >= config.MinReportIntervalMinutes {
+		if pairURIHasInterval && !visited["interval"] && parsed.ReportIntervalMinutes >= config.MinReportIntervalMinutes {
 			*interval = parsed.ReportIntervalMinutes
 		}
 	}
@@ -237,8 +247,11 @@ func runPair(args []string) error {
 			ReportIntervalMinutes: *interval,
 			StateDir:              *stateDir,
 		}
-	} else if !strings.EqualFold(filepath.Clean(cfg.StateDir), filepath.Clean(*stateDir)) {
-		return fmt.Errorf("state-dir %q does not match existing config state_dir %q", *stateDir, cfg.StateDir)
+	} else {
+		if visited["state-dir"] && !strings.EqualFold(filepath.Clean(cfg.StateDir), filepath.Clean(*stateDir)) {
+			return fmt.Errorf("state-dir %q does not match existing config state_dir %q", *stateDir, cfg.StateDir)
+		}
+		applyExplicitPairFlags(&cfg, visited, pairURIHasInterval, *ingestURL, *certPEM, *keyPEM, *caPEM, *interval, 0)
 	}
 
 	entry := config.MonitoredUser{
@@ -259,26 +272,11 @@ func runPair(args []string) error {
 		return fmt.Errorf("validate config: %w", err)
 	}
 
-	effCertPEM := *certPEM
-	effKeyPEM := *keyPEM
-	effCAPEM := *caPEM
-	if hasExistingCfg {
-		if effCertPEM == "" {
-			effCertPEM = cfg.ClientCertPEM
-		}
-		if effKeyPEM == "" {
-			effKeyPEM = cfg.ClientKeyPEM
-		}
-		if effCAPEM == "" {
-			effCAPEM = cfg.CustomCAPEM
-		}
-	}
-
 	client, err := syncclient.New(syncclient.Options{
-		IngestURL:     *ingestURL,
-		ClientCertPEM: effCertPEM,
-		ClientKeyPEM:  effKeyPEM,
-		CustomCAPEM:   effCAPEM,
+		IngestURL:     cfg.IngestURL,
+		ClientCertPEM: cfg.ClientCertPEM,
+		ClientKeyPEM:  cfg.ClientKeyPEM,
+		CustomCAPEM:   cfg.CustomCAPEM,
 		AppVersion:    version.String(),
 		Platform:      "windows",
 	})
@@ -298,7 +296,9 @@ func runPair(args []string) error {
 		return fmt.Errorf("pair device: %w", err)
 	}
 
-	if !hasExistingCfg && resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
+	if hasExistingCfg {
+		applyExplicitPairFlags(&cfg, visited, pairURIHasInterval, *ingestURL, *certPEM, *keyPEM, *caPEM, *interval, resp.ReportIntervalMinutes)
+	} else if !visited["interval"] && !pairURIHasInterval && resp.ReportIntervalMinutes >= config.MinReportIntervalMinutes && resp.ReportIntervalMinutes <= config.MaxReportIntervalMinutes {
 		cfg.ReportIntervalMinutes = resp.ReportIntervalMinutes
 	}
 	if err := config.Save(*cfgPath, cfg); err != nil {
@@ -307,6 +307,32 @@ func runPair(args []string) error {
 	fmt.Printf("Paired Windows user %s (SID %s) as device %s (key %s, hardware_backed=%v).\n",
 		usr.Username, usr.Uid, *deviceID, resp.KeyFingerprint, resp.HardwareBacked)
 	return nil
+}
+
+func applyExplicitPairFlags(
+	cfg *config.Config,
+	visited map[string]bool,
+	pairURIHasInterval bool,
+	ingestURL, certPEM, keyPEM, caPEM string,
+	interval, respInterval int,
+) {
+	if visited["url"] {
+		cfg.IngestURL = ingestURL
+	}
+	if visited["cert-pem"] {
+		cfg.ClientCertPEM = certPEM
+	}
+	if visited["key-pem"] {
+		cfg.ClientKeyPEM = keyPEM
+	}
+	if visited["ca-pem"] {
+		cfg.CustomCAPEM = caPEM
+	}
+	if visited["interval"] || pairURIHasInterval {
+		cfg.ReportIntervalMinutes = interval
+	} else if respInterval >= config.MinReportIntervalMinutes && respInterval <= config.MaxReportIntervalMinutes {
+		cfg.ReportIntervalMinutes = respInterval
+	}
 }
 
 func runUpdate(args []string) error {
@@ -335,6 +361,9 @@ func runUpdate(args []string) error {
 		return err
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+	defer cancel()
+
 	var auth updater.Auth
 	if len(cfg.MonitoredUsers) > 0 {
 		devID := cfg.MonitoredUsers[0].DeviceID
@@ -351,15 +380,15 @@ func runUpdate(args []string) error {
 			// Ignore store close error after update completes.
 			_ = st.Close()
 		}()
+		if err := st.EnsureInitialSeal(ctx, devID, signer); err != nil {
+			return fmt.Errorf("ensure initial seal: %w", err)
+		}
 		auth = updater.Auth{
 			DeviceID: devID,
 			Signer:   signer,
 			NextSeq:  st.NextSeq,
 		}
 	}
-
-	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-	defer cancel()
 
 	manifest, available, err := updater.CheckLatest(ctx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {

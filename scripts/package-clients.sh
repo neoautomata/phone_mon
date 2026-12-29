@@ -40,8 +40,12 @@ if [[ ! "$BUILD_VERSION" =~ ^[a-zA-Z0-9._-]+$ ]]; then
   exit 1
 fi
 WORK_DIR="$(mktemp -d)"
+TMP_DIRS=()
 cleanup() {
   rm -rf -- "$WORK_DIR"
+  for d in "${TMP_DIRS[@]+"${TMP_DIRS[@]}"}"; do
+    rm -rf -- "$d"
+  done
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -58,31 +62,35 @@ package_linux() {
   local target_dir="${OUT_DIR}/${target}"
   local stage_dir="${WORK_DIR}/${target}"
   local bundle_name="phonemon-${target}-${BUILD_VERSION}.tar.gz"
+  local tmp_dir
 
   mkdir -p -- "$target_dir" "$stage_dir"
+  tmp_dir="$(mktemp -d "${target_dir}/.tmp-package-XXXXXX")"
+  TMP_DIRS+=("$tmp_dir")
 
   echo "Building ${target} (${BUILD_VERSION})..."
   (
     cd -- "$ROOT_DIR/desktop"
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
       -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
-      -o "${target_dir}/phonemon-agentd" ./cmd/phonemon-agentd
+      -o "${tmp_dir}/phonemon-agentd" ./cmd/phonemon-agentd
     CGO_ENABLED=0 GOOS=linux GOARCH="$arch" go build -trimpath \
       -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
-      -o "${target_dir}/phonemonctl" ./cmd/phonemonctl
+      -o "${tmp_dir}/phonemonctl" ./cmd/phonemonctl
   )
-  chmod 0755 -- "${target_dir}/phonemon-agentd" "${target_dir}/phonemonctl"
+  chmod 0755 -- "${tmp_dir}/phonemon-agentd" "${tmp_dir}/phonemonctl"
 
-  cp -- "${target_dir}/phonemon-agentd" "${target_dir}/phonemonctl" "${ROOT_DIR}/install-linux.sh" "$stage_dir/"
+  cp -- "${tmp_dir}/phonemon-agentd" "${tmp_dir}/phonemonctl" "${ROOT_DIR}/install-linux.sh" "$stage_dir/"
   chmod 0755 -- "${stage_dir}/install-linux.sh"
-  tar -czf "${target_dir}/${bundle_name}" -C "$stage_dir" phonemon-agentd phonemonctl install-linux.sh
+  tar -czf "${tmp_dir}/${bundle_name}" -C "$stage_dir" phonemon-agentd phonemonctl install-linux.sh
+  chmod 0644 -- "${tmp_dir}/${bundle_name}"
 
   local agent_sha ctl_sha bundle_sha
-  agent_sha="$(file_sha256 "${target_dir}/phonemon-agentd")"
-  ctl_sha="$(file_sha256 "${target_dir}/phonemonctl")"
-  bundle_sha="$(file_sha256 "${target_dir}/${bundle_name}")"
+  agent_sha="$(file_sha256 "${tmp_dir}/phonemon-agentd")"
+  ctl_sha="$(file_sha256 "${tmp_dir}/phonemonctl")"
+  bundle_sha="$(file_sha256 "${tmp_dir}/${bundle_name}")"
 
-  cat > "${target_dir}/latest.json" <<EOF
+  cat > "${tmp_dir}/latest.json" <<EOF
 {
   "version": "${BUILD_VERSION}",
   "target": "${target}",
@@ -104,6 +112,14 @@ package_linux() {
   }
 }
 EOF
+  chmod 0644 -- "${tmp_dir}/latest.json"
+
+  # Publish binaries and bundle first, then swap latest.json last for atomic updates.
+  mv -fT -- "${tmp_dir}/phonemon-agentd" "${target_dir}/phonemon-agentd"
+  mv -fT -- "${tmp_dir}/phonemonctl" "${target_dir}/phonemonctl"
+  mv -fT -- "${tmp_dir}/${bundle_name}" "${target_dir}/${bundle_name}"
+  mv -fT -- "${tmp_dir}/latest.json" "${target_dir}/latest.json"
+  rmdir -- "$tmp_dir"
 }
 
 package_windows() {
@@ -112,20 +128,24 @@ package_windows() {
   local target_dir="${OUT_DIR}/${target}"
   local stage_dir="${WORK_DIR}/${target}"
   local bundle_name="phonemon-${target}-${BUILD_VERSION}.zip"
+  local tmp_dir
 
   mkdir -p -- "$target_dir" "$stage_dir"
+  tmp_dir="$(mktemp -d "${target_dir}/.tmp-package-XXXXXX")"
+  TMP_DIRS+=("$tmp_dir")
 
   echo "Building ${target} (${BUILD_VERSION})..."
   (
     cd -- "$ROOT_DIR/desktop"
     CGO_ENABLED=0 GOOS=windows GOARCH="$arch" go build -trimpath \
       -ldflags="-s -w -X phone_mon/desktop/internal/version.Version=${BUILD_VERSION}" \
-      -o "${target_dir}/phonemon-winservice.exe" ./cmd/phonemon-winservice
+      -o "${tmp_dir}/phonemon-winservice.exe" ./cmd/phonemon-winservice
   )
+  chmod 0644 -- "${tmp_dir}/phonemon-winservice.exe"
 
-  cp -- "${target_dir}/phonemon-winservice.exe" "${ROOT_DIR}/windows/install-windows.ps1" "$stage_dir/"
+  cp -- "${tmp_dir}/phonemon-winservice.exe" "${ROOT_DIR}/windows/install-windows.ps1" "$stage_dir/"
 
-  python3 - "$stage_dir" "${target_dir}/${bundle_name}" <<'PY'
+  python3 - "$stage_dir" "${tmp_dir}/${bundle_name}" <<'PY'
 import os
 import sys
 import zipfile
@@ -135,12 +155,13 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
     for name in sorted(os.listdir(stage_dir)):
         zf.write(os.path.join(stage_dir, name), arcname=name)
 PY
+  chmod 0644 -- "${tmp_dir}/${bundle_name}"
 
   local svc_sha bundle_sha
-  svc_sha="$(file_sha256 "${target_dir}/phonemon-winservice.exe")"
-  bundle_sha="$(file_sha256 "${target_dir}/${bundle_name}")"
+  svc_sha="$(file_sha256 "${tmp_dir}/phonemon-winservice.exe")"
+  bundle_sha="$(file_sha256 "${tmp_dir}/${bundle_name}")"
 
-  cat > "${target_dir}/latest.json" <<EOF
+  cat > "${tmp_dir}/latest.json" <<EOF
 {
   "version": "${BUILD_VERSION}",
   "target": "${target}",
@@ -157,6 +178,13 @@ PY
   }
 }
 EOF
+  chmod 0644 -- "${tmp_dir}/latest.json"
+
+  # Publish binary and bundle first, then swap latest.json last for atomic updates.
+  mv -fT -- "${tmp_dir}/phonemon-winservice.exe" "${target_dir}/phonemon-winservice.exe"
+  mv -fT -- "${tmp_dir}/${bundle_name}" "${target_dir}/${bundle_name}"
+  mv -fT -- "${tmp_dir}/latest.json" "${target_dir}/latest.json"
+  rmdir -- "$tmp_dir"
 }
 
 package_linux amd64

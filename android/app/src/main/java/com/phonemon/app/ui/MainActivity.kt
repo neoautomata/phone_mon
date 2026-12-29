@@ -164,18 +164,23 @@ class MainActivity : AppCompatActivity() {
 
     private val scanUnlockQrLauncher = registerForActivityResult(QrScannerActivity.Contract()) { raw ->
         if (raw == null) return@registerForActivityResult
-        val nowMs = System.currentTimeMillis()
+        val wallNowMs = System.currentTimeMillis()
+        val effectiveNowMs = try {
+            config.advanceUnlockClockHighWaterMs(wallNowMs)
+        } catch (_: IOException) {
+            UnlockQrVerifier.effectiveNowMs(wallNowMs, config.unlockClockHighWaterMs)
+        }
         val verifyResult = UnlockQrVerifier.verify(
             rawQr = raw,
             expectedDeviceId = config.deviceId,
             unlockPublicKeySpkiB64 = config.unlockPublicKeySpkiB64,
-            nowMs = nowMs,
+            nowMs = effectiveNowMs,
             isNonceUsed = { nonce -> config.isUnlockNonceUsed(nonce) }
         )
         when (verifyResult) {
             is UnlockQrVerifier.VerifyResult.Valid -> {
                 try {
-                    config.recordUsedUnlockNonce(verifyResult.nonce, verifyResult.issuedAtMs, nowMs)
+                    config.recordUsedUnlockNonce(verifyResult.nonce, verifyResult.issuedAtMs, effectiveNowMs)
                 } catch (e: IOException) {
                     txtResult.text = SyncProtocol.truncateStatus(
                         "Cannot save unlock state: ${e.message ?: e.javaClass.simpleName}"
@@ -185,6 +190,7 @@ class MainActivity : AppCompatActivity() {
                 unlockedUntilElapsedMs = SystemClock.elapsedRealtime() + UNLOCK_SESSION_MS
                 txtResult.text = "PhoneMon unlocked settings for this session."
                 applyLockUiState()
+                refreshStatus()
             }
             is UnlockQrVerifier.VerifyResult.Rejected -> {
                 txtResult.text = verifyResult.reason
@@ -293,6 +299,7 @@ class MainActivity : AppCompatActivity() {
             unlockedUntilElapsedMs = 0L
             txtResult.text = "PhoneMon locked settings."
             applyLockUiState()
+            refreshStatus()
         }
 
         editIngestUrl.setText(config.ingestBaseUrl)
@@ -398,7 +405,11 @@ class MainActivity : AppCompatActivity() {
             ioExecutor.execute {
                 val res = SyncRunner.ping(applicationContext)
                 runIfActive {
-                    txtResult.text = res.message
+                    txtResult.text = if (isSettingsLocked()) {
+                        if (res.success) "Connection OK" else "Connection failed"
+                    } else {
+                        res.message
+                    }
                     setNetworkButtonsEnabled(true)
                 }
             }
@@ -410,7 +421,11 @@ class MainActivity : AppCompatActivity() {
             ioExecutor.execute {
                 val res = SyncRunner.syncOnce(applicationContext)
                 runIfActive {
-                    txtResult.text = res.message
+                    txtResult.text = if (isSettingsLocked()) {
+                        if (res.success) "Sync completed" else "Sync failed. Will retry automatically."
+                    } else {
+                        res.message
+                    }
                     setNetworkButtonsEnabled(true)
                     refreshStatus()
                 }
@@ -1011,10 +1026,12 @@ class MainActivity : AppCompatActivity() {
 
             val grantedCount = listOf(usage, notif, access, batt).count { it }
             val integrityStatus = config.lastIntegrityStatus
-            val summaryText =
+            val unlockedSummaryText =
                 "Permissions: $grantedCount / 4 granted  •  Pending queue: $pending\n" +
                 "Last sync: $lastStatus\n" +
                 "DB integrity: $integrityStatus"
+            val lockedSummaryText =
+                "Permissions: $grantedCount / 4 granted\nMonitoring: Active"
             val certText =
                 "Client certificate (.p12): ${if (hasClientCert) "Loaded" else "None"}\n" +
                 "Custom CA (.pem): ${if (hasCustomCa) "Loaded" else "System CAs only"}"
@@ -1026,14 +1043,15 @@ class MainActivity : AppCompatActivity() {
             }
 
             runIfActive {
+                val locked = isSettingsLocked()
                 stylePermissionButton(btnUsageAccess, "Usage Access", usage)
                 stylePermissionButton(btnNotificationAccess, "Notification Access", notif)
                 stylePermissionButton(btnAccessibility, "Accessibility (PiP)", access)
                 stylePermissionButton(btnBatteryOpt, "Ignore Battery Opt", batt)
-                txtStatusSummary.text = summaryText
+                txtStatusSummary.text = if (locked) lockedSummaryText else unlockedSummaryText
                 txtCertStatus.text = certText
                 txtPairingStatus.text = pairText
-                if (isSettingsLocked()) {
+                if (locked) {
                     val configuredInterval = config.reportIntervalMinutes.toString()
                     if (editReportInterval.text.toString() != configuredInterval) {
                         editReportInterval.setText(configuredInterval)

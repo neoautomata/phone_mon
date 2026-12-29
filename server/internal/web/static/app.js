@@ -681,13 +681,7 @@ function renderCombinedHealthBar(container, headerHtml, devs) {
         devBtn.textContent = d.device_label || d.device_id;
         devBtn.title = `Inspect ${d.device_label || d.device_id} (${d.device_id})`;
         devBtn.addEventListener("click", () => {
-            pendingPeriodNav = null;
-            setMultiDeviceMenuOpen(false);
-            currentSelection = { kind: "device", id: d.device_id };
-            writePref(PREF_SELECTED_TARGET, serializeDashboardSelection(currentSelection));
-            syncDeviceSelectCustomOption();
-            renderMultiDevicePicker();
-            void loadTimeline();
+            jumpToSingleDevice(d.device_id);
         });
         const badgesSpan = document.createElement("span");
         badgesSpan.innerHTML = renderSingleDeviceBadgesHtml(d);
@@ -1916,9 +1910,7 @@ function renderSummary(data) {
                     })
                         .filter(Boolean)
                         .join("");
-                    return rows
-                        ? `<div class="detail-device-list">${rows}</div>`
-                        : "";
+                    return rows ? `<div class="detail-device-list">${rows}</div>` : "";
                 })()
                 : "";
             body.innerHTML =
@@ -2202,7 +2194,14 @@ function renderSummary(data) {
     requireElement("mediaTotalUnlocked").textContent = fmtDuration(mediaTotals.unlockedMs);
     const allMedia = displayMedia.slice(0, 60);
     renderTable("mediaSessionsWrap", allMedia, isMultiDevice
-        ? ["Time", "Device", "App", "Title / Artist", "State / Output", "Duration"]
+        ? [
+            "Time",
+            "Device",
+            "App",
+            "Title / Artist",
+            "State / Output",
+            "Duration",
+        ]
         : ["Time", "App", "Title / Artist", "State / Output", "Duration"], (s) => {
         const trackText = s.tracks.length > 0
             ? s.tracks.map((t) => escapeHtml(t)).join("<br>")

@@ -946,7 +946,9 @@
             ? "settings"
             : "dashboard";
         const parsedTarget = parseDashboardSelection(params.target ?? "");
-        const target = parsedTarget ? serializeDashboardSelection(parsedTarget) : "";
+        const target = parsedTarget
+            ? serializeDashboardSelection(parsedTarget)
+            : "";
         let date = "";
         const rawDate = (params.date ?? "").trim();
         if (rawDate && parseLocalDayRange(rawDate, 1) !== null) {
