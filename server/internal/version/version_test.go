@@ -159,3 +159,36 @@ func TestString(t *testing.T) {
 		t.Fatalf("String() is not cached consistently: first=%q second=%q", first, second)
 	}
 }
+
+func TestIsRollback(t *testing.T) {
+	tests := []struct {
+		name string
+		prev string
+		curr string
+		want bool
+	}{
+		{name: "empty previous", prev: "", curr: "2026.12.20_0900", want: false},
+		{name: "empty current", prev: "2026.12.28_1200", curr: "", want: false},
+		{name: "identical build version", prev: "2026.12.28_1200-abc1234", curr: "2026.12.28_1200-abc1234", want: false},
+		{name: "build timestamp upgrade", prev: "2026.12.20_0900-1111111", curr: "2026.12.28_1200-2222222", want: false},
+		{name: "build timestamp rollback", prev: "2026.12.28_1200-2222222", curr: "2026.12.20_0900-1111111", want: true},
+		{name: "same commit hash built earlier is not rollback", prev: "2026.12.28_1205-abc1234", curr: "2026.12.28_1200-ABC1234", want: false},
+		{name: "build timestamp to legacy semver is rollback", prev: "2026.12.28_1200-abc1234", curr: "1.2.3", want: true},
+		{name: "legacy semver to build timestamp is upgrade", prev: "1.2.3", curr: "2026.12.28_1200-abc1234", want: false},
+		{name: "semver rollback major", prev: "2.0.0", curr: "1.9.9", want: true},
+		{name: "semver rollback minor", prev: "1.5.0", curr: "v1.4.9", want: true},
+		{name: "semver rollback patch", prev: "1.5.2", curr: "1.5.1", want: true},
+		{name: "semver upgrade", prev: "1.5.2", curr: "1.5.3", want: false},
+		{name: "semver two-part equal", prev: "1.5.0", curr: "1.5", want: false},
+		{name: "unparseable test version ignored", prev: "2026.12.28_1200-abc1234", curr: "0.0.0-test", want: false},
+		{name: "unknown string ignored", prev: "dev", curr: "2026.12.20_0900", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsRollback(tc.prev, tc.curr); got != tc.want {
+				t.Fatalf("IsRollback(%q, %q) = %v, want %v", tc.prev, tc.curr, got, tc.want)
+			}
+		})
+	}
+}

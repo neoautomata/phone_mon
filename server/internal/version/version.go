@@ -3,7 +3,9 @@ package version
 
 import (
 	"os"
+	"regexp"
 	"runtime/debug"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -12,6 +14,11 @@ import (
 const (
 	timeLayout      = "2006.01.02_1504"
 	shortHashLength = 7
+)
+
+var (
+	buildVersionRe = regexp.MustCompile(`^(\d{4}\.\d{2}\.\d{2}_\d{4})(?:-([0-9a-fA-F]{4,40}))?$`)
+	semverRe       = regexp.MustCompile(`^(\d+)\.(\d+)(?:\.(\d+))?$`)
 )
 
 // Version holds the build version injected with -ldflags at link time.
@@ -114,4 +121,68 @@ func executableModTime() (time.Time, error) {
 		return time.Time{}, err
 	}
 	return st.ModTime().UTC(), nil
+}
+
+func normalizeToken(raw string) string {
+	trimmed := strings.TrimSpace(raw)
+	if len(trimmed) >= 2 && (trimmed[0] == 'v' || trimmed[0] == 'V') && trimmed[1] >= '0' && trimmed[1] <= '9' {
+		return trimmed[1:]
+	}
+	return trimmed
+}
+
+// IsRollback reports whether current is strictly older than previous across PhoneMon
+// build-timestamp (YYYY.MM.DD_HHMM[-hash]) and semver (X.Y[.Z]) version formats.
+// It returns false when either version is empty, unparseable, equal, or from the same commit hash.
+func IsRollback(previous, current string) bool {
+	prev := normalizeToken(previous)
+	curr := normalizeToken(current)
+	if prev == "" || curr == "" || strings.EqualFold(prev, curr) {
+		return false
+	}
+
+	prevBuild := buildVersionRe.FindStringSubmatch(prev)
+	currBuild := buildVersionRe.FindStringSubmatch(curr)
+	if prevBuild != nil && currBuild != nil {
+		prevTs, prevHash := prevBuild[1], strings.ToLower(prevBuild[2])
+		currTs, currHash := currBuild[1], strings.ToLower(currBuild[2])
+		if prevHash != "" && currHash != "" && prevHash == currHash {
+			return false
+		}
+		return currTs < prevTs
+	}
+
+	prevSem := semverRe.FindStringSubmatch(prev)
+	currSem := semverRe.FindStringSubmatch(curr)
+	if prevBuild != nil && currSem != nil {
+		return true
+	}
+	if prevSem != nil && currBuild != nil {
+		return false
+	}
+	if prevSem != nil && currSem != nil {
+		for i := 1; i <= 3; i++ {
+			p := parseSemverPart(prevSem[i])
+			c := parseSemverPart(currSem[i])
+			if c < p {
+				return true
+			}
+			if c > p {
+				return false
+			}
+		}
+		return false
+	}
+	return false
+}
+
+func parseSemverPart(s string) int {
+	if s == "" {
+		return 0
+	}
+	v, err := strconv.Atoi(s)
+	if err != nil {
+		return 0
+	}
+	return v
 }

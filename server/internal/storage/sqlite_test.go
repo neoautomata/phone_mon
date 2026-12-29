@@ -7,6 +7,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"phone_mon/server/internal/model"
@@ -1950,7 +1951,7 @@ func TestDeviceReportIntervalAndMetadataPersistence(t *testing.T) {
 		t.Fatalf("unexpected device summary: %+v", devs[0])
 	}
 
-	if err := store.UpdateDeviceMetadata(ctx, "linux-1", "2026.12.24_1500-def5678", "", ""); err != nil {
+	if err := store.UpdateDeviceMetadata(ctx, "linux-1", "2026.12.24_1500-def5678", "", "", base+250000); err != nil {
 		t.Fatalf("UpdateDeviceMetadata: %v", err)
 	}
 	// The latest heartbeat still has the older version. A newer heartbeat updates it.
@@ -2070,5 +2071,95 @@ func TestRecordSignedRejection(t *testing.T) {
 	}
 	if len(events) != 3 {
 		t.Fatalf("expected tamper event count to remain 3 after replay rollback, got %d", len(events))
+	}
+}
+
+func TestVersionRollbackRecordsTamperEvent(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	// Initial report at 2026.12.28_1200-bbbbbbb.
+	b1 := sampleBatch("dev-ver", "b-ver-1", base)
+	b1.AppSessions = nil
+	b1.PipSessions = nil
+	b1.MediaSessions = nil
+	b1.Heartbeat = &model.Heartbeat{
+		TimestampMs:        base + 1000,
+		UsageAccessGranted: true,
+		AppVersion:         "2026.12.28_1200-bbbbbbb",
+		Source:             "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, b1, "cn-ver", base+2000); err != nil {
+		t.Fatalf("SaveBatch b1: %v", err)
+	}
+
+	// Same commit built slightly earlier must not alert.
+	b2 := sampleBatch("dev-ver", "b-ver-2", base+60000)
+	b2.AppSessions = nil
+	b2.PipSessions = nil
+	b2.MediaSessions = nil
+	b2.Heartbeat = &model.Heartbeat{
+		TimestampMs:        base + 61000,
+		UsageAccessGranted: true,
+		AppVersion:         "2026.12.28_1158-bbbbbbb",
+		Source:             "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, b2, "cn-ver", base+62000); err != nil {
+		t.Fatalf("SaveBatch b2: %v", err)
+	}
+	events, err := store.ListTamperEventsFiltered(ctx, "dev-ver", "version_rollback", 10)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("expected 0 version_rollback events for same commit, got %+v err=%v", events, err)
+	}
+
+	// Report rollback to older version records one version_rollback tamper event.
+	b3 := sampleBatch("dev-ver", "b-ver-3", base+120000)
+	b3.AppSessions = nil
+	b3.PipSessions = nil
+	b3.MediaSessions = nil
+	b3.Heartbeat = &model.Heartbeat{
+		TimestampMs:        base + 121000,
+		UsageAccessGranted: true,
+		AppVersion:         "2026.12.20_0900-aaaaaaa",
+		Source:             "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, b3, "cn-ver", base+122000); err != nil {
+		t.Fatalf("SaveBatch b3: %v", err)
+	}
+	events, err = store.ListTamperEventsFiltered(ctx, "dev-ver", "version_rollback", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected 1 version_rollback event after report rollback, got %+v err=%v", events, err)
+	}
+	if !strings.Contains(events[0].Details, "2026.12.28_1158-bbbbbbb") || !strings.Contains(events[0].Details, "2026.12.20_0900-aaaaaaa") {
+		t.Fatalf("unexpected version_rollback details: %q", events[0].Details)
+	}
+
+	// Repeating the same older version must not spam duplicate alerts.
+	b4 := sampleBatch("dev-ver", "b-ver-4", base+180000)
+	b4.AppSessions = nil
+	b4.PipSessions = nil
+	b4.MediaSessions = nil
+	b4.Heartbeat = &model.Heartbeat{
+		TimestampMs:        base + 181000,
+		UsageAccessGranted: true,
+		AppVersion:         "2026.12.20_0900-aaaaaaa",
+		Source:             "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, b4, "cn-ver", base+182000); err != nil {
+		t.Fatalf("SaveBatch b4: %v", err)
+	}
+	events, err = store.ListTamperEventsFiltered(ctx, "dev-ver", "version_rollback", 10)
+	if err != nil || len(events) != 1 {
+		t.Fatalf("expected 1 version_rollback event after repeat, got %+v err=%v", events, err)
+	}
+
+	// Rollback via UpdateDeviceMetadata (ping/pair path) also records version_rollback.
+	if err := store.UpdateDeviceMetadata(ctx, "dev-ver", "2026.12.15_0800-9999999", "", "", base+240000); err != nil {
+		t.Fatalf("UpdateDeviceMetadata rollback: %v", err)
+	}
+	events, err = store.ListTamperEventsFiltered(ctx, "dev-ver", "version_rollback", 10)
+	if err != nil || len(events) != 2 {
+		t.Fatalf("expected 2 version_rollback events after ping rollback, got %+v err=%v", events, err)
 	}
 }

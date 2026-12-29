@@ -10,10 +10,12 @@ import (
 	"os"
 	"strings"
 	"sync"
+	"time"
 
 	_ "modernc.org/sqlite"
 
 	"phone_mon/server/internal/model"
+	"phone_mon/server/internal/version"
 )
 
 const sqlitePragmas = "_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
@@ -79,7 +81,7 @@ type Store interface {
 	SetDeviceReportInterval(ctx context.Context, deviceID string, intervalMinutes int) error
 	GetDeviceReportInterval(ctx context.Context, deviceID string) (int, error)
 	GetDevicePlatform(ctx context.Context, deviceID string) (platform, deviceClass string, err error)
-	UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string) error
+	UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string, nowMs int64) error
 	QueryProfileSessions(ctx context.Context, profileID string, startMs, endMs int64) (
 		[]model.AppSession, []model.PipSession, []model.MediaSession, error,
 	)
@@ -768,13 +770,14 @@ func (s *SQLiteStore) saveBatchInternal(
 	var (
 		existingCN          string
 		lastReportedPointMs int64
+		existingAppVersion  string
 		deviceExists        bool
 	)
 	err = tx.QueryRowContext(
 		ctx,
-		`SELECT client_cert_cn, last_reported_point_ms FROM devices WHERE device_id = ?`,
+		`SELECT client_cert_cn, last_reported_point_ms, app_version FROM devices WHERE device_id = ?`,
 		batch.DeviceID,
-	).Scan(&existingCN, &lastReportedPointMs)
+	).Scan(&existingCN, &lastReportedPointMs, &existingAppVersion)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return false, fmt.Errorf("query device metadata: %w", err)
 	}
@@ -891,6 +894,18 @@ func (s *SQLiteStore) saveBatchInternal(
 			batch.DeviceID, receivedAtMs, "db_integrity_tampered", strings.TrimSpace(alert),
 		); err != nil {
 			return false, fmt.Errorf("insert integrity alert: %w", err)
+		}
+	}
+
+	if deviceExists && version.IsRollback(existingAppVersion, latestAppVersion) {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+			 VALUES (?, ?, ?, ?)`,
+			batch.DeviceID, receivedAtMs, "version_rollback",
+			fmt.Sprintf("client version rolled back from %s to %s", existingAppVersion, latestAppVersion),
+		); err != nil {
+			return false, fmt.Errorf("insert version_rollback tamper event: %w", err)
 		}
 	}
 
@@ -2279,18 +2294,48 @@ func (s *SQLiteStore) GetDevicePlatform(ctx context.Context, deviceID string) (s
 	return platform, deviceClass, nil
 }
 
-// UpdateDeviceMetadata updates non-empty version and platform metadata for an existing device.
-func (s *SQLiteStore) UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string) error {
+// UpdateDeviceMetadata updates non-empty version and platform metadata for an existing device
+// and records a version_rollback tamper event when appVersion is older than the previous version.
+func (s *SQLiteStore) UpdateDeviceMetadata(ctx context.Context, deviceID, appVersion, platform, deviceClass string, nowMs int64) (retErr error) {
 	appVersion = strings.TrimSpace(appVersion)
 	platform = strings.TrimSpace(platform)
 	deviceClass = strings.TrimSpace(deviceClass)
 	if appVersion == "" && platform == "" && deviceClass == "" {
 		return nil
 	}
+	if nowMs <= 0 {
+		nowMs = time.Now().UnixMilli()
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	res, err := s.db.ExecContext(
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin update device metadata tx: %w", err)
+	}
+	defer func() {
+		if retErr == nil {
+			return
+		}
+		if rbErr := tx.Rollback(); rbErr != nil && !errors.Is(rbErr, sql.ErrTxDone) {
+			retErr = fmt.Errorf("rollback update device metadata tx: %w", rbErr)
+		}
+	}()
+
+	var existingAppVersion string
+	err = tx.QueryRowContext(
+		ctx,
+		`SELECT app_version FROM devices WHERE device_id = ?`,
+		deviceID,
+	).Scan(&existingAppVersion)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return fmt.Errorf("query existing device version: %w", err)
+	}
+
+	if _, err := tx.ExecContext(
 		ctx,
 		`UPDATE devices SET
 			app_version = CASE WHEN ? != '' THEN ? ELSE app_version END,
@@ -2301,16 +2346,24 @@ func (s *SQLiteStore) UpdateDeviceMetadata(ctx context.Context, deviceID, appVer
 		platform, platform,
 		deviceClass, deviceClass,
 		deviceID,
-	)
-	if err != nil {
+	); err != nil {
 		return fmt.Errorf("update device metadata: %w", err)
 	}
-	affected, err := res.RowsAffected()
-	if err != nil {
-		return fmt.Errorf("read updated device rows: %w", err)
+
+	if version.IsRollback(existingAppVersion, appVersion) {
+		if _, err := tx.ExecContext(
+			ctx,
+			`INSERT INTO tamper_events(device_id, timestamp_ms, event_type, details)
+			 VALUES (?, ?, ?, ?)`,
+			deviceID, nowMs, "version_rollback",
+			fmt.Sprintf("client version rolled back from %s to %s", existingAppVersion, appVersion),
+		); err != nil {
+			return fmt.Errorf("insert version_rollback tamper event: %w", err)
+		}
 	}
-	if affected == 0 {
-		return ErrNotFound
+
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit update device metadata tx: %w", err)
 	}
 	return nil
 }

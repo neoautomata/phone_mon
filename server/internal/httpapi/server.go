@@ -546,7 +546,7 @@ func handleIngestPing(
 		}
 		if pairedVerified && store != nil {
 			if appVer := strings.TrimSpace(r.URL.Query().Get("app_version")); appVer != "" && len(appVer) <= 256 {
-				if err := store.UpdateDeviceMetadata(r.Context(), deviceID, appVer, "", ""); err != nil && !errors.Is(err, storage.ErrNotFound) {
+				if err := store.UpdateDeviceMetadata(r.Context(), deviceID, appVer, "", "", nowMs); err != nil && !errors.Is(err, storage.ErrNotFound) {
 					log.Printf("phonemon: update ping app_version failed for device=%s: %v", deviceID, err)
 				}
 			}
@@ -956,7 +956,7 @@ func handleIngestPair(
 			return
 		}
 
-		if err := store.UpdateDeviceMetadata(r.Context(), req.DeviceID, req.AppVersion, req.Platform, req.DeviceClass); err != nil && !errors.Is(err, storage.ErrNotFound) {
+		if err := store.UpdateDeviceMetadata(r.Context(), req.DeviceID, req.AppVersion, req.Platform, req.DeviceClass, nowMs); err != nil && !errors.Is(err, storage.ErrNotFound) {
 			log.Printf("phonemon: update paired device metadata failed for device=%s: %v", req.DeviceID, err)
 		}
 
