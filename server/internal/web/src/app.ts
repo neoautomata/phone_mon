@@ -2186,7 +2186,7 @@ function renderSummary(data: TimelineSummary): void {
 
 	const fmtDetailApp = (pkg: string, durMs: number): string => {
 		const label = appLabels.get(pkg) || pkg;
-		return `<span class="detail-app-name" title="${escapeHtml(pkg)}">${escapeHtml(label)}</span> (${fmtDuration(durMs)})`;
+		return `<span class="detail-chip" title="${escapeHtml(pkg)}"><span class="detail-chip-name">${escapeHtml(label)}</span><span class="detail-chip-dur">${fmtDuration(durMs)}</span></span>`;
 	};
 
 	const barColsByIdx: HTMLElement[][] = buckets.map(() => []);
@@ -2430,22 +2430,27 @@ function renderSummary(data: TimelineSummary): void {
 				});
 			const appList = sortBucketEntries(b.apps)
 				.map(([k, v]) => fmtDetailApp(k, v))
-				.join(", ");
+				.join("");
 			const pipList = sortBucketEntries(b.pip_apps)
 				.map(([k, v]) => fmtDetailApp(k, v))
-				.join(", ");
+				.join("");
 			const lockedList = sortBucketEntries(b.locked_apps)
 				.map(([k, v]) => fmtDetailApp(k, v))
-				.join(", ");
-			const mediaTitleList = (b.media_titles ?? []).map(escapeHtml).join(", ");
+				.join("");
+			const mediaTitleList = (b.media_titles ?? [])
+				.map((t) => `<div class="detail-stacked-item">${escapeHtml(t)}</div>`)
+				.join("");
 			const disabledList = (b.disabled_permissions ?? [])
 				.map(escapeHtml)
 				.join(", ");
 			const tamperList = (b.tamper_events ?? [])
 				.slice()
 				.sort((a, c) => c.timestamp_ms - a.timestamp_ms || c.id - a.id)
-				.map((ev) => `${escapeHtml(ev.event_type)}: ${escapeHtml(ev.details)}`)
-				.join(", ");
+				.map(
+					(ev) =>
+						`<div class="detail-stacked-item"><span class="mono">${escapeHtml(ev.event_type)}</span>: ${escapeHtml(ev.details)}</div>`,
+				)
+				.join("");
 			const statusPillCls =
 				st === "alive"
 					? "ok"
@@ -2488,7 +2493,7 @@ function renderSummary(data: TimelineSummary): void {
 									.sort((a, c) => c[1] - a[1])
 									.slice(0, 4)
 									.map(([pkg, ms]) => fmtDetailApp(pkg, ms))
-									.join(", ");
+									.join("");
 								const devSt =
 									db.status === "alive" ||
 									db.status === "degraded" ||
@@ -2513,8 +2518,11 @@ function renderSummary(data: TimelineSummary): void {
 								if ((db.hotspot_ms || 0) > 0)
 									devMetrics.push(`Hotspot ${fmtDuration(db.hotspot_ms)}`);
 								const devTamper = (db.tamper_events ?? [])
-									.map((ev) => `${escapeHtml(ev.event_type)}`)
-									.join(", ");
+									.map(
+										(ev) =>
+											`<span class="pill warn">${escapeHtml(ev.event_type)}</span>`,
+									)
+									.join("");
 								return (
 									`<div class="detail-device-row">` +
 									renderDeviceChip(dt.device_id) +
@@ -2522,10 +2530,10 @@ function renderSummary(data: TimelineSummary): void {
 									(devMetrics.length > 0
 										? `<span>${devMetrics.join(" · ")}</span>`
 										: '<span class="section-hint">Idle</span>') +
-									(devApps ? `<span>${devApps}</span>` : "") +
-									(devTamper
-										? `<span class="pill warn">${devTamper}</span>`
+									(devApps
+										? `<div class="detail-chip-list">${devApps}</div>`
 										: "") +
+									devTamper +
 									`</div>`
 								);
 							})
@@ -2545,19 +2553,19 @@ function renderSummary(data: TimelineSummary): void {
 				`</div>` +
 				perDeviceDetailHtml +
 				(tamperList
-					? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong> <span class="mono">${tamperList}</span></div>`
+					? `<div class="detail-alert-row"><strong>Audit / Integrity:</strong><div class="detail-stacked-list">${tamperList}</div></div>`
 					: "") +
 				(appList
-					? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><span>${appList}</span></div>`
+					? `<div class="detail-list-row"><span class="detail-list-label">Apps:</span><div class="detail-chip-list">${appList}</div></div>`
 					: "") +
 				(pipList
-					? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><span>${pipList}</span></div>`
+					? `<div class="detail-list-row"><span class="detail-list-label">PiP:</span><div class="detail-chip-list">${pipList}</div></div>`
 					: "") +
 				(lockedList
-					? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><span>${lockedList}</span></div>`
+					? `<div class="detail-list-row"><span class="detail-list-label">Locked media:</span><div class="detail-chip-list">${lockedList}</div></div>`
 					: "") +
 				(mediaTitleList
-					? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><span>${mediaTitleList}</span></div>`
+					? `<div class="detail-list-row"><span class="detail-list-label">Media:</span><div class="detail-stacked-list">${mediaTitleList}</div></div>`
 					: "");
 		}
 		const unlockBtn = headerMeta.querySelector<HTMLButtonElement>(
@@ -2876,25 +2884,40 @@ function renderSummary(data: TimelineSummary): void {
 			? ["Time", "Device", "Details", "Duration"]
 			: ["Time", "Details", "Duration"],
 		(s) => {
-			const underDesc =
+			const pipTitle = escapeHtml(s.pip_app_label || s.pip_package);
+			const sourceBadge =
+				s.sources.length > 0
+					? `<span class="pip-source-tag">${escapeHtml(s.sources.join(", "))}</span>`
+					: "";
+			const underHtml =
 				s.under_apps.length <= 1
-					? s.under_apps[0]?.app_label || "Home / System"
-					: s.under_apps
-							.map((u) => `${u.app_label} (${fmtDuration(u.duration_ms)})`)
-							.join(", ");
-			const sourceSuffix =
-				s.sources.length > 0 ? ` (${s.sources.join(", ")})` : "";
-			const desc = `${s.pip_app_label || s.pip_package} over ${underDesc}${sourceSuffix}`;
+					? (() => {
+							const only = s.under_apps[0];
+							const uPkg = only?.package_name || "Home / System";
+							const uLabel = only?.app_label || "Home / System";
+							return `<div class="pip-under-list"><div class="pip-under-row" title="${escapeHtml(uPkg)}"><span class="pip-under-name">over ${escapeHtml(uLabel)}</span></div></div>`;
+						})()
+					: `<div class="pip-under-list">${s.under_apps
+							.map(
+								(u) =>
+									`<div class="pip-under-row" title="${escapeHtml(u.package_name || "Home / System")}"><span class="pip-under-name">${escapeHtml(u.app_label)}</span><span class="pip-under-dur">${fmtDuration(u.duration_ms)}</span></div>`,
+							)
+							.join("")}</div>`;
+			const detailsCell =
+				`<div class="pip-session-details">` +
+				`<div class="pip-session-head" title="${escapeHtml(s.pip_package)}"><span class="app-title">${pipTitle}</span>${sourceBadge}</div>` +
+				underHtml +
+				`</div>`;
 			return isMultiDevice
 				? [
 						`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
 						renderDeviceChip(s.device_id),
-						escapeHtml(desc),
+						detailsCell,
 						`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
 					]
 				: [
 						`${fmtDateTime(s.start_ms, multiDay)}-${fmtClock(s.end_ms)}`,
-						escapeHtml(desc),
+						detailsCell,
 						`<span class="col-dur">${fmtDuration(s.duration_ms)}</span>`,
 					];
 		},
@@ -2967,7 +2990,7 @@ function renderSummary(data: TimelineSummary): void {
 		(s) => {
 			const trackText =
 				s.tracks.length > 0
-					? s.tracks.map((t) => escapeHtml(t)).join("<br>")
+					? `<div class="media-track-list">${s.tracks.map((t) => `<div class="media-track-item">${escapeHtml(t)}</div>`).join("")}</div>`
 					: '<span class="section-hint">—</span>';
 			const statePills =
 				s.screen_state === "mixed"
@@ -2975,11 +2998,10 @@ function renderSummary(data: TimelineSummary): void {
 					: s.screen_state === "locked"
 						? '<span class="pill stale">Locked</span>'
 						: '<span class="pill ok">Unlocked</span>';
-			const outputText = s.audio_outputs.join(", ");
-			const outputLabel = outputText
-				? `<span class="mono">${escapeHtml(outputText)}</span>`
-				: "";
-			const stateCell = `<div class="media-state-cell">${statePills}${outputLabel}</div>`;
+			const outputLabels = s.audio_outputs
+				.map((o) => `<span class="output-tag mono">${escapeHtml(o)}</span>`)
+				.join("");
+			const stateCell = `<div class="media-state-cell">${statePills}${outputLabels}</div>`;
 			const appCell = `<div class="app-cell" title="${escapeHtml(s.package_name)}"><div class="app-title">${escapeHtml(s.app_label || s.package_name)}</div><div class="app-pkg">${escapeHtml(s.package_name)}</div></div>`;
 			return isMultiDevice
 				? [
