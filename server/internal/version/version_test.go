@@ -192,3 +192,36 @@ func TestIsRollback(t *testing.T) {
 		})
 	}
 }
+
+func TestIsParseable(t *testing.T) {
+	tests := []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{name: "build version with hash", raw: "2026.12.28_1200-2222222", want: true},
+		{name: "build version without hash", raw: "2026.12.28_1200", want: true},
+		{name: "build version with v prefix and spaces", raw: " v2026.12.28_1200-AbCdEf1 ", want: true},
+		{name: "build version with 40 char hash", raw: "2026.12.28_1200-0123456789abcdef0123456789abcdef01234567", want: true},
+		{name: "build version with short 3 char hash", raw: "2026.12.28_1200-abc", want: false},
+		{name: "semver 3 part", raw: "1.2.3", want: true},
+		{name: "semver 2 part", raw: "1.2", want: true},
+		{name: "semver with v prefix", raw: "v1.2.3", want: true},
+		{name: "semver with uppercase V prefix", raw: "V2.0", want: true},
+		{name: "empty", raw: "", want: false},
+		{name: "whitespace only", raw: "   ", want: false},
+		{name: "dev string", raw: "dev", want: false},
+		{name: "test semver suffix", raw: "0.0.0-test", want: false},
+		{name: "single v prefix", raw: "v", want: false},
+		{name: "single integer", raw: "1", want: false},
+		{name: "four part version", raw: "1.2.3.4", want: false},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := IsParseable(tc.raw); got != tc.want {
+				t.Fatalf("IsParseable(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

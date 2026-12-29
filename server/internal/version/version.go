@@ -131,6 +131,15 @@ func normalizeToken(raw string) string {
 	return trimmed
 }
 
+// IsParseable reports whether raw matches the build-timestamp or semver version format.
+func IsParseable(raw string) bool {
+	tok := normalizeToken(raw)
+	if tok == "" {
+		return false
+	}
+	return buildVersionRe.MatchString(tok) || semverRe.MatchString(tok)
+}
+
 // IsRollback reports whether current is strictly older than previous across PhoneMon
 // build-timestamp (YYYY.MM.DD_HHMM[-hash]) and semver (X.Y[.Z]) version formats.
 // It returns false when either version is empty, unparseable, equal, or from the same commit hash.

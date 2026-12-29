@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -2161,5 +2162,136 @@ func TestVersionRollbackRecordsTamperEvent(t *testing.T) {
 	events, err = store.ListTamperEventsFiltered(ctx, "dev-ver", "version_rollback", 10)
 	if err != nil || len(events) != 2 {
 		t.Fatalf("expected 2 version_rollback events after ping rollback, got %+v err=%v", events, err)
+	}
+}
+
+func TestUnparseableVersionPreservesRollbackBaseline(t *testing.T) {
+	store := openTestStore(t)
+	ctx := context.Background()
+	base := int64(1700000000000)
+
+	readStoredAppVersion := func(t *testing.T, deviceID string) string {
+		t.Helper()
+		var got string
+		if err := store.db.QueryRowContext(
+			ctx,
+			`SELECT app_version FROM devices WHERE device_id = ?`,
+			deviceID,
+		).Scan(&got); err != nil {
+			t.Fatalf("query devices.app_version for %s: %v", deviceID, err)
+		}
+		return got
+	}
+
+	const baseline = "2026.12.28_1200-2222222"
+	const older = "2026.12.20_0900-1111111"
+
+	cases := []struct {
+		name        string
+		deviceID    string
+		unparseable string
+		viaMetadata bool
+	}{
+		{name: "save batch dev", deviceID: "dev-unp-batch-dev", unparseable: "dev", viaMetadata: false},
+		{name: "save batch test", deviceID: "dev-unp-batch-test", unparseable: "0.0.0-test", viaMetadata: false},
+		{name: "metadata dev", deviceID: "dev-unp-meta-dev", unparseable: "dev", viaMetadata: true},
+		{name: "metadata test", deviceID: "dev-unp-meta-test", unparseable: "0.0.0-test", viaMetadata: true},
+	}
+
+	for i, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			initBatch := sampleBatch(tc.deviceID, fmt.Sprintf("b-init-%d", i), base)
+			initBatch.AppSessions = nil
+			initBatch.PipSessions = nil
+			initBatch.MediaSessions = nil
+			initBatch.Heartbeat = &model.Heartbeat{
+				TimestampMs:        base + 1000,
+				UsageAccessGranted: true,
+				AppVersion:         baseline,
+				Source:             "periodic",
+			}
+			if _, err := store.SaveBatch(ctx, initBatch, "cn-"+tc.deviceID, base+2000); err != nil {
+				t.Fatalf("SaveBatch init: %v", err)
+			}
+
+			sendVersion := func(step string, ts int64, ver string) {
+				if tc.viaMetadata {
+					if err := store.UpdateDeviceMetadata(ctx, tc.deviceID, ver, "", "", ts); err != nil {
+						t.Fatalf("UpdateDeviceMetadata(%s): %v", step, err)
+					}
+					return
+				}
+				b := sampleBatch(tc.deviceID, fmt.Sprintf("b-%s-%d", step, i), ts)
+				b.AppSessions = nil
+				b.PipSessions = nil
+				b.MediaSessions = nil
+				b.Heartbeat = &model.Heartbeat{
+					TimestampMs:        ts + 1000,
+					UsageAccessGranted: true,
+					AppVersion:         ver,
+					Source:             "periodic",
+				}
+				if _, err := store.SaveBatch(ctx, b, "cn-"+tc.deviceID, ts+2000); err != nil {
+					t.Fatalf("SaveBatch(%s): %v", step, err)
+				}
+			}
+
+			sendVersion("unparseable", base+60000, tc.unparseable)
+
+			if got := readStoredAppVersion(t, tc.deviceID); got != baseline {
+				t.Fatalf("devices.app_version = %q after %q, want preserved baseline %q", got, tc.unparseable, baseline)
+			}
+			events, err := store.ListTamperEventsFiltered(ctx, tc.deviceID, "version_rollback", 10)
+			if err != nil {
+				t.Fatalf("ListTamperEventsFiltered after unparseable: %v", err)
+			}
+			if len(events) != 1 {
+				t.Fatalf("expected 1 version_rollback event after unparseable version, got %+v", events)
+			}
+			if !strings.Contains(events[0].Details, tc.unparseable) || !strings.Contains(events[0].Details, baseline) {
+				t.Fatalf("unexpected unparseable rollback details: %q", events[0].Details)
+			}
+
+			sendVersion("older", base+120000, older)
+
+			if got := readStoredAppVersion(t, tc.deviceID); got != older {
+				t.Fatalf("devices.app_version = %q after %q, want %q", got, older, older)
+			}
+			events, err = store.ListTamperEventsFiltered(ctx, tc.deviceID, "version_rollback", 10)
+			if err != nil {
+				t.Fatalf("ListTamperEventsFiltered after older: %v", err)
+			}
+			if len(events) != 2 {
+				t.Fatalf("expected 2 version_rollback events after subsequent older version, got %+v", events)
+			}
+			if !strings.Contains(events[0].Details, baseline) || !strings.Contains(events[0].Details, older) {
+				t.Fatalf("unexpected subsequent rollback details: %q", events[0].Details)
+			}
+		})
+	}
+
+	// Upgrading from an initial unparseable version to a parseable baseline must not alert.
+	bInitUnp := sampleBatch("dev-unp-initial", "b-unp-0", base)
+	bInitUnp.AppSessions = nil
+	bInitUnp.PipSessions = nil
+	bInitUnp.MediaSessions = nil
+	bInitUnp.Heartbeat = &model.Heartbeat{
+		TimestampMs:        base + 1000,
+		UsageAccessGranted: true,
+		AppVersion:         "dev",
+		Source:             "periodic",
+	}
+	if _, err := store.SaveBatch(ctx, bInitUnp, "cn-unp-init", base+2000); err != nil {
+		t.Fatalf("SaveBatch initial unparseable: %v", err)
+	}
+	if err := store.UpdateDeviceMetadata(ctx, "dev-unp-initial", baseline, "", "", base+60000); err != nil {
+		t.Fatalf("UpdateDeviceMetadata upgrade from unparseable: %v", err)
+	}
+	if got := readStoredAppVersion(t, "dev-unp-initial"); got != baseline {
+		t.Fatalf("devices.app_version = %q after upgrade, want %q", got, baseline)
+	}
+	events, err := store.ListTamperEventsFiltered(ctx, "dev-unp-initial", "version_rollback", 10)
+	if err != nil || len(events) != 0 {
+		t.Fatalf("expected 0 version_rollback events when upgrading from unparseable, got %+v err=%v", events, err)
 	}
 }

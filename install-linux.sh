@@ -92,22 +92,20 @@ else
   )
 
   compute_build_version() {
-    local ts commit line epoch
+    local ts commit line
     if command -v git >/dev/null 2>&1; then
-      line="$(git -C "$ROOT_DIR" log -1 --format='%ct %h' -- \
+      line="$(TZ=UTC0 git -C "$ROOT_DIR" log -1 --format='%cd %h' --date='format-local:%Y.%m.%d_%H%M' -- \
         desktop/go.mod desktop/go.sum desktop/cmd/phonemon-agentd desktop/cmd/phonemonctl \
         desktop/internal/clock desktop/internal/config desktop/internal/crypto desktop/internal/linux \
         desktop/internal/localui desktop/internal/runner desktop/internal/store desktop/internal/syncclient \
         desktop/internal/tracker desktop/internal/updater desktop/internal/version desktop/internal/wire \
         install-linux.sh 2>/dev/null || true)"
-      if [[ "$line" =~ ^([0-9]+)[[:space:]]+([0-9a-fA-F]+)$ ]]; then
-        epoch="${BASH_REMATCH[1]}"
+      if [[ "$line" =~ ^([0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4})[[:space:]]+([0-9a-fA-F]+)$ ]]; then
+        ts="${BASH_REMATCH[1]}"
         commit="${BASH_REMATCH[2]:0:7}"
-        ts="$(date -u -d "@${epoch}" +%Y.%m.%d_%H%M 2>/dev/null || true)"
-        if [[ -n "$ts" ]]; then
-          echo "${ts}-${commit,,}"
-          return
-        fi
+        commit="$(printf '%s' "$commit" | tr '[:upper:]' '[:lower:]')"
+        echo "${ts}-${commit}"
+        return
       fi
     fi
     date -u +%Y.%m.%d_%H%M

@@ -2132,7 +2132,7 @@ func writeJSON(w http.ResponseWriter, status int, payload any) {
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
 	// The handler cannot recover write errors after it sends the response headers.
-	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter -- writeJSON writes JSON-encoded bytes with application/json and nosniff.
+	// nosemgrep: go.lang.security.audit.xss.no-direct-write-to-responsewriter.no-direct-write-to-responsewriter -- writeJSON writes JSON-encoded bytes with application/json and nosniff.
 	_, _ = w.Write(data)
 }
 

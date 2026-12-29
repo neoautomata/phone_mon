@@ -171,7 +171,7 @@ body {
 
 .btn-icon.active {
   border-color: var(--color-screen);
-  background: rgba(59, 130, 246, 0.22);
+  background: var(--color-screen);
   color: #ffffff;
 }
 
@@ -183,7 +183,7 @@ body {
 
 #multiDeviceBtn.active {
   border-color: var(--color-screen);
-  background: rgba(59, 130, 246, 0.22);
+  background: var(--color-screen);
   color: #ffffff;
 }
 

@@ -22,17 +22,15 @@ for cmd in go tar sha256sum python3; do
 done
 
 compute_subtree_version() {
-  local ts commit line epoch
+  local ts commit line
   if command -v git >/dev/null 2>&1; then
-    line="$(git -C "$ROOT_DIR" log -1 --format='%ct %h' -- "$@" 2>/dev/null || true)"
-    if [[ "$line" =~ ^([0-9]+)[[:space:]]+([0-9a-fA-F]+)$ ]]; then
-      epoch="${BASH_REMATCH[1]}"
+    line="$(TZ=UTC0 git -C "$ROOT_DIR" log -1 --format='%cd %h' --date='format-local:%Y.%m.%d_%H%M' -- "$@" 2>/dev/null || true)"
+    if [[ "$line" =~ ^([0-9]{4}\.[0-9]{2}\.[0-9]{2}_[0-9]{4})[[:space:]]+([0-9a-fA-F]+)$ ]]; then
+      ts="${BASH_REMATCH[1]}"
       commit="${BASH_REMATCH[2]:0:7}"
-      ts="$(date -u -d "@${epoch}" +%Y.%m.%d_%H%M 2>/dev/null || true)"
-      if [[ -n "$ts" ]]; then
-        echo "${ts}-${commit,,}"
-        return
-      fi
+      commit="$(printf '%s' "$commit" | tr '[:upper:]' '[:lower:]')"
+      echo "${ts}-${commit}"
+      return
     fi
   fi
   date -u +%Y.%m.%d_%H%M
