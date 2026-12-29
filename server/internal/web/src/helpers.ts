@@ -180,6 +180,12 @@ interface MediaAppTotalSummary {
 	unlockedMs: number;
 }
 
+interface AppTotalsPartition<T extends { duration_ms: number }> {
+	major: T[];
+	minor: T[];
+	minorTotalMs: number;
+}
+
 type DashboardSelection =
 	| { kind: "profile"; id: string }
 	| { kind: "device"; id: string }
@@ -312,6 +318,10 @@ interface PhoneMonHelpersModule {
 		windowStartMs?: number,
 		windowEndMs?: number,
 	): MediaAppTotalSummary[];
+	partitionAppTotals<T extends { duration_ms: number }>(
+		rows: readonly T[] | null | undefined,
+		thresholdMs?: number,
+	): AppTotalsPartition<T>;
 	parseDashboardSelection(raw: string): DashboardSelection | null;
 	serializeDashboardSelection(sel: DashboardSelection | null): string;
 	buildTimelineQueryParams(
@@ -1767,6 +1777,34 @@ interface Window {
 		return result;
 	}
 
+	function partitionAppTotals<T extends { duration_ms: number }>(
+		rows: readonly T[] | null | undefined,
+		thresholdMs: number = 2 * 60 * 1000,
+	): AppTotalsPartition<T> {
+		const major: T[] = [];
+		const minor: T[] = [];
+		let minorTotalMs = 0;
+		if (!rows || rows.length === 0) {
+			return { major, minor, minorTotalMs };
+		}
+		const limit =
+			Number.isFinite(thresholdMs) && thresholdMs > 0
+				? thresholdMs
+				: 2 * 60 * 1000;
+		for (const r of rows) {
+			const dur = Number.isFinite(r.duration_ms) ? r.duration_ms : 0;
+			if (dur < limit) {
+				minor.push(r);
+				if (dur > 0) {
+					minorTotalMs += dur;
+				}
+			} else {
+				major.push(r);
+			}
+		}
+		return { major, minor, minorTotalMs };
+	}
+
 	function parseQueryString(search: string): Record<string, string> {
 		const out: Record<string, string> = {};
 		const raw = (search || "").replace(/^\?/, "");
@@ -1916,6 +1954,7 @@ interface Window {
 		aggregatePipTotalsForDisplay,
 		summarizeMediaSessionTotals,
 		summarizeMediaSessionTotalsByApp,
+		partitionAppTotals,
 		parseDashboardSelection,
 		serializeDashboardSelection,
 		buildTimelineQueryParams,

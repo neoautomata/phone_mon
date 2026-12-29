@@ -51,7 +51,7 @@ function requireHelpers() {
     return window.PhoneMonHelpers;
 }
 const H = requireHelpers();
-const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, toggleTimelineLock, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, summarizeMediaSessionTotalsByApp, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
+const { classifyReportFreshness, formatLastSeenText, isDesktopInactiveHeartbeat, minReportIntervalForDevice, resolveDeviceVersion, formatDeviceModelInfo, formatKpiBreakdownHtml, resolveExpectedDeviceVersion, classifyDeviceVersion, buildCombinedHealthRollup, isEmptyFutureBucket, canStepForwardPeriod, findContiguousBucketIndex, findLastNonFutureBucketIndex, toggleTimelineLock, getHoldRepeatTiming, escapeHtml, formatPairingTokenHtml, fmtDuration, fmtIsoDateTime, parseLocalDayRange, shiftLocalISO, validateAutoRefreshMinutes, shouldPersistPairIngestUrl, mergeMediaSessionsForDisplay, mergePipSessionsForDisplay, aggregatePipTotalsForDisplay, summarizeMediaSessionTotals, summarizeMediaSessionTotalsByApp, partitionAppTotals, parseDashboardSelection, serializeDashboardSelection, buildTimelineQueryParams, parseDashboardUrlState, buildDashboardUrl, parseThemeCookie, buildThemeCookie, } = H;
 const timelineLayoutToggle = document.getElementById("timelineLayoutToggle");
 const timelineLayoutByDeviceBtn = document.getElementById("timelineLayoutByDevice");
 const timelineLayoutCombinedBtn = document.getElementById("timelineLayoutCombined");
@@ -2359,6 +2359,7 @@ function renderSummary(data) {
             fmtDuration(h.end_ms - h.start_ms),
         ]);
 }
+const FOREGROUND_MINOR_THRESHOLD_MS = 2 * 60 * 1000;
 function renderAppTotalsTable(targetId, rows, renderExtra) {
     const wrap = requireElement(targetId);
     if (!rows || rows.length === 0) {
@@ -2366,12 +2367,12 @@ function renderAppTotalsTable(targetId, rows, renderExtra) {
             '<div class="empty">No activity exists in this window.</div>';
         return;
     }
-    const trs = rows
-        .map((r) => {
+    const renderRowHtml = (r, rowClass = "", hiddenAttr = "") => {
         const label = escapeHtml(r.app_label || r.package_name);
         const pkg = escapeHtml(r.package_name);
         const extra = renderExtra ? renderExtra(r.package_name) : "";
-        return (`<tr>` +
+        const clsAttr = rowClass ? ` class="${rowClass}"` : "";
+        return (`<tr${clsAttr}${hiddenAttr}>` +
             `<td><div class="app-cell" title="${pkg}">` +
             `<div class="app-title">${label}</div>` +
             `<div class="app-pkg">${pkg}</div>` +
@@ -2379,9 +2380,43 @@ function renderAppTotalsTable(targetId, rows, renderExtra) {
             `</div></td>` +
             `<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
             `</tr>`);
-    })
-        .join("");
-    wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
+    };
+    const { major, minor, minorTotalMs } = partitionAppTotals(rows, FOREGROUND_MINOR_THRESHOLD_MS);
+    let tbodyHtml = major.map((r) => renderRowHtml(r)).join("");
+    if (minor.length > 0) {
+        const countLabel = minor.length === 1 ? "1 app" : `${minor.length} apps`;
+        tbodyHtml +=
+            `<tr class="app-minor-toggle-row">` +
+                `<td><button type="button" class="app-minor-toggle" aria-expanded="false">` +
+                `<span class="app-minor-caret" aria-hidden="true">&#9656;</span>` +
+                `<span>Apps under 2 min (${escapeHtml(countLabel)})</span>` +
+                `</button></td>` +
+                `<td class="col-dur">${fmtDuration(minorTotalMs)}</td>` +
+                `</tr>`;
+        tbodyHtml += minor
+            .map((r) => renderRowHtml(r, "app-minor-row", " hidden"))
+            .join("");
+    }
+    wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${tbodyHtml}</tbody></table>`;
+    if (minor.length > 0) {
+        const toggleRow = wrap.querySelector(".app-minor-toggle-row");
+        const toggleBtn = wrap.querySelector(".app-minor-toggle");
+        const caret = wrap.querySelector(".app-minor-caret");
+        const minorRows = wrap.querySelectorAll(".app-minor-row");
+        let expanded = false;
+        if (toggleRow && toggleBtn) {
+            toggleRow.addEventListener("click", () => {
+                expanded = !expanded;
+                toggleBtn.setAttribute("aria-expanded", String(expanded));
+                if (caret) {
+                    caret.textContent = expanded ? "▾" : "▸";
+                }
+                for (const row of minorRows) {
+                    row.hidden = !expanded;
+                }
+            });
+        }
+    }
 }
 function renderTable(targetId, rows, headers, mapRow) {
     const wrap = requireElement(targetId);

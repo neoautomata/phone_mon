@@ -1177,6 +1177,30 @@
             a.package_name.localeCompare(b.package_name));
         return result;
     }
+    function partitionAppTotals(rows, thresholdMs = 2 * 60 * 1000) {
+        const major = [];
+        const minor = [];
+        let minorTotalMs = 0;
+        if (!rows || rows.length === 0) {
+            return { major, minor, minorTotalMs };
+        }
+        const limit = Number.isFinite(thresholdMs) && thresholdMs > 0
+            ? thresholdMs
+            : 2 * 60 * 1000;
+        for (const r of rows) {
+            const dur = Number.isFinite(r.duration_ms) ? r.duration_ms : 0;
+            if (dur < limit) {
+                minor.push(r);
+                if (dur > 0) {
+                    minorTotalMs += dur;
+                }
+            }
+            else {
+                major.push(r);
+            }
+        }
+        return { major, minor, minorTotalMs };
+    }
     function parseQueryString(search) {
         const out = {};
         const raw = (search || "").replace(/^\?/, "");
@@ -1311,6 +1335,7 @@
         aggregatePipTotalsForDisplay,
         summarizeMediaSessionTotals,
         summarizeMediaSessionTotalsByApp,
+        partitionAppTotals,
         parseDashboardSelection,
         serializeDashboardSelection,
         buildTimelineQueryParams,

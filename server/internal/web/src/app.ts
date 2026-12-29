@@ -301,6 +301,7 @@ const {
 	aggregatePipTotalsForDisplay,
 	summarizeMediaSessionTotals,
 	summarizeMediaSessionTotalsByApp,
+	partitionAppTotals,
 	parseDashboardSelection,
 	serializeDashboardSelection,
 	buildTimelineQueryParams,
@@ -3029,6 +3030,8 @@ function renderSummary(data: TimelineSummary): void {
 	);
 }
 
+const FOREGROUND_MINOR_THRESHOLD_MS = 2 * 60 * 1000;
+
 function renderAppTotalsTable(
 	targetId: string,
 	rows: readonly AppTotal[] | undefined,
@@ -3040,24 +3043,69 @@ function renderAppTotalsTable(
 			'<div class="empty">No activity exists in this window.</div>';
 		return;
 	}
-	const trs = rows
-		.map((r) => {
-			const label = escapeHtml(r.app_label || r.package_name);
-			const pkg = escapeHtml(r.package_name);
-			const extra = renderExtra ? renderExtra(r.package_name) : "";
-			return (
-				`<tr>` +
-				`<td><div class="app-cell" title="${pkg}">` +
-				`<div class="app-title">${label}</div>` +
-				`<div class="app-pkg">${pkg}</div>` +
-				extra +
-				`</div></td>` +
-				`<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
-				`</tr>`
-			);
-		})
-		.join("");
-	wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${trs}</tbody></table>`;
+	const renderRowHtml = (r: AppTotal, rowClass = "", hiddenAttr = ""): string => {
+		const label = escapeHtml(r.app_label || r.package_name);
+		const pkg = escapeHtml(r.package_name);
+		const extra = renderExtra ? renderExtra(r.package_name) : "";
+		const clsAttr = rowClass ? ` class="${rowClass}"` : "";
+		return (
+			`<tr${clsAttr}${hiddenAttr}>` +
+			`<td><div class="app-cell" title="${pkg}">` +
+			`<div class="app-title">${label}</div>` +
+			`<div class="app-pkg">${pkg}</div>` +
+			extra +
+			`</div></td>` +
+			`<td class="col-dur">${fmtDuration(r.duration_ms)}</td>` +
+			`</tr>`
+		);
+	};
+
+	const { major, minor, minorTotalMs } = partitionAppTotals(
+		rows,
+		FOREGROUND_MINOR_THRESHOLD_MS,
+	);
+	let tbodyHtml = major.map((r) => renderRowHtml(r)).join("");
+	if (minor.length > 0) {
+		const countLabel =
+			minor.length === 1 ? "1 app" : `${minor.length} apps`;
+		tbodyHtml +=
+			`<tr class="app-minor-toggle-row">` +
+			`<td><button type="button" class="app-minor-toggle" aria-expanded="false">` +
+			`<span class="app-minor-caret" aria-hidden="true">&#9656;</span>` +
+			`<span>Apps under 2 min (${escapeHtml(countLabel)})</span>` +
+			`</button></td>` +
+			`<td class="col-dur">${fmtDuration(minorTotalMs)}</td>` +
+			`</tr>`;
+		tbodyHtml += minor
+			.map((r) => renderRowHtml(r, "app-minor-row", " hidden"))
+			.join("");
+	}
+
+	wrap.innerHTML = `<table><thead><tr><th>App</th><th class="col-dur">Duration</th></tr></thead><tbody>${tbodyHtml}</tbody></table>`;
+
+	if (minor.length > 0) {
+		const toggleRow = wrap.querySelector<HTMLTableRowElement>(
+			".app-minor-toggle-row",
+		);
+		const toggleBtn =
+			wrap.querySelector<HTMLButtonElement>(".app-minor-toggle");
+		const caret = wrap.querySelector<HTMLElement>(".app-minor-caret");
+		const minorRows =
+			wrap.querySelectorAll<HTMLTableRowElement>(".app-minor-row");
+		let expanded = false;
+		if (toggleRow && toggleBtn) {
+			toggleRow.addEventListener("click", () => {
+				expanded = !expanded;
+				toggleBtn.setAttribute("aria-expanded", String(expanded));
+				if (caret) {
+					caret.textContent = expanded ? "▾" : "▸";
+				}
+				for (const row of minorRows) {
+					row.hidden = !expanded;
+				}
+			});
+		}
+	}
 }
 
 function renderTable<T>(

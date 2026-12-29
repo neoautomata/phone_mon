@@ -1139,6 +1139,44 @@ tr:last-child td {
   margin-top: 2px;
 }
 
+.app-minor-toggle-row {
+  cursor: pointer;
+  background: var(--color-surface-subtle);
+}
+
+.app-minor-toggle-row:hover {
+  background: var(--color-hover-bg);
+}
+
+.app-minor-toggle {
+  background: transparent;
+  border: none;
+  padding: 0;
+  min-height: 0;
+  color: var(--color-link);
+  font-size: 0.84rem;
+  font-weight: 600;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.app-minor-toggle:hover:not(:disabled) {
+  background: transparent;
+  border-color: transparent;
+  text-decoration: underline;
+}
+
+.app-minor-caret {
+  display: inline-block;
+  width: 12px;
+  text-align: center;
+}
+
+.app-minor-row td:first-child {
+  padding-left: 18px;
+}
+
 .mono {
   font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   font-size: 0.8rem;

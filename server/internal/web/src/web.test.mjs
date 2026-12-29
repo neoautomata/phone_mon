@@ -1889,3 +1889,31 @@ test("aggregatePipTotalsForDisplay collapses per-pair PiP totals into one row pe
 	});
 	assert.deepEqual([...H.aggregatePipTotalsForDisplay([])], []);
 });
+
+test("partitionAppTotals separates apps below 2 minutes and sums their duration", () => {
+	const min = 60_000;
+	const part = H.partitionAppTotals([
+		{ package_name: "com.netflix", app_label: "Netflix", duration_ms: 10 * min },
+		{ package_name: "com.exact", app_label: "Exact 2m", duration_ms: 2 * min },
+		{
+			package_name: "com.under",
+			app_label: "Under 2m",
+			duration_ms: 2 * min - 1,
+		},
+		{ package_name: "com.brief", app_label: "Brief", duration_ms: 15_000 },
+	]);
+	assert.deepEqual(
+		Array.from(part.major, (r) => r.package_name),
+		["com.netflix", "com.exact"],
+	);
+	assert.deepEqual(
+		Array.from(part.minor, (r) => r.package_name),
+		["com.under", "com.brief"],
+	);
+	assert.equal(part.minorTotalMs, 2 * min - 1 + 15_000);
+
+	const empty = H.partitionAppTotals([]);
+	assert.equal(empty.major.length, 0);
+	assert.equal(empty.minor.length, 0);
+	assert.equal(empty.minorTotalMs, 0);
+});
