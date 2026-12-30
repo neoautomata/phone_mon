@@ -53,10 +53,10 @@ if ! grep -Eq '^(android/app/src/main/|android/app/build\.gradle\.kts$)' <<<"$CH
 fi
 
 DIFF="$(read_gradle_diff)"
-OLD_CODE="$(grep -E '^-.*versionCode\s*=\s*[0-9]+' <<<"$DIFF" | head -n1 | grep -Eo '[0-9]+' || true)"
-NEW_CODE="$(grep -E '^\+.*versionCode\s*=\s*[0-9]+' <<<"$DIFF" | head -n1 | grep -Eo '[0-9]+' || true)"
+OLD_CODE="$(sed -nE 's/^-[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' <<<"$DIFF" | head -n1)"
+NEW_CODE="$(sed -nE 's/^\+[[:space:]]*versionCode[[:space:]]*=[[:space:]]*([0-9]+).*/\1/p' <<<"$DIFF" | head -n1)"
 
-if [[ -z "$OLD_CODE" || -z "$NEW_CODE" ]]; then
+if ! [[ "$OLD_CODE" =~ ^[0-9]+$ && "$NEW_CODE" =~ ^[0-9]+$ ]]; then
   echo "Error: Android app files changed without incrementing versionCode in $GRADLE_FILE." >&2
   echo "Increment versionCode, or bypass with PHONEMON_SKIP_VERSION_CODE_CHECK=1." >&2
   exit 1

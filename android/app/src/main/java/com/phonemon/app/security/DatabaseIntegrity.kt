@@ -141,6 +141,7 @@ object DatabaseIntegrity {
         val ok = try {
             RequestSigner.verifyEcdsaSha256(publicKey, payload, signatureDer)
         } catch (_: Exception) {
+            // Treat signature verification errors as a tampered seal.
             false
         }
         if (!ok) {

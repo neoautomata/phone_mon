@@ -92,6 +92,7 @@ class QrScannerActivity : AppCompatActivity() {
                 val cameraProvider = try {
                     providerFuture.get()
                 } catch (_: Exception) {
+                    // Show an unavailable camera message when CameraX fails to initialize.
                     txtPrompt.text = getString(R.string.qr_camera_unavailable)
                     return@addListener
                 }
@@ -119,6 +120,7 @@ class QrScannerActivity : AppCompatActivity() {
                         analysis
                     )
                 } catch (_: Exception) {
+                    // Show an unavailable camera message when no back camera can bind to the lifecycle.
                     txtPrompt.text = getString(R.string.qr_camera_unavailable)
                 }
             },

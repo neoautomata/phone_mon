@@ -37,6 +37,15 @@ func (Clock) BootNowMs() int64 {
 	return ts.Sec*1000 + ts.Nsec/1_000_000
 }
 
+// MonotonicNowMs returns CLOCK_MONOTONIC in milliseconds, which pauses during suspend and hibernate.
+func (Clock) MonotonicNowMs() int64 {
+	var ts unix.Timespec
+	if err := unix.ClockGettime(unix.CLOCK_MONOTONIC, &ts); err != nil {
+		return 0
+	}
+	return ts.Sec*1000 + ts.Nsec/1_000_000
+}
+
 // BootID returns the kernel boot UUID from /proc/sys/kernel/random/boot_id.
 func (Clock) BootID() string {
 	raw, err := os.ReadFile("/proc/sys/kernel/random/boot_id")

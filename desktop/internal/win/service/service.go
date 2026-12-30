@@ -144,10 +144,11 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		waitForGoroutines(5 * time.Second)
 	}()
 
+	var updateSt updateState
 	updateRestartCh := make(chan string, 1)
 	if !cfg.AutoUpdateDisabled {
 		goTracked(func() {
-			runWinAutoUpdateLoop(ctx, cfg, st, client, signers, updateRestartCh)
+			runWinAutoUpdateLoop(ctx, &updateSt, coord, cfg, st, client, signers, updateRestartCh)
 		})
 	}
 
@@ -246,7 +247,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				if cfg.AutoUpdateDisabled {
 					return localui.ControlResponse{
 						Monitored: true,
-						Action:    &localui.ActionResult{OK: false, Message: "Automatic updates are disabled on this device."},
+						Action:    &localui.ActionResult{OK: false, Message: "Device configuration disables automatic updates."},
 					}
 				}
 				allowed, retryAfter := actionLimiter.Allow("update:"+u.DeviceID, localui.TriggerUpdateCooldown)
@@ -259,7 +260,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 						},
 					}
 				}
-				updated, newVer, err := checkAndApplyWinUpdate(qCtx, cfg, st, client, signers)
+				updated, newVer, err := checkAndApplyWinUpdate(ctx, &updateSt, coord, cfg, st, client, signers)
 				if err != nil {
 					return localui.ControlResponse{
 						Monitored: true,
@@ -267,6 +268,12 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 					}
 				}
 				if !updated {
+					if newVer != "" {
+						return localui.ControlResponse{
+							Monitored: true,
+							Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("Installed update %s. Restarting service.", newVer)},
+						}
+					}
 					return localui.ControlResponse{
 						Monitored: true,
 						Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("PhoneMon is up to date (%s).", version.String())},
@@ -450,10 +457,16 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 	scheduleTicker := time.NewTicker(10 * time.Second)
 	defer scheduleTicker.Stop()
 
+	last4616PollMs := clk.WallNowMs()
+	init4616Alerts, last4616RecordID := eventlog.Poll4616(last4616PollMs, 0, allowedSIDs)
+	for _, u := range cfg.MonitoredUsers {
+		for _, alert := range init4616Alerts {
+			sup.RecordAlert(u.DeviceID, alert)
+		}
+	}
+
 	auditTicker := time.NewTicker(30 * time.Second)
 	defer auditTicker.Stop()
-	last4616PollMs := clk.WallNowMs()
-	var last4616RecordID uint64
 	var auditRunning atomic.Bool
 	var reportRunning atomic.Bool
 
@@ -529,6 +542,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 		case newVer := <-updateRestartCh:
 			log.Printf("PhoneMonService updated to %s. Exiting for SCM restart.", newVer)
 			changes <- svc.Status{State: svc.StopPending}
+			cancel()
 			type activeSnapshot struct {
 				user   config.MonitoredUser
 				health runner.HealthStatus
@@ -563,6 +577,7 @@ func (h *Handler) Execute(_ []string, r <-chan svc.ChangeRequest, changes chan<-
 				changes <- c.CurrentStatus
 			case svc.Stop, svc.Shutdown:
 				changes <- svc.Status{State: svc.StopPending}
+				cancel()
 				type activeSnapshot struct {
 					user   config.MonitoredUser
 					health runner.HealthStatus
@@ -676,13 +691,29 @@ func Run(cfgPath string) error {
 	return svc.Run(ServiceName, &Handler{CfgPath: cfgPath})
 }
 
+type updateState struct {
+	mu             sync.Mutex
+	applied        bool
+	appliedVersion string
+}
+
 func checkAndApplyWinUpdate(
 	ctx context.Context,
+	state *updateState,
+	coord *runner.Coordinator,
 	cfg config.Config,
 	st *store.Store,
 	client *syncclient.Client,
 	signers map[string]crypto.Signer,
 ) (bool, string, error) {
+	if state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.applied {
+			return false, state.appliedVersion, nil
+		}
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return false, "", fmt.Errorf("resolve executable: %w", err)
@@ -692,38 +723,62 @@ func checkAndApplyWinUpdate(
 	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	var auth updater.Auth
+	var (
+		manifest  updater.Manifest
+		available bool
+	)
+	runSignedUpdate := func(auth updater.Auth) error {
+		var checkErr error
+		manifest, available, checkErr = updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+		if checkErr != nil || !available {
+			return checkErr
+		}
+		log.Printf("PhoneMonService auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+		return updater.Apply(checkCtx, client, manifest, installDir, auth, true)
+	}
+
 	if len(cfg.MonitoredUsers) > 0 {
 		devID := cfg.MonitoredUsers[0].DeviceID
 		if signer := signers[devID]; signer != nil {
-			if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
-				return false, "", fmt.Errorf("ensure initial seal: %w", err)
+			work := func() error {
+				if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
+					return fmt.Errorf("ensure initial seal: %w", err)
+				}
+				auth := updater.Auth{
+					DeviceID: devID,
+					Signer:   signer,
+					NextSeq:  st.NextSeq,
+				}
+				return runSignedUpdate(auth)
 			}
-			auth = updater.Auth{
-				DeviceID: devID,
-				Signer:   signer,
-				NextSeq:  st.NextSeq,
+			if coord != nil {
+				err = coord.WithDeviceLock(checkCtx, devID, work)
+			} else {
+				err = work()
 			}
+		} else {
+			err = runSignedUpdate(updater.Auth{})
 		}
+	} else {
+		err = runSignedUpdate(updater.Auth{})
 	}
-
-	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {
 		return false, "", err
 	}
 	if !available {
 		return false, "", nil
 	}
-
-	log.Printf("PhoneMonService auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
-	if err := updater.Apply(checkCtx, client, manifest, installDir, auth, true); err != nil {
-		return false, "", err
+	if state != nil {
+		state.applied = true
+		state.appliedVersion = manifest.Version
 	}
 	return true, manifest.Version, nil
 }
 
 func runWinAutoUpdateLoop(
 	ctx context.Context,
+	state *updateState,
+	coord *runner.Coordinator,
 	cfg config.Config,
 	st *store.Store,
 	client *syncclient.Client,
@@ -731,7 +786,7 @@ func runWinAutoUpdateLoop(
 	restartCh chan<- string,
 ) {
 	check := func() bool {
-		updated, newVer, err := checkAndApplyWinUpdate(ctx, cfg, st, client, signers)
+		updated, newVer, err := checkAndApplyWinUpdate(ctx, state, coord, cfg, st, client, signers)
 		if err != nil {
 			log.Printf("PhoneMonService auto-update failed: %v", err)
 			return false

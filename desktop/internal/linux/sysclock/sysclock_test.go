@@ -17,6 +17,9 @@ func TestLinuxClockReadsBootTimeAndBootID(t *testing.T) {
 	if c.BootNowMs() <= 0 {
 		t.Fatalf("BootNowMs() must be positive")
 	}
+	if c.MonotonicNowMs() <= 0 {
+		t.Fatalf("MonotonicNowMs() must be positive")
+	}
 	if c.BootID() == "" {
 		t.Fatalf("BootID() must not be empty on Linux")
 	}

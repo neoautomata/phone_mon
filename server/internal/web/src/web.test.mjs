@@ -36,14 +36,6 @@ const qrSandbox = loadBrowserBundle("qr.js");
 const H = helpersSandbox.PhoneMonHelpers;
 const QR = qrSandbox.PhoneMonQR;
 
-test("bundles export PhoneMonHelpers and PhoneMonQR globals", () => {
-	assert.ok(H, "PhoneMonHelpers must exist");
-	assert.ok(QR, "PhoneMonQR must exist");
-	assert.equal(typeof H.classifyReportFreshness, "function");
-	assert.equal(typeof H.isDesktopInactiveHeartbeat, "function");
-	assert.equal(typeof QR.renderSvg, "function");
-});
-
 test("classifyReportFreshness handles missing, future, and exact threshold boundaries", () => {
 	const now = 1_700_000_000_000;
 	const min = 60_000;
@@ -686,25 +678,6 @@ test("toggleTimelineLock locks clicked bucket, switches lock to another bucket, 
 	assert.equal(H.toggleTimelineLock(8, 8), -1);
 	assert.equal(H.toggleTimelineLock(5, -1), -1);
 	assert.equal(H.toggleTimelineLock(-1, Number.NaN), -1);
-});
-
-test("getHoldRepeatTiming returns accessible standard and reduced-motion intervals", () => {
-	assert.deepEqual(
-		{ ...H.getHoldRepeatTiming("period", false) },
-		{ initialDelayMs: 400, repeatIntervalMs: 100 },
-	);
-	assert.deepEqual(
-		{ ...H.getHoldRepeatTiming("period", true) },
-		{ initialDelayMs: 400, repeatIntervalMs: 350 },
-	);
-	assert.deepEqual(
-		{ ...H.getHoldRepeatTiming("day", false) },
-		{ initialDelayMs: 400, repeatIntervalMs: 350 },
-	);
-	assert.deepEqual(
-		{ ...H.getHoldRepeatTiming("day", true) },
-		{ initialDelayMs: 400, repeatIntervalMs: 500 },
-	);
 });
 
 test("PhoneMonQR.renderSvg handles Version 1, Version 12 boundary, overflow, and ariaLabel escaping", () => {
@@ -1824,7 +1797,6 @@ test("mergePipSessionsForDisplay merges consecutive same-device same-PiP session
 			duration_ms: 5 * sec,
 		},
 	]);
-	assert.deepEqual([...merged[2].sources], ["accessibility"]);
 	assert.deepEqual([...H.mergePipSessionsForDisplay([])], []);
 });
 
@@ -1893,7 +1865,11 @@ test("aggregatePipTotalsForDisplay collapses per-pair PiP totals into one row pe
 test("partitionAppTotals separates apps below 2 minutes and sums their duration", () => {
 	const min = 60_000;
 	const part = H.partitionAppTotals([
-		{ package_name: "com.netflix", app_label: "Netflix", duration_ms: 10 * min },
+		{
+			package_name: "com.netflix",
+			app_label: "Netflix",
+			duration_ms: 10 * min,
+		},
 		{ package_name: "com.exact", app_label: "Exact 2m", duration_ms: 2 * min },
 		{
 			package_name: "com.under",

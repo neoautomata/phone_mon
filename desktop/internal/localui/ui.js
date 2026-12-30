@@ -54,20 +54,23 @@
     const appsEl = document.getElementById("appsTable");
     if (!act) {
       barsEl.innerHTML = "";
-      appsEl.innerHTML = '<div class="empty">No local activity recorded yet.</div>';
+      appsEl.innerHTML = '<div class="empty">PhoneMon recorded no local activity yet.</div>';
       return;
     }
     document.getElementById("weekTotal").textContent = fmtDur(act.total_screen_on_ms);
 
-    const today = new Date();
-    today.setHours(0, 0, 0, 0);
+    const now = new Date();
+    const y = now.getFullYear();
+    const m = now.getMonth();
+    const dayOfMonth = now.getDate();
     const days = [];
     for (let i = 6; i >= 0; i--) {
-      const d = new Date(today.getTime() - i * 86400000);
+      const start = new Date(y, m, dayOfMonth - i);
+      const end = new Date(y, m, dayOfMonth - i + 1);
       days.push({
-        start: d.getTime(),
-        end: d.getTime() + 86400000,
-        label: d.toLocaleDateString(undefined, { weekday: "short" }),
+        start: start.getTime(),
+        end: end.getTime(),
+        label: start.toLocaleDateString(undefined, { weekday: "short" }),
         ms: 0
       });
     }
@@ -100,7 +103,7 @@
 
     const apps = (act.app_totals || []).slice(0, 25);
     if (apps.length === 0) {
-      appsEl.innerHTML = '<div class="empty">No foreground app usage recorded in the last 7 days.</div>';
+      appsEl.innerHTML = '<div class="empty">PhoneMon recorded no foreground app usage in the last 7 days.</div>';
       return;
     }
     const table = document.createElement("table");

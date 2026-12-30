@@ -563,7 +563,7 @@ class UsageEventParserTest {
         val w1End = base + 120_000L
         val w2End = base + 240_000L
 
-        // WhatsApp pauses 20s before w1End; Chrome resumes 15s after w1End (35s gap <= 60s grace).
+        // WhatsApp pauses 20s before w1End. Chrome resumes 15s after w1End (35s gap <= 60s grace).
         val w1 = UsageEventParser.parseIncremental(
             events = listOf(
                 UsageEventParser.RawUsageEvent(base, "com.whatsapp", UsageEventParser.EVENT_ACTIVITY_RESUMED, "Main"),

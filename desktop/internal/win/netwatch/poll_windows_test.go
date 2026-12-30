@@ -2,15 +2,10 @@
 
 package netwatch
 
-import (
-	"testing"
+import "testing"
 
-	"phone_mon/desktop/internal/wire"
-)
-
-func TestPollWindowsAdapters(t *testing.T) {
-	snap := Poll()
-	if snap.HotspotActive && !wire.ValidHotspotSource(snap.HotspotSource) {
-		t.Fatalf("Poll() returned invalid HotspotSource %q", snap.HotspotSource)
+func TestIsServiceRunning_NonexistentServiceReturnsFalse(t *testing.T) {
+	if isServiceRunning("PhoneMonNonexistentServiceForTest") {
+		t.Fatal("isServiceRunning returned true for a nonexistent service")
 	}
 }

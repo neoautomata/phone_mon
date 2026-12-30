@@ -49,7 +49,7 @@ The server enforces ten core protections:
 
 - **Trusted proxy peer and HTTPS origin check**: `-trusted-proxies` (`PHONEMON_TRUSTED_PROXIES`) defaults to empty (disabled). `phonemon-server` refuses to start (exit code `2`) on non-loopback `-listen` addresses when `-require-cert-header=true` and `-trusted-proxies` is empty. It also rejects IPv4-mapped IPv6 CIDR prefixes shorter than `/96` with exit code `2`. When set to comma-separated IPs or CIDRs, the server rejects unlisted peer IPs with `403`. It also requires an `https` `Origin` or `Referer` on mutating `/api/v1/*` requests when `X-Forwarded-Proto: https` is present.
 - **Fail-closed certificate header check**: `-require-cert-header` defaults to `true`. The server rejects ingest requests that omit the certificate header (`401`) or send duplicate headers (`400`).
-- **Fail-closed device signature check**: `-require-device-sig` defaults to `true`. `/ingest/v1/report`, `/ingest/v1/app/*`, and `/ingest/v1/client/*` fail closed with `401` on all unsigned requests.
+- **Fail-closed device signature check**: `-require-device-sig` defaults to `true`. `/ingest/v1/report`, `/ingest/v1/app/*`, and `/ingest/v1/client/*` fail closed with `401` on all unsigned requests. Even with `-require-device-sig=false`, paired devices still require valid signatures on `/ingest/v1/app/*` and `/ingest/v1/client/*`.
 - **Client certificate CN normalization**: `NormalizeClientCertCN` extracts `CN=` from bare CN strings, OpenSSL slash-delimited DNs (`/CN=pm.example.com`), and RFC 2253 comma-delimited DNs (`CN=pm.example.com,O=Org`). It also unescapes RFC 2253 backslash sequences.
 - **Device ownership binding**: SQLite binds each `device_id` to its first `client_cert_cn`. Ingest requests (`ping`, `pair`, and `report`) for an existing `device_id` with a different `client_cert_cn` fail with HTTP `403`.
 - **Time and history bounds**: `POST /ingest/v1/report` rejects `sent_at_ms` drift beyond 5 minutes (`409`) and future timestamps beyond 5 minutes (`409`). It rejects batches containing sessions with `end_ms` or heartbeats before `last_reported_point_ms` (`409` and `report_backdated_data`). It logs `report_backdated_start` when a session starts more than 2 hours before `last_reported_point_ms`. It persists `integrity_alerts` atomically with accepted batches and on authenticated `409` rejections. Authenticated `409` rejections (clock drift, future data, and backdated data) also advance `last_seq` atomically so rejected requests cannot replay. `GET /ingest/v1/ping` requires signatures from paired devices (`401` and `ping_unsigned` if unsigned) and allows unsigned pre-pairing checks from unpaired devices. It logs `ping_clock_drift` when `phone_time_ms` differs from server time by more than 5 minutes.
@@ -189,7 +189,7 @@ CLI flags override environment variables.
 | `-ingest-prefix`       | `PHONEMON_INGEST_PREFIX`       | `/ingest/v1`       | URL prefix for `/ping`, `/pair`, and `/report`.                                                                                                                                                         |
 | `-cert-header`         | `PHONEMON_CERT_HEADER`         | `X-Client-Cert-CN` | Header carrying the client certificate CN or DN.                                                                                                                                                        |
 | `-require-cert-header` | `PHONEMON_REQUIRE_CERT_HEADER` | `true`             | Reject ingest requests missing the cert header (fail closed).                                                                                                                                           |
-| `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject unsigned `/report`, `/app/*`, and `/client/*` requests with `401` (fail closed).                                                                                                                 |
+| `-require-device-sig`  | `PHONEMON_REQUIRE_DEVICE_SIG`  | `true`             | Reject unsigned `/report`, `/app/*`, and `/client/*` requests with `401` (fail closed). Paired devices still require signatures on `/app/*` and `/client/*` when `false`.                               |
 | `-trusted-proxies`     | `PHONEMON_TRUSTED_PROXIES`     | Empty (opt-in)     | Comma-separated proxy IPs or CIDRs. Rejects IPv4-mapped IPv6 prefixes shorter than `/96`. Rejects unlisted peer IPs (`403`) and enforces `https` `Origin` or `Referer` with `X-Forwarded-Proto: https`. |
 | `-apk-dir`             | `PHONEMON_APK_DIR`             | Empty (disabled)   | Optional directory holding Android `.apk` releases (and optional `latest.json`) for in-app updates.                                                                                                     |
 | `-updates-dir`         | `PHONEMON_UPDATES_DIR`         | Empty (disabled)   | Optional root directory holding per-platform updates (`android/`, `linux-amd64/`, `linux-arm64/`, `windows-amd64/`, `windows-arm64/`).                                                                  |
@@ -469,7 +469,7 @@ PhoneMon supports Linux (Debian testing and other modern systemd distributions) 
 - Unlisted parent and administrator accounts remain unmonitored and produce zero telemetry.
 - Assign one `device_id` per monitored user per OS (for example, `familypc-linux-alex` and `familypc-win-alex`) and group them under the child's dashboard profile.
 - Linux and Windows agents use TPM 2.0 ECDSA P-256 keys (`/dev/tpmrm0` on Linux, Windows CNG `Microsoft Platform Crypto Provider` on Windows) for new pairings when available. On Windows, a persisted `.tpm` marker causes transient boot TPM errors to fail closed for SCM retry instead of creating a conflicting software key. When TPM is unavailable during initial pairing, both agents fall back to `root`-owned or `SYSTEM`-owned `0600` software keys and preserve existing software keys.
-- Desktop agents require PEM client certificates (`client_cert_pem` and `client_key_pem`). Convert `.p12` bundles with `openssl pkcs12` because desktop config rejects `client_cert_p12`.
+- Desktop agents require PEM client certificates (`client_cert_pem` and `client_key_pem`). Convert `.p12` bundles with `openssl pkcs12` because desktop config rejects `client_cert_p12`. On Unix, the agent rejects symlinks and requires `client_key_pem` to block group and world access (`0600`).
 
 ### Desktop lifecycle and BIOS clock tamper auditing
 
@@ -526,9 +526,9 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
      sudo ./install-linux.sh
      ```
 
-   Both options are idempotent. Re-running `sudo ./install-linux.sh` on an already-paired Linux host preserves `/etc/phonemon` and `/var/lib/phonemon` state, updates binaries and bridges, and starts or restarts `phonemon-agentd.service`. Skip the pairing step below on upgrades.
+   Both options are idempotent. Re-running `sudo ./install-linux.sh` on an already-paired Linux host preserves `/etc/phonemon` and `/var/lib/phonemon` state. It updates binaries and bridges, and starts or restarts `phonemon-agentd.service`. Skip the pairing step below on upgrades.
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account (never add parent or `sudo` accounts). Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account. Never add parent or `sudo` accounts. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
 
    ```bash
    sudo phonemonctl pair \
@@ -548,7 +548,7 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
    sudo systemctl status phonemon-agentd.service
    ```
 
-1. Check local 7-day read-only activity or open the local UI as the monitored user (excludes media titles and tamper events):
+1. Check local 7-day activity or open the local UI as the monitored user. Both exclude media titles and tamper events:
 
    ```bash
    phonemonctl status
@@ -570,7 +570,7 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
 Runtime prerequisites: Windows 10 or 11 (`x64` or `ARM64`, Home or Pro) and an elevated Administrator PowerShell prompt.
 Build prerequisites (when building from source): Go 1.26 or newer.
 
-`PhoneMonService` checks live WTS session SIDs before spawning helpers for allowlisted users. It spawns `phonemon-winservice.exe ui-helper` (as `SYSTEM` in Session N) for foreground app, PiP, and 5-minute idle tracking (`WindowTrackerOK: true`). It also spawns `phonemon-winservice.exe media-helper` (under the user token) for WinRT GSMTC media and audio output tracking (`MediaHelperOK: true`). It sets `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` at startup and polls Mobile Hotspot/USB tethering, VPN adapters, and Security Event ID `4616`. It serves read-only 7-day activity for `phonemon-winservice.exe status` over a hardened Named Pipe (`PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, overlapped 5-second timeouts). `windows/install-windows.ps1` locks `C:\ProgramData\PhoneMon` using locale-independent SIDs (`*S-1-5-18`, `*S-1-5-32-544`).
+`PhoneMonService` checks live WTS session SIDs before spawning helpers for allowlisted users. It spawns `phonemon-winservice.exe ui-helper` (as `SYSTEM` in Session N) for foreground app, PiP, and 5-minute idle tracking (`WindowTrackerOK: true`). It also spawns `phonemon-winservice.exe media-helper` (under the user token) for WinRT GSMTC media and audio output tracking (`MediaHelperOK: true`). It sets `SERVICE_CONFIG_FAILURE_ACTIONS_FLAG` at startup and polls Mobile Hotspot/USB tethering, VPN adapters, and Security Event ID `4616`. It serves read-only 7-day activity over `\\.\pipe\PhoneMonActivity` with `PIPE_REJECT_REMOTE_CLIENTS`, `FILE_FLAG_FIRST_PIPE_INSTANCE`, and 5-second timeouts. Its DACL grants `SYSTEM` full control and denies `FILE_CREATE_PIPE_INSTANCE` to Authenticated Users. `windows/install-windows.ps1` locks `C:\ProgramData\PhoneMon` using locale-independent SIDs (`*S-1-5-18`, `*S-1-5-32-544`).
 
 1. Place your unencrypted PEM client certificate (`client.crt`) and private key (`client.key`) in `C:\ProgramData\PhoneMon\`. Do not pack them into a `.p12` file. If your private key has a passphrase, decrypt it first with `openssl pkey -in <key> -out client.key`. If you only have a `.p12` bundle, extract PEM files with `openssl pkcs12`. Delete temporary copies from your Downloads folder afterward.
 
@@ -597,9 +597,9 @@ Build prerequisites (when building from source): Go 1.26 or newer.
      powershell -ExecutionPolicy Bypass -File .\windows\install-windows.ps1
      ```
 
-   Both options are idempotent. Re-running `install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database, updates `phonemon-winservice.exe`, and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
+   Both options are idempotent. Re-running `install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database. It updates `phonemon-winservice.exe` and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from your **Administrator PowerShell** prompt (not from the child account) to pair each monitored Standard User account. Give each monitored user (and each OS on dual-boot machines) a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` if you need the child's exact Windows `Name`, and never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
+1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from an **Administrator PowerShell** prompt to pair each monitored Standard User account. Do not run it from the child account. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` to find the child's exact Windows `Name`. Never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 
    ```powershell
    & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `
@@ -619,10 +619,17 @@ Build prerequisites (when building from source): Go 1.26 or newer.
    Get-Service PhoneMonService
    ```
 
-1. Optional MSI build (WiX Toolset v4/v5, which also sets `sc.exe failureflag PhoneMonService 1`) for x64 or ARM64 deployment:
+1. Optional MSI build (WiX Toolset v4/v5, which also sets `sc.exe failureflag PhoneMonService 1`). Build `windows\build\phonemon-winservice.exe` for your target architecture. Then run `wix build`:
 
    ```powershell
+   # x64 binary + MSI
+   $env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="amd64"
+   go -C desktop build -trimpath -o ..\windows\build\phonemon-winservice.exe .\cmd\phonemon-winservice
    wix build -arch x64   -ext WixToolset.Util.wixext -d ProductVersion=0.2.0.0 windows\phonemon.wxs -o phonemon-x64.msi
+
+   # ARM64 binary + MSI
+   $env:CGO_ENABLED="0"; $env:GOOS="windows"; $env:GOARCH="arm64"
+   go -C desktop build -trimpath -o ..\windows\build\phonemon-winservice.exe .\cmd\phonemon-winservice
    wix build -arch arm64 -ext WixToolset.Util.wixext -d ProductVersion=0.2.0.0 windows\phonemon.wxs -o phonemon-arm64.msi
    ```
 
@@ -636,7 +643,7 @@ Build prerequisites (when building from source): Go 1.26 or newer.
 
 ## Running tests
 
-Run the Go `-race` tests, TypeScript typecheck, Android JVM unit and mTLS tests, and live binary smoke test:
+Run all test suites with `./tests.sh`. It runs Go `-race` tests, cross-OS builds, and Wine Windows tests. It also runs TypeScript checks, Node web helper tests, Android unit tests, and a live server smoke test:
 
 ```bash
 ./tests.sh

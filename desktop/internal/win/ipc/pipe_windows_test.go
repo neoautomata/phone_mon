@@ -5,6 +5,7 @@ package ipc
 import (
 	"context"
 	"os"
+	"strings"
 	"testing"
 	"time"
 	"unsafe"
@@ -14,6 +15,32 @@ import (
 	"phone_mon/desktop/internal/localui"
 	"phone_mon/desktop/internal/store"
 )
+
+func TestActivityPipeSDDLDeniesCreatePipeInstance(t *testing.T) {
+	denyIdx := strings.Index(activityPipeSDDL, "(D;;0x0004;;;AU)")
+	allowIdx := strings.Index(activityPipeSDDL, "(A;;GRGW;;;AU)")
+	if denyIdx < 0 {
+		t.Fatalf("activityPipeSDDL %q does not deny FILE_CREATE_PIPE_INSTANCE (0x0004) to AU", activityPipeSDDL)
+	}
+	if allowIdx < 0 {
+		t.Fatalf("activityPipeSDDL %q does not grant GRGW to AU", activityPipeSDDL)
+	}
+	if denyIdx >= allowIdx {
+		t.Fatalf("activityPipeSDDL %q must deny 0x0004 to AU before granting GRGW", activityPipeSDDL)
+	}
+
+	sd, err := windows.SecurityDescriptorFromString(activityPipeSDDL)
+	if err != nil {
+		t.Fatalf("SecurityDescriptorFromString(%q): %v", activityPipeSDDL, err)
+	}
+	dacl, defaulted, err := sd.DACL()
+	if err != nil {
+		t.Fatalf("sd.DACL(): %v", err)
+	}
+	if dacl == nil || defaulted {
+		t.Fatalf("expected explicit non-nil DACL, got dacl=%v defaulted=%v", dacl, defaulted)
+	}
+}
 
 func runningUnderWine() bool {
 	ntdll := windows.NewLazySystemDLL("ntdll.dll")
@@ -70,7 +97,7 @@ func TestNamedPipeOverlappedReadWrite(t *testing.T) {
 		srvErrCh <- writePipeWithTimeout(ctx, h, []byte("OK\n"), pipeIOTimeout)
 	}()
 
-	f, err := os.OpenFile(pipeName, os.O_RDWR, 0)
+	f, err := openNamedPipe(pipeName)
 	if err != nil {
 		t.Fatalf("open named pipe: %v", err)
 	}

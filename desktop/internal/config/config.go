@@ -19,6 +19,7 @@ const (
 	MinReportIntervalMinutes     = 1
 	MaxReportIntervalMinutes     = 1440
 	DefaultReportIntervalMinutes = 15
+	maxConfigBytes               = 1 << 20
 )
 
 var validDeviceIDRe = regexp.MustCompile(`^[a-zA-Z0-9._-]{1,64}$`)
@@ -112,13 +113,13 @@ func (c *Config) Validate() error {
 	hasPEM := strings.TrimSpace(c.ClientCertPEM) != "" || strings.TrimSpace(c.ClientKeyPEM) != ""
 	hasP12 := strings.TrimSpace(c.ClientCertP12) != ""
 	if hasP12 {
-		return errors.New("client_cert_p12 is unsupported: convert the .p12 bundle to PEM files and set client_cert_pem and client_key_pem")
+		return errors.New("PhoneMon does not support client_cert_p12: convert the .p12 file to client_cert_pem and client_key_pem")
 	}
 	if hasPEM && (strings.TrimSpace(c.ClientCertPEM) == "" || strings.TrimSpace(c.ClientKeyPEM) == "") {
-		return errors.New("client_cert_pem and client_key_pem must both be set")
+		return errors.New("set both client_cert_pem and client_key_pem")
 	}
 	if !hasPEM {
-		return errors.New("client_cert_pem and client_key_pem must be set")
+		return errors.New("set client_cert_pem and client_key_pem")
 	}
 
 	seenAccounts := make(map[string]struct{}, len(c.MonitoredUsers))
@@ -160,19 +161,27 @@ func (c *Config) FindByAccountID(accountID string) (MonitoredUser, bool) {
 
 // Load reads and validates configuration from path, rejecting symlinks and non-regular files.
 func Load(path string) (Config, error) {
-	info, err := os.Lstat(path)
+	f, err := openReadNoFollow(path)
+	if err != nil {
+		return Config{}, fmt.Errorf("open config: %w", err)
+	}
+	defer func() {
+		// Ignore close error on the read-only config file.
+		_ = f.Close()
+	}()
+	info, err := f.Stat()
 	if err != nil {
 		return Config{}, fmt.Errorf("stat config: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 {
-		return Config{}, errors.New("config path must not be a symlink")
 	}
 	if !info.Mode().IsRegular() {
 		return Config{}, errors.New("config path must be a regular file")
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := io.ReadAll(io.LimitReader(f, maxConfigBytes+1))
 	if err != nil {
 		return Config{}, fmt.Errorf("read config: %w", err)
+	}
+	if int64(len(raw)) > maxConfigBytes {
+		return Config{}, fmt.Errorf("config exceeds %d bytes", maxConfigBytes)
 	}
 	var cfg Config
 	dec := json.NewDecoder(strings.NewReader(string(raw)))

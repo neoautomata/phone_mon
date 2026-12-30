@@ -3,8 +3,8 @@ set -euo pipefail
 CDPATH=""
 
 # Idempotent root installer for the PhoneMon Linux daemon, CLI, systemd service, and desktop bridges.
-# Safe to re-run on already-paired hosts: preserves /etc/phonemon and /var/lib/phonemon state,
-# replaces binaries atomically, and starts or restarts phonemon-agentd.service.
+# Re-run safely on paired hosts. The script keeps /etc/phonemon and /var/lib/phonemon.
+# It replaces binaries atomically and restarts phonemon-agentd.service.
 # Target: Debian testing and other modern systemd Linux distributions.
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -41,7 +41,7 @@ if [[ "$(id -u)" -ne 0 ]]; then
 fi
 
 if ! command -v systemctl >/dev/null 2>&1; then
-  echo "Error: Required command 'systemctl' is not installed." >&2
+  echo "Error: Install 'systemctl' before running this script." >&2
   exit 1
 fi
 
@@ -56,7 +56,7 @@ if [[ -f "$PREBUILT_AGENT" && -f "$PREBUILT_CTL" ]]; then
   USE_PREBUILT=1
 else
   if ! command -v go >/dev/null 2>&1; then
-    echo "Error: Required command 'go' is not installed (and no pre-compiled binaries found in '$ROOT_DIR')." >&2
+    echo "Error: Install 'go' or place pre-compiled binaries in '$ROOT_DIR'." >&2
     exit 1
   fi
 fi
@@ -72,8 +72,13 @@ for bin in phonemon-agentd phonemonctl; do
 done
 
 STAGE_DIR="$(mktemp -d "$INSTALL_BIN_DIR/.phonemon-stage.XXXXXX")"
+GO_CACHE_TMP=""
 cleanup() {
   rm -rf -- "$STAGE_DIR"
+  if [[ -n "$GO_CACHE_TMP" ]]; then
+    chmod -R u+w -- "$GO_CACHE_TMP" 2>/dev/null || true
+    rm -rf -- "$GO_CACHE_TMP"
+  fi
 }
 trap cleanup EXIT
 trap 'exit 130' INT
@@ -85,6 +90,17 @@ if [[ "$USE_PREBUILT" -eq 1 ]]; then
   cp -- "$PREBUILT_AGENT" "$STAGE_DIR/phonemon-agentd"
   cp -- "$PREBUILT_CTL" "$STAGE_DIR/phonemonctl"
 else
+  # Isolate Go caches when running as root with a non-root HOME so sudo leaves no root-owned cache files.
+  if [[ -n "${HOME:-}" && -e "$HOME" && "$(stat -c '%u' "$HOME")" -ne 0 ]]; then
+    GO_CACHE_TMP="$(mktemp -d /tmp/phonemon-gocache.XXXXXX)"
+    if [[ -z "${GOCACHE:-}" || "$GOCACHE" == "$HOME"* ]]; then
+      export GOCACHE="$GO_CACHE_TMP/go-build"
+    fi
+    if [[ -z "${GOMODCACHE:-}" || "$GOMODCACHE" == "$HOME"* ]]; then
+      export GOMODCACHE="$GO_CACHE_TMP/pkg-mod"
+    fi
+  fi
+
   echo "Running desktop Go tests (-race)..."
   (
     cd -- "$ROOT_DIR/desktop"

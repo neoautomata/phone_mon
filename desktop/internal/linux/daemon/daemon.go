@@ -210,6 +210,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	}
 
 	// 1b. Start the SO_PEERCRED-authenticated local UI control socket.
+	var updateSt updateState
 	actionLimiter := localui.NewActionLimiter(nil)
 	go func() {
 		if err := ipc.ServeControlSocket(runCtx, ControlSockPath, func(c context.Context, uidStr string, req localui.ControlRequest) localui.ControlResponse {
@@ -219,7 +220,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			}
 			switch req.Action {
 			case localui.ActionStatus:
-				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 				lastMs, lastOK := coord.LastSyncStatus(u.DeviceID)
 				return localui.ControlResponse{
 					Monitored: true,
@@ -250,7 +251,7 @@ func Run(ctx context.Context, cfgPath string) error {
 						},
 					}
 				}
-				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+				h := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 				alerts := drainAlerts(u.DeviceID)
 				if err := coord.FlushAndRecord(c, u, "manual", h, alerts); err != nil {
 					return localui.ControlResponse{
@@ -273,7 +274,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				if cfg.AutoUpdateDisabled {
 					return localui.ControlResponse{
 						Monitored: true,
-						Action:    &localui.ActionResult{OK: false, Message: "Automatic updates are disabled on this device."},
+						Action:    &localui.ActionResult{OK: false, Message: "Device configuration disables automatic updates."},
 					}
 				}
 				allowed, retryAfter := actionLimiter.Allow("update:"+u.DeviceID, localui.TriggerUpdateCooldown)
@@ -286,7 +287,7 @@ func Run(ctx context.Context, cfgPath string) error {
 						},
 					}
 				}
-				updated, newVer, err := checkAndApplyLinuxUpdate(c, cfg, st, client, signers)
+				updated, newVer, err := checkAndApplyLinuxUpdate(runCtx, &updateSt, coord, cfg, st, client, signers)
 				if err != nil {
 					return localui.ControlResponse{
 						Monitored: true,
@@ -294,6 +295,12 @@ func Run(ctx context.Context, cfgPath string) error {
 					}
 				}
 				if !updated {
+					if newVer != "" {
+						return localui.ControlResponse{
+							Monitored: true,
+							Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("Installed update %s. Restarting service.", newVer)},
+						}
+					}
 					return localui.ControlResponse{
 						Monitored: true,
 						Action:    &localui.ActionResult{OK: true, Message: fmt.Sprintf("PhoneMon is up to date (%s).", version.String())},
@@ -338,10 +345,10 @@ func Run(ctx context.Context, cfgPath string) error {
 			var health runner.HealthStatus
 			if waitForHelpers {
 				health = runner.WaitForHealthy(evCtx, helperReadyWait, helperReadyPoll, func() runner.HealthStatus {
-					return evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+					return evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 				})
 			} else {
-				health = evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+				health = evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 			}
 			alerts := drainAlerts(u.DeviceID)
 			if err := coord.FlushAndRecord(evCtx, u, source, health, alerts); err != nil && runCtx.Err() == nil {
@@ -436,7 +443,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				delete(idleByUID, uid)
 				delete(screenActiveByUID, uid)
 				screenActiveMu.Unlock()
-				health := evaluateHelperHealth(&helpersMu, helpers, uid, clk.BootNowMs())
+				health := evaluateHelperHealth(&helpersMu, helpers, uid, clk.MonotonicNowMs())
 				stopHelper(&helpersMu, helpers, uid)
 				go func(user config.MonitoredUser, h runner.HealthStatus) {
 					logoutCtx, cancel := context.WithTimeout(runCtx, 10*time.Second)
@@ -460,7 +467,7 @@ func Run(ctx context.Context, cfgPath string) error {
 				if !isUserActive(u.AccountID) {
 					continue
 				}
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 				if err := coord.FlushAndRecord(runCtx, u, "periodic", health, nil); err != nil {
 					log.Printf("clock-jump flush %s failed: %v", u.DeviceID, err)
 					continue
@@ -472,39 +479,51 @@ func Run(ctx context.Context, cfgPath string) error {
 		}
 	}()
 
+	flushAndSyncUsersForPowerEvent := func(baseCtx context.Context, source string) {
+		var activeUsers []config.MonitoredUser
+		for _, u := range cfg.MonitoredUsers {
+			if isUserActive(u.AccountID) {
+				activeUsers = append(activeUsers, u)
+			}
+		}
+		// Flush every active user's local SQLite state first so a slow upload cannot starve other users.
+		for _, u := range activeUsers {
+			flushCtx, flushCancel := context.WithTimeout(baseCtx, 3*time.Second)
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
+			if err := coord.CloseAndFlushUser(flushCtx, u, source, health); err != nil && baseCtx.Err() == nil {
+				log.Printf("%s flush %s failed: %v", source, u.DeviceID, err)
+			}
+			flushCancel()
+		}
+		// Run best-effort uploads in parallel with per-user bounded contexts.
+		var wg sync.WaitGroup
+		for _, u := range activeUsers {
+			wg.Add(1)
+			go func(user config.MonitoredUser) {
+				defer wg.Done()
+				syncCtx, syncCancel := context.WithTimeout(baseCtx, 4*time.Second)
+				defer syncCancel()
+				if err := coord.SyncUser(syncCtx, user); err != nil && baseCtx.Err() == nil {
+					log.Printf("%s sync %s failed: %v", source, user.DeviceID, err)
+				}
+			}(u)
+		}
+		wg.Wait()
+	}
+
 	var shutdownReported atomic.Bool
 	reportShutdownOnce := func() {
 		if !shutdownReported.CompareAndSwap(false, true) {
 			return
 		}
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		defer cancel()
-		for _, u := range cfg.MonitoredUsers {
-			if !isUserActive(u.AccountID) {
-				continue
-			}
-			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
-			if err := coord.HandleLifecycleTransition(shutdownCtx, u, "shutdown", health); err != nil {
-				log.Printf("shutdown heartbeat %s failed: %v", u.DeviceID, err)
-			}
-		}
+		flushAndSyncUsersForPowerEvent(context.Background(), "shutdown")
 	}
 
 	// 2b. Watch systemd-logind PrepareForSleep and PrepareForShutdown signals.
 	go watchLogindPowerEvents(runCtx, func(ev string) {
 		switch ev {
 		case "sleep":
-			sleepCtx, cancel := context.WithTimeout(runCtx, 5*time.Second)
-			for _, u := range cfg.MonitoredUsers {
-				if !isUserActive(u.AccountID) {
-					continue
-				}
-				health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
-				if err := coord.HandleLifecycleTransition(sleepCtx, u, "sleep", health); err != nil && runCtx.Err() == nil {
-					log.Printf("sleep heartbeat %s failed: %v", u.DeviceID, err)
-				}
-			}
-			cancel()
+			flushAndSyncUsersForPowerEvent(runCtx, "sleep")
 		case "wake":
 			for _, u := range cfg.MonitoredUsers {
 				if !isUserActive(u.AccountID) {
@@ -535,7 +554,7 @@ func Run(ctx context.Context, cfgPath string) error {
 	startWatchdog(runCtx, &mainLoopHeartbeat)
 
 	if !cfg.AutoUpdateDisabled {
-		go runAutoUpdateLoop(runCtx, stop, cfg, st, client, signers)
+		go runAutoUpdateLoop(runCtx, stop, &updateSt, coord, cfg, st, client, signers)
 	}
 
 	pollTicker := time.NewTicker(5 * time.Second)
@@ -563,7 +582,7 @@ func Run(ctx context.Context, cfgPath string) error {
 			if !due {
 				continue
 			}
-			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.BootNowMs())
+			health := evaluateHelperHealth(&helpersMu, helpers, u.AccountID, clk.MonotonicNowMs())
 			alerts := drainAlerts(u.DeviceID)
 			if err := coord.FlushAndRecord(runCtx, u, "periodic", health, alerts); err != nil {
 				log.Printf("flush %s failed: %v", u.DeviceID, err)
@@ -653,7 +672,7 @@ func ensureHelperRunning(
 	mu.Lock()
 	if existing, ok := helpers[u.AccountID]; ok {
 		existing.mu.Lock()
-		stalled := existing.lastAliveMs > 0 && clk.BootNowMs()-existing.lastAliveMs > 30_000
+		stalled := existing.lastAliveMs > 0 && clk.MonotonicNowMs()-existing.lastAliveMs > 30_000
 		existing.mu.Unlock()
 		if !stalled {
 			mu.Unlock()
@@ -742,7 +761,7 @@ func ensureHelperRunning(
 
 	hh := &helperHandle{
 		cmd:         cmd,
-		lastAliveMs: clk.BootNowMs(),
+		lastAliveMs: clk.MonotonicNowMs(),
 		windowOK:    false,
 		mediaOK:     true,
 		cancel:      hCancel,
@@ -776,58 +795,75 @@ func ensureHelperRunning(
 			if err := json.Unmarshal(sc.Bytes(), &ev); err != nil {
 				continue
 			}
-			nowMs := clk.WallNowMs()
-			hh.mu.Lock()
-			hh.lastAliveMs = clk.BootNowMs()
-			switch ev.Type {
-			case "focus":
-				hh.windowOK = true
-			case "bridge_status":
-				if ev.Bridge == "pipewire" {
-					hh.mediaOK = ev.MediaOK
-				} else {
-					hh.windowOK = ev.WindowOK
-					hh.mediaOK = ev.MediaOK
-				}
-			}
-			hh.mu.Unlock()
-
-			switch ev.Type {
-			case "idle":
-				const linuxIdleThresholdMs = 5 * 60 * 1000
-				setUserIdle(u.AccountID, ev.IdleMs >= linuxIdleThresholdMs, nowMs)
-			case "focus":
-				id := resolvePIDInRoot(ev.PID, uint32(uidNum), ev.AppID, ev.WMClass)
-				eng.SetForeground(u.AccountID, id.PackageName, id.AppLabel, nowMs)
-				if id.NestedCompositor {
-					addAlert(u.DeviceID, "linux_nested_compositor:"+id.PackageName)
-				}
-				if ev.KeepAbove {
-					eng.SetPip(u.AccountID, id.PackageName, id.AppLabel, "", "", "accessibility", nowMs)
-				} else {
-					eng.SetPip(u.AccountID, "", "", "", "", "", nowMs)
-				}
-			case "media":
-				id := resolvePIDInRoot(ev.PID, uint32(uidNum), ev.AppID, "")
-				out := ev.AudioOutput
-				if out == "" {
-					out = "other"
-				}
-				screenState := "locked"
-				if isScreenActive(u.AccountID) {
-					screenState = "screen_on"
-				}
-				eng.SetMedia(u.AccountID, tracker.MediaKey{
-					PackageName: id.PackageName,
-					AppLabel:    id.AppLabel,
-					ScreenState: screenState,
-					AudioOutput: out,
-					MediaTitle:  ev.MediaTitle,
-					MediaArtist: ev.MediaArtist,
-				}, ev.Playing, nowMs)
-			}
+			handleHelperEvent(hh, u, uint32(uidNum), ev, eng, isScreenActive, setUserIdle, addAlert, clk.WallNowMs(), clk.MonotonicNowMs())
 		}
 	}()
+}
+
+func handleHelperEvent(
+	hh *helperHandle,
+	u config.MonitoredUser,
+	uidNum uint32,
+	ev ipc.HelperEvent,
+	eng *tracker.Engine,
+	isScreenActive func(uid string) bool,
+	setUserIdle func(uid string, idle bool, nowMs int64),
+	addAlert func(deviceID, alert string),
+	wallNowMs int64,
+	monoNowMs int64,
+) {
+	hh.mu.Lock()
+	hh.lastAliveMs = monoNowMs
+	switch ev.Type {
+	case "focus":
+		hh.windowOK = true
+	case "bridge_status":
+		if ev.Bridge == "pipewire" {
+			hh.mediaOK = ev.MediaOK
+		} else {
+			hh.windowOK = ev.WindowOK
+			hh.mediaOK = ev.MediaOK
+		}
+	}
+	hh.mu.Unlock()
+
+	switch ev.Type {
+	case "idle":
+		const linuxIdleThresholdMs = 5 * 60 * 1000
+		setUserIdle(u.AccountID, ev.IdleMs >= linuxIdleThresholdMs, wallNowMs)
+	case "focus":
+		if !isScreenActive(u.AccountID) {
+			return
+		}
+		id := resolvePIDInRoot(ev.PID, uidNum, ev.AppID, ev.WMClass)
+		eng.SetForeground(u.AccountID, id.PackageName, id.AppLabel, wallNowMs)
+		if id.NestedCompositor {
+			addAlert(u.DeviceID, "linux_nested_compositor:"+id.PackageName)
+		}
+		if ev.KeepAbove {
+			eng.SetPip(u.AccountID, id.PackageName, id.AppLabel, "", "", "accessibility", wallNowMs)
+		} else {
+			eng.SetPip(u.AccountID, "", "", "", "", "", wallNowMs)
+		}
+	case "media":
+		id := resolvePIDInRoot(ev.PID, uidNum, ev.AppID, "")
+		out := ev.AudioOutput
+		if out == "" {
+			out = "other"
+		}
+		screenState := "locked"
+		if isScreenActive(u.AccountID) {
+			screenState = "screen_on"
+		}
+		eng.SetMedia(u.AccountID, tracker.MediaKey{
+			PackageName: id.PackageName,
+			AppLabel:    id.AppLabel,
+			ScreenState: screenState,
+			AudioOutput: out,
+			MediaTitle:  ev.MediaTitle,
+			MediaArtist: ev.MediaArtist,
+		}, ev.Playing, wallNowMs)
+	}
 }
 
 func stopHelper(mu *sync.Mutex, helpers map[string]*helperHandle, uid string) {
@@ -986,13 +1022,29 @@ func readOSPrettyName() string {
 	return "Linux"
 }
 
+type updateState struct {
+	mu             sync.Mutex
+	applied        bool
+	appliedVersion string
+}
+
 func checkAndApplyLinuxUpdate(
 	ctx context.Context,
+	state *updateState,
+	coord *runner.Coordinator,
 	cfg config.Config,
 	st *store.Store,
 	client *syncclient.Client,
 	signers map[string]crypto.Signer,
 ) (bool, string, error) {
+	if state != nil {
+		state.mu.Lock()
+		defer state.mu.Unlock()
+		if state.applied {
+			return false, state.appliedVersion, nil
+		}
+	}
+
 	exePath, err := os.Executable()
 	if err != nil {
 		return false, "", fmt.Errorf("resolve executable: %w", err)
@@ -1002,42 +1054,71 @@ func checkAndApplyLinuxUpdate(
 	checkCtx, cancel := context.WithTimeout(ctx, 3*time.Minute)
 	defer cancel()
 
-	var auth updater.Auth
+	var (
+		manifest  updater.Manifest
+		available bool
+	)
+	runSignedUpdate := func(auth updater.Auth) error {
+		var checkErr error
+		manifest, available, checkErr = updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
+		if checkErr != nil || !available {
+			return checkErr
+		}
+		log.Printf("auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
+		return updater.Apply(checkCtx, client, manifest, installDir, auth, false)
+	}
+
 	if len(cfg.MonitoredUsers) > 0 {
 		devID := cfg.MonitoredUsers[0].DeviceID
 		if signer := signers[devID]; signer != nil {
-			if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
-				return false, "", fmt.Errorf("ensure initial seal: %w", err)
+			work := func() error {
+				if err := st.EnsureInitialSeal(checkCtx, devID, signer); err != nil {
+					return fmt.Errorf("ensure initial seal: %w", err)
+				}
+				auth := updater.Auth{
+					DeviceID: devID,
+					Signer:   signer,
+					NextSeq:  st.NextSeq,
+				}
+				return runSignedUpdate(auth)
 			}
-			auth = updater.Auth{
-				DeviceID: devID,
-				Signer:   signer,
-				NextSeq:  st.NextSeq,
+			if coord != nil {
+				err = coord.WithDeviceLock(checkCtx, devID, work)
+			} else {
+				err = work()
 			}
+		} else {
+			err = runSignedUpdate(updater.Auth{})
 		}
+	} else {
+		err = runSignedUpdate(updater.Auth{})
 	}
-
-	manifest, available, err := updater.CheckLatest(checkCtx, client, updater.CurrentTarget(), version.String(), auth)
 	if err != nil {
 		return false, "", err
 	}
 	if !available {
 		return false, "", nil
 	}
-
-	log.Printf("auto-update: downloading %s (%s)", manifest.Version, manifest.Target)
-	if err := updater.Apply(checkCtx, client, manifest, installDir, auth, false); err != nil {
-		return false, "", err
+	if state != nil {
+		state.applied = true
+		state.appliedVersion = manifest.Version
 	}
 
 	ctlPath := filepath.Join(installDir, "phonemonctl")
 	if _, statErr := os.Stat(ctlPath); statErr == nil {
 		bridgeCtx, bridgeCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		// nosemgrep: go.lang.security.audit.dangerous-exec-command.dangerous-exec-command -- ctlPath names the sibling phonemonctl binary in the root-owned install directory that updater.Apply verifies.
-		if out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput(); bridgeErr != nil {
-			log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
-		}
+		out, bridgeErr := exec.CommandContext(bridgeCtx, ctlPath, "install-bridges", "-root", "/").CombinedOutput()
 		bridgeCancel()
+		if bridgeErr != nil {
+			log.Printf("auto-update: install-bridges failed: %v (%s)", bridgeErr, strings.TrimSpace(string(out)))
+		} else if _, lookErr := exec.LookPath("systemctl"); lookErr == nil {
+			reloadCtx, reloadCancel := context.WithTimeout(context.Background(), 15*time.Second)
+			if rOut, rErr := exec.CommandContext(reloadCtx, "systemctl", "daemon-reload").CombinedOutput(); rErr != nil {
+				log.Printf("auto-update: systemctl daemon-reload failed: %v (%s)", rErr, strings.TrimSpace(string(rOut)))
+			}
+			reloadCancel()
+		}
 	}
 
 	log.Printf("auto-update: installed %s, stopping daemon for systemd restart", manifest.Version)
@@ -1047,13 +1128,15 @@ func checkAndApplyLinuxUpdate(
 func runAutoUpdateLoop(
 	ctx context.Context,
 	cancelDaemon context.CancelFunc,
+	state *updateState,
+	coord *runner.Coordinator,
 	cfg config.Config,
 	st *store.Store,
 	client *syncclient.Client,
 	signers map[string]crypto.Signer,
 ) {
 	check := func() bool {
-		updated, _, err := checkAndApplyLinuxUpdate(ctx, cfg, st, client, signers)
+		updated, _, err := checkAndApplyLinuxUpdate(ctx, state, coord, cfg, st, client, signers)
 		if err != nil {
 			log.Printf("auto-update failed: %v", err)
 			return false

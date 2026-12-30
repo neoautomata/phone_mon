@@ -31,8 +31,11 @@ function Await-WinRT($op, $resultType) {
     if ($t.IsCompleted -and -not $t.IsFaulted) { return $t.Result }
     return $null
 }
-$mgr = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+$mgr = $null
 while ($true) {
+    if ($null -eq $mgr) {
+        $mgr = Await-WinRT ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager]::RequestAsync()) ([Windows.Media.Control.GlobalSystemMediaTransportControlsSessionManager])
+    }
     $playing = $false
     $src = ''
     $title = ''

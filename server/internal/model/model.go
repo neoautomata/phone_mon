@@ -227,7 +227,7 @@ func ValidProfileID(id string) bool {
 func ValidateProfileName(name string) error {
 	trimmed := strings.TrimSpace(name)
 	if trimmed == "" || len(trimmed) > 128 {
-		return errors.New("display_name must contain 1 to 128 characters")
+		return errors.New("display_name must contain 1 to 128 bytes")
 	}
 	return nil
 }
@@ -324,13 +324,13 @@ func splitUnescaped(s string, sep byte) []string {
 // Validate verifies batch identifiers, counts, and time ranges.
 func (b *ReportBatch) Validate() error {
 	if strings.TrimSpace(b.BatchID) == "" || len(b.BatchID) > 128 {
-		return errors.New("batch_id must contain 1 to 128 characters")
+		return errors.New("batch_id must contain 1 to 128 bytes")
 	}
 	if !ValidDeviceID(b.DeviceID) {
 		return errors.New("device_id must match [a-zA-Z0-9._-]{1,64}")
 	}
 	if len(b.DeviceLabel) > 128 {
-		return errors.New("device_label must not exceed 128 characters")
+		return errors.New("device_label must not exceed 128 bytes")
 	}
 	if b.SentAtMs <= 0 {
 		return errors.New("sent_at_ms must be positive")
@@ -344,7 +344,7 @@ func (b *ReportBatch) Validate() error {
 	}
 	for i, alert := range b.IntegrityAlerts {
 		if strings.TrimSpace(alert) == "" || len(alert) > 256 {
-			return fmt.Errorf("integrity_alerts[%d]: alert must contain 1 to 256 characters", i)
+			return fmt.Errorf("integrity_alerts[%d]: alert must contain 1 to 256 bytes", i)
 		}
 	}
 	for i, s := range b.AppSessions {
@@ -409,10 +409,10 @@ func (b *ReportBatch) Validate() error {
 			return fmt.Errorf("media_sessions[%d]: audio_output is not valid", i)
 		}
 		if len(s.MediaTitle) > maxFieldBytes {
-			return fmt.Errorf("media_sessions[%d]: media_title must not exceed 256 characters", i)
+			return fmt.Errorf("media_sessions[%d]: media_title must not exceed %d bytes", i, maxFieldBytes)
 		}
 		if len(s.MediaArtist) > maxFieldBytes {
-			return fmt.Errorf("media_sessions[%d]: media_artist must not exceed 256 characters", i)
+			return fmt.Errorf("media_sessions[%d]: media_artist must not exceed %d bytes", i, maxFieldBytes)
 		}
 	}
 	for i, s := range b.HotspotSessions {
@@ -485,7 +485,7 @@ func validateHeartbeat(hb Heartbeat) error {
 
 func validateInterval(id string, startMs, endMs int64) error {
 	if strings.TrimSpace(id) == "" || len(id) > 128 {
-		return errors.New("id must contain 1 to 128 characters")
+		return errors.New("id must contain 1 to 128 bytes")
 	}
 	if startMs <= 0 || endMs <= startMs {
 		return errors.New("end_ms must exceed start_ms and both must be positive")

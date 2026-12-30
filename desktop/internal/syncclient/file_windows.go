@@ -17,3 +17,7 @@ func openReadNoFollow(path string) (*os.File, error) {
 	}
 	return os.Open(path)
 }
+
+func checkPrivateKeyMode(_ os.FileInfo) error {
+	return nil
+}

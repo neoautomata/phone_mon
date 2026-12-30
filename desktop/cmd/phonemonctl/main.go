@@ -149,7 +149,7 @@ func runPair(args []string) error {
 	}
 
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
-		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
+		return usageError{msg: "provide -user, -device-id, -url, and -token (or -pair-uri)"}
 	}
 	if !validDeviceIDRe.MatchString(*deviceID) {
 		return usageError{msg: "flag -device-id must match [a-zA-Z0-9._-]{1,64}"}

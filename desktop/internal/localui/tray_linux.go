@@ -51,6 +51,7 @@ type dbusMenuPropGroup struct {
 }
 
 type linuxTrayApp struct {
+	ctx      context.Context
 	conn     *dbus.Conn
 	client   Client
 	launcher uiLauncher
@@ -59,6 +60,13 @@ type linuxTrayApp struct {
 	mu       sync.RWMutex
 	status   *StatusSnapshot
 	revision uint32
+}
+
+func (a *linuxTrayApp) baseCtx() context.Context {
+	if a.ctx != nil {
+		return a.ctx
+	}
+	return context.Background()
 }
 
 // RunTray runs the unprivileged Linux StatusNotifierItem system tray icon for a monitored user.
@@ -81,6 +89,7 @@ func RunTray(ctx context.Context, client Client) error {
 	}()
 
 	app := &linuxTrayApp{
+		ctx:      ctx,
 		conn:     conn,
 		client:   client,
 		revision: 1,
@@ -110,8 +119,8 @@ func RunTray(ctx context.Context, client Client) error {
 			"ItemIsMenu": {Value: false, Writable: false, Emit: prop.EmitFalse},
 			"Menu":       {Value: menuObjectPath, Writable: false, Emit: prop.EmitFalse},
 			"IconName":   {Value: "", Writable: false, Emit: prop.EmitTrue},
-			"IconPixmap": {Value: app.currentPixmap(), Writable: false, Emit: prop.EmitTrue},
-			"ToolTip":    {Value: app.currentTooltip(), Writable: false, Emit: prop.EmitTrue},
+			"IconPixmap": {Value: app.currentPixmap(), Writable: true, Emit: prop.EmitTrue},
+			"ToolTip":    {Value: app.currentTooltip(), Writable: true, Emit: prop.EmitTrue},
 		},
 	}
 	sniProps, err := prop.Export(conn, sniObjectPath, sniPropSpec)
@@ -208,9 +217,21 @@ func (a *linuxTrayApp) setStatus(st *StatusSnapshot, ok bool) {
 	rev := a.revision
 	a.mu.Unlock()
 
+	if a.ctx != nil && a.ctx.Err() != nil {
+		return
+	}
 	if a.sniProps != nil {
-		a.sniProps.SetMust(sniInterface, "IconPixmap", a.currentPixmap())
-		a.sniProps.SetMust(sniInterface, "ToolTip", a.currentTooltip())
+		if err := a.sniProps.Set(sniInterface, "IconPixmap", dbus.MakeVariant(a.currentPixmap())); err != nil {
+			// Ignore D-Bus property update errors (such as dbus.ErrClosed) during tray shutdown.
+			return
+		}
+		if err := a.sniProps.Set(sniInterface, "ToolTip", dbus.MakeVariant(a.currentTooltip())); err != nil {
+			// Ignore D-Bus property update errors (such as dbus.ErrClosed) during tray shutdown.
+			return
+		}
+	}
+	if a.conn == nil {
+		return
 	}
 	// Ignore D-Bus signal emit errors during best-effort tray UI refreshes.
 	_ = a.conn.Emit(sniObjectPath, sniInterface+".NewIcon")
@@ -246,10 +267,14 @@ func (a *linuxTrayApp) currentTooltip() sniTooltip {
 }
 
 func (a *linuxTrayApp) refreshStatusAsync() {
-	reqCtx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	base := a.baseCtx()
+	if base.Err() != nil {
+		return
+	}
+	reqCtx, cancel := context.WithTimeout(base, 5*time.Second)
 	defer cancel()
 	resp, err := a.client.Do(reqCtx, ControlRequest{Action: ActionStatus})
-	if err == nil && resp.Monitored {
+	if err == nil && resp.Monitored && base.Err() == nil {
 		a.setStatus(resp.Status, true)
 	}
 }
@@ -388,7 +413,7 @@ func (m *menuHandler) Event(id int32, eventID string, _ dbus.Variant, _ uint32) 
 		}()
 	case linuxMenuSyncNowID:
 		go func() {
-			reqCtx, cancel := context.WithTimeout(context.Background(), 45*time.Second)
+			reqCtx, cancel := context.WithTimeout(m.app.baseCtx(), 45*time.Second)
 			defer cancel()
 			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = m.app.client.Do(reqCtx, ControlRequest{Action: ActionSyncNow})
@@ -396,7 +421,7 @@ func (m *menuHandler) Event(id int32, eventID string, _ dbus.Variant, _ uint32) 
 		}()
 	case linuxMenuCheckUpdateID:
 		go func() {
-			reqCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
+			reqCtx, cancel := context.WithTimeout(m.app.baseCtx(), 60*time.Second)
 			defer cancel()
 			// Ignore control call error because refreshStatusAsync updates the tray indicator immediately after.
 			_, _ = m.app.client.Do(reqCtx, ControlRequest{Action: ActionTriggerUpdate})

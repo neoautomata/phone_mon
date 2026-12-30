@@ -94,7 +94,7 @@ type Coordinator struct {
 	signers  map[string]crypto.Signer // deviceID -> Signer
 
 	mu                sync.Mutex
-	deviceMu          map[string]*sync.Mutex
+	deviceMu          map[string]chan struct{}
 	deviceIntervals   map[string]int
 	lastSyncMs        map[string]int64
 	lastSyncOK        map[string]bool
@@ -128,7 +128,7 @@ func New(
 		store:           st,
 		client:          client,
 		signers:         signers,
-		deviceMu:        make(map[string]*sync.Mutex),
+		deviceMu:        make(map[string]chan struct{}),
 		deviceIntervals: intervals,
 		lastSyncMs:      make(map[string]int64),
 		lastSyncOK:      make(map[string]bool),
@@ -194,18 +194,45 @@ func (c *Coordinator) applyServerReportInterval(ctx context.Context, deviceID st
 	}
 }
 
-func (c *Coordinator) deviceLock(deviceID string) *sync.Mutex {
+func (c *Coordinator) deviceLockChan(deviceID string) chan struct{} {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	if c.deviceMu == nil {
-		c.deviceMu = make(map[string]*sync.Mutex)
+		c.deviceMu = make(map[string]chan struct{})
 	}
-	m, ok := c.deviceMu[deviceID]
+	ch, ok := c.deviceMu[deviceID]
 	if !ok {
-		m = &sync.Mutex{}
-		c.deviceMu[deviceID] = m
+		ch = make(chan struct{}, 1)
+		c.deviceMu[deviceID] = ch
 	}
-	return m
+	return ch
+}
+
+func (c *Coordinator) lockDevice(ctx context.Context, deviceID string) (func(), error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return nil, err
+	}
+	ch := c.deviceLockChan(deviceID)
+	select {
+	case ch <- struct{}{}:
+		return func() { <-ch }, nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
+// WithDeviceLock runs fn while holding the per-device lock for deviceID.
+// It returns ctx.Err() if ctx ends before the lock is available.
+func (c *Coordinator) WithDeviceLock(ctx context.Context, deviceID string, fn func() error) error {
+	unlock, err := c.lockDevice(ctx, deviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return fn()
 }
 
 // FlushAndRecord serializes clock jump checks, session chunking, and sealed SQLite storage.
@@ -216,9 +243,11 @@ func (c *Coordinator) FlushAndRecord(
 	health HealthStatus,
 	extraAlerts []string,
 ) error {
-	devMu := c.deviceLock(user.DeviceID)
-	devMu.Lock()
-	defer devMu.Unlock()
+	unlock, err := c.lockDevice(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	return c.flushAndRecordLocked(ctx, user, source, health, extraAlerts)
 }
 
@@ -275,10 +304,12 @@ func (c *Coordinator) flushAndRecordLocked(
 
 // SyncUser pings phonemon-server (auditing BIOS/RTC drift) and uploads any pending sealed batch.
 func (c *Coordinator) SyncUser(ctx context.Context, user config.MonitoredUser) error {
-	devMu := c.deviceLock(user.DeviceID)
-	devMu.Lock()
-	defer devMu.Unlock()
-	err := c.syncUserLocked(ctx, user)
+	unlock, err := c.lockDevice(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	err = c.syncUserLocked(ctx, user)
 	c.recordSyncStatus(user.DeviceID, err == nil)
 	return err
 }
@@ -749,6 +780,24 @@ func (c *Coordinator) rescueTimestampConflict(
 	return false, false, nil
 }
 
+// CloseAndFlushUser closes open intervals for user and records a lifecycle heartbeat to SQLite without uploading.
+func (c *Coordinator) CloseAndFlushUser(
+	ctx context.Context,
+	user config.MonitoredUser,
+	source string,
+	health HealthStatus,
+) error {
+	unlock, err := c.lockDevice(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+
+	nowWall := c.sysClock.WallNowMs()
+	c.engine.CloseUserSession(user.AccountID, nowWall)
+	return c.flushAndRecordLocked(ctx, user, source, health, nil)
+}
+
 // HandleLifecycleTransition closes open user intervals, writes a clean lifecycle heartbeat
 // ("shutdown", "sleep", or "user_logout"), and attempts a best-effort upload before exit.
 func (c *Coordinator) HandleLifecycleTransition(
@@ -757,9 +806,11 @@ func (c *Coordinator) HandleLifecycleTransition(
 	source string,
 	health HealthStatus,
 ) error {
-	devMu := c.deviceLock(user.DeviceID)
-	devMu.Lock()
-	defer devMu.Unlock()
+	unlock, err := c.lockDevice(ctx, user.DeviceID)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 
 	nowWall := c.sysClock.WallNowMs()
 	c.engine.CloseUserSession(user.AccountID, nowWall)

@@ -235,7 +235,14 @@ func handleControlConn(ctx context.Context, conn net.Conn, handler localui.Contr
 		_ = json.NewEncoder(conn).Encode(localui.ControlResponse{Error: "invalid control request"})
 		return
 	}
-	reqCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	reqTimeout := 30 * time.Second
+	if req.Action == localui.ActionTriggerUpdate {
+		reqTimeout = 3*time.Minute + 5*time.Second
+		if err := conn.SetDeadline(time.Now().Add(3*time.Minute + 15*time.Second)); err != nil {
+			return
+		}
+	}
+	reqCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 	defer cancel()
 	resp := handler(reqCtx, strconv.FormatUint(uint64(uid), 10), req)
 	// Ignore write error if the client disconnected before reading the response.

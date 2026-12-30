@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 func writeBinary(t *testing.T, path string, data []byte) string {
@@ -186,5 +187,73 @@ func TestResolveLatestRejectsSymlinkDirectoriesWithTrailingSlash(t *testing.T) {
 	}
 	if _, err := ResolveLatest(linkRoot+string(os.PathSeparator), "linux-amd64"); err == nil {
 		t.Fatalf("expected error for symlink updates directory with trailing slash")
+	}
+}
+
+func TestInspectArtifactFileHashCacheReuseAndInvalidation(t *testing.T) {
+	artifactHashCache.reset()
+	dir := t.TempDir()
+	binPath := filepath.Join(dir, "phonemon-agentd")
+	hash1 := writeBinary(t, binPath, []byte("binary-v1"))
+
+	size1, got1, err := inspectArtifactFile(binPath)
+	if err != nil {
+		t.Fatalf("first inspectArtifactFile failed: %v", err)
+	}
+	if size1 != int64(len("binary-v1")) || got1 != hash1 {
+		t.Fatalf("first inspect got (%d, %q), want (%d, %q)", size1, got1, len("binary-v1"), hash1)
+	}
+	hits, misses, _ := artifactHashCache.stats()
+	if hits != 0 || misses != 1 {
+		t.Fatalf("after first inspect: hits=%d misses=%d, want 0/1", hits, misses)
+	}
+
+	// Second call on the unchanged file must reuse the cached digest.
+	size2, got2, err := inspectArtifactFile(binPath)
+	if err != nil {
+		t.Fatalf("second inspectArtifactFile failed: %v", err)
+	}
+	if size2 != size1 || got2 != hash1 {
+		t.Fatalf("second inspect got (%d, %q), want (%d, %q)", size2, got2, size1, hash1)
+	}
+	hits, misses, _ = artifactHashCache.stats()
+	if hits != 1 || misses != 1 {
+		t.Fatalf("after second inspect: hits=%d misses=%d, want 1/1", hits, misses)
+	}
+
+	// Updating mtime must invalidate the cached entry even when size is unchanged.
+	newMtime := time.Now().Add(2 * time.Second).UTC().Truncate(time.Second)
+	if err := os.Chtimes(binPath, newMtime, newMtime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	if _, got3, err := inspectArtifactFile(binPath); err != nil || got3 != hash1 {
+		t.Fatalf("inspect after mtime change got (%q, %v), want (%q, nil)", got3, err, hash1)
+	}
+	hits, misses, _ = artifactHashCache.stats()
+	if hits != 1 || misses != 2 {
+		t.Fatalf("after mtime change: hits=%d misses=%d, want 1/2", hits, misses)
+	}
+
+	// Changing file content and size must recompute the SHA-256 digest.
+	hash2 := writeBinary(t, binPath, []byte("binary-v2-longer"))
+	size4, got4, err := inspectArtifactFile(binPath)
+	if err != nil {
+		t.Fatalf("inspect after content change failed: %v", err)
+	}
+	if size4 != int64(len("binary-v2-longer")) || got4 != hash2 {
+		t.Fatalf("after content change got (%d, %q), want (%d, %q)", size4, got4, len("binary-v2-longer"), hash2)
+	}
+	hits, misses, _ = artifactHashCache.stats()
+	if hits != 1 || misses != 3 {
+		t.Fatalf("after content change: hits=%d misses=%d, want 1/3", hits, misses)
+	}
+
+	// Cache size stays bounded at maxHashCacheEntries.
+	for i := 0; i < maxHashCacheEntries+5; i++ {
+		artifactHashCache.put(hashCacheKey{path: binPath, size: int64(i + 1)}, hashCacheEntry{size: int64(i + 1), sha256: hash2})
+	}
+	_, _, cacheSize := artifactHashCache.stats()
+	if cacheSize > maxHashCacheEntries {
+		t.Fatalf("cacheSize = %d, exceeds bound %d", cacheSize, maxHashCacheEntries)
 	}
 }

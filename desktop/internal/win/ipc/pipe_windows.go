@@ -28,6 +28,9 @@ const ActivityPipeName = `\\.\pipe\PhoneMonActivity`
 const (
 	maxConcurrentPipeClients = 8
 	pipeIOTimeout            = 5 * time.Second
+	// Grant SYSTEM full control, deny FILE_CREATE_PIPE_INSTANCE (0x0004) to Authenticated Users,
+	// and grant Authenticated Users read/write so monitored users can connect without creating instances.
+	activityPipeSDDL = "D:(A;;GA;;;SY)(D;;0x0004;;;AU)(A;;GRGW;;;AU)"
 )
 
 var (
@@ -77,8 +80,7 @@ func ServeActivityPipe(ctx context.Context, provider ActivityProvider) error {
 // ServeControlPipe listens on ActivityPipeName and serves both legacy 7-day activity queries
 // ("GET\n") and JSON control requests ({"action":...}\n) authenticated by caller SID.
 func ServeControlPipe(ctx context.Context, provider ActivityProvider, controlHandler localui.ControlHandler) error {
-	// Grant SYSTEM full control and Authenticated Users read/write so monitored users can connect.
-	sd, err := windows.SecurityDescriptorFromString("D:(A;;GA;;;SY)(A;;GRGW;;;AU)")
+	sd, err := windows.SecurityDescriptorFromString(activityPipeSDDL)
 	if err != nil {
 		return fmt.Errorf("build pipe security descriptor: %w", err)
 	}
@@ -265,7 +267,11 @@ func handlePipeClient(ctx context.Context, hPipe windows.Handle, provider Activi
 			}
 			return
 		}
-		clientCtx, cancel := context.WithTimeout(ctx, 60*time.Second)
+		reqTimeout := 60 * time.Second
+		if req.Action == localui.ActionTriggerUpdate {
+			reqTimeout = 3*time.Minute + 5*time.Second
+		}
+		clientCtx, cancel := context.WithTimeout(ctx, reqTimeout)
 		defer cancel()
 		resp := controlHandler(clientCtx, sidStr, req)
 		raw, err := json.Marshal(resp)
@@ -332,9 +338,29 @@ func impersonatedClientSID(hPipe windows.Handle) (string, error) {
 	return tu.User.Sid.String(), nil
 }
 
+func openNamedPipe(name string) (*os.File, error) {
+	namePtr, err := windows.UTF16PtrFromString(name)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(
+		namePtr,
+		windows.GENERIC_READ|windows.GENERIC_WRITE,
+		0,
+		nil,
+		windows.OPEN_EXISTING,
+		windows.SECURITY_SQOS_PRESENT|windows.SECURITY_IDENTIFICATION,
+		0,
+	)
+	if err != nil {
+		return nil, err
+	}
+	return os.NewFile(uintptr(h), name), nil
+}
+
 // QueryActivity connects to PhoneMonService's Named Pipe and reads the calling user's 7-day summary.
 func QueryActivity() (store.LocalActivitySummary, error) {
-	f, err := os.OpenFile(ActivityPipeName, os.O_RDWR, 0)
+	f, err := openNamedPipe(ActivityPipeName)
 	if err != nil {
 		return store.LocalActivitySummary{}, fmt.Errorf("connect to %s: %w", ActivityPipeName, err)
 	}
@@ -366,7 +392,7 @@ func (c ControlClient) Do(ctx context.Context, req localui.ControlRequest) (loca
 	if name == "" {
 		name = ActivityPipeName
 	}
-	f, err := os.OpenFile(name, os.O_RDWR, 0)
+	f, err := openNamedPipe(name)
 	if err != nil {
 		return localui.ControlResponse{}, fmt.Errorf("connect to %s: %w", name, err)
 	}

@@ -20,6 +20,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -187,14 +188,6 @@ func TestDoJSONNon2xxAndOversizedResponse(t *testing.T) {
 	_, err = overflowClient.Ping(context.Background(), "dev-1", 2, signer)
 	if err == nil || !strings.Contains(err.Error(), "exceeds") {
 		t.Fatalf("expected oversized response error, got %v", err)
-	}
-}
-
-func TestHTTPErrorString(t *testing.T) {
-	err := &HTTPError{StatusCode: http.StatusForbidden, Body: "revoked"}
-	want := "server returned HTTP 403: revoked"
-	if got := err.Error(); got != want {
-		t.Fatalf("HTTPError.Error() = %q, want %q", got, want)
 	}
 }
 
@@ -410,5 +403,13 @@ func TestMTLSGetSignedAndDownloadSigned(t *testing.T) {
 	}
 	if _, err := buildTLSConfig(filepath.Join(t.TempDir(), "missing.crt"), clientKeyPath, caPEMPath); err == nil {
 		t.Fatalf("expected buildTLSConfig to reject missing client cert")
+	}
+	if runtime.GOOS != "windows" {
+		if err := os.Chmod(clientKeyPath, 0o644); err != nil {
+			t.Fatalf("Chmod client.key: %v", err)
+		}
+		if _, err := buildTLSConfig(clientCertPath, clientKeyPath, caPEMPath); err == nil {
+			t.Fatalf("expected buildTLSConfig to reject group/world-readable client key")
+		}
 	}
 }

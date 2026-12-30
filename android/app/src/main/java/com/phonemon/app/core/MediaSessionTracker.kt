@@ -19,7 +19,7 @@ class MediaSessionTracker(
         val audioOutput: String,
         val mediaTitle: String = "",
         val mediaArtist: String = "",
-        // Non-null while the player is in STATE_BUFFERING/seeking; caps how long a stall keeps the session open.
+        // Non-null while the player buffers or seeks. Caps how long a stall keeps the session open.
         val bufferingSinceMs: Long? = null
     )
 

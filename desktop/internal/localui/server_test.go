@@ -24,6 +24,8 @@ func (s stubClient) Do(ctx context.Context, req ControlRequest) (ControlResponse
 
 func closeBody(t *testing.T, resp *http.Response) {
 	t.Helper()
+	// Drain unread response bytes so keep-alive connections return cleanly before Close.
+	_, _ = io.Copy(io.Discard, resp.Body)
 	if err := resp.Body.Close(); err != nil {
 		t.Errorf("close response body: %v", err)
 	}
@@ -122,6 +124,7 @@ func TestLocalUIServerAuthHeadersAndNoTamperOracleFields(t *testing.T) {
 			return http.ErrUseLastResponse
 		},
 	}
+	defer noRedirectClient.CloseIdleConnections()
 
 	// Missing cookie and nonce on / -> 401.
 	resp, err := noRedirectClient.Get(baseURL + "/")
@@ -185,6 +188,7 @@ func TestLocalUIServerAuthHeadersAndNoTamperOracleFields(t *testing.T) {
 	}
 	jar.SetCookies(baseParsed, []*http.Cookie{sessionCookie})
 	authedClient := &http.Client{Jar: jar}
+	defer authedClient.CloseIdleConnections()
 
 	// GET / with valid session cookie -> 200 HTML.
 	resp, err = authedClient.Get(baseURL + "/")
@@ -329,6 +333,86 @@ func TestLocalUIServerAuthHeadersAndNoTamperOracleFields(t *testing.T) {
 	}
 }
 
+func TestHandleAPIExtendsTimeoutForUpdateAction(t *testing.T) {
+	deadlines := make(map[string]time.Duration)
+	cli := stubClient{
+		fn: func(ctx context.Context, req ControlRequest) (ControlResponse, error) {
+			if dl, ok := ctx.Deadline(); ok {
+				deadlines[req.Action] = time.Until(dl)
+			}
+			return ControlResponse{
+				Monitored: true,
+				Action:    &ActionResult{OK: true, Message: "ok"},
+			}, nil
+		},
+	}
+
+	srv, err := StartServer(cli, 0)
+	if err != nil {
+		t.Fatalf("StartServer: %v", err)
+	}
+	defer func() {
+		if err := srv.Close(); err != nil {
+			t.Errorf("srv.Close: %v", err)
+		}
+	}()
+
+	launchURL := srv.URL()
+	parsed, err := url.Parse(launchURL)
+	if err != nil {
+		t.Fatalf("parse URL: %v", err)
+	}
+	baseURL := "http://" + parsed.Host
+
+	noRedirect := &http.Client{
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+	defer noRedirect.CloseIdleConnections()
+
+	resp, err := noRedirect.Get(launchURL)
+	if err != nil {
+		t.Fatalf("GET launchURL: %v", err)
+	}
+	closeBody(t, resp)
+
+	jar, err := cookiejar.New(nil)
+	if err != nil {
+		t.Fatalf("cookiejar.New: %v", err)
+	}
+	baseParsed, err := url.Parse(baseURL)
+	if err != nil {
+		t.Fatalf("parse baseURL: %v", err)
+	}
+	jar.SetCookies(baseParsed, resp.Cookies())
+	authed := &http.Client{Jar: jar}
+	defer authed.CloseIdleConnections()
+
+	for _, ep := range []string{"/api/sync", "/api/update"} {
+		req, err := http.NewRequest(http.MethodPost, baseURL+ep, nil)
+		if err != nil {
+			t.Fatalf("NewRequest %s: %v", ep, err)
+		}
+		req.Header.Set("X-PhoneMon-UI", "1")
+		res, err := authed.Do(req)
+		if err != nil {
+			t.Fatalf("POST %s: %v", ep, err)
+		}
+		closeBody(t, res)
+		if res.StatusCode != http.StatusOK {
+			t.Fatalf("POST %s status = %d, want 200", ep, res.StatusCode)
+		}
+	}
+
+	if got := deadlines[ActionSyncNow]; got <= 0 || got > 35*time.Second {
+		t.Fatalf("ActionSyncNow timeout = %v, want <= 35s", got)
+	}
+	if got := deadlines[ActionTriggerUpdate]; got < 3*time.Minute {
+		t.Fatalf("ActionTriggerUpdate timeout = %v, want >= 3m", got)
+	}
+}
+
 func TestIdleWatchdogClosesServer(t *testing.T) {
 	cli := stubClient{
 		fn: func(_ context.Context, _ ControlRequest) (ControlResponse, error) {
@@ -382,6 +466,7 @@ func TestUILauncherIssuesFreshNoncePerOpen(t *testing.T) {
 			return http.ErrUseLastResponse
 		},
 	}
+	defer noRedirect.CloseIdleConnections()
 	resp, err := noRedirect.Get(opened[1])
 	if err != nil {
 		t.Fatalf("GET second launch URL: %v", err)

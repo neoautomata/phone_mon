@@ -168,6 +168,7 @@ class MainActivity : AppCompatActivity() {
         val effectiveNowMs = try {
             config.advanceUnlockClockHighWaterMs(wallNowMs)
         } catch (_: IOException) {
+            // Fall back to the in-memory high-water mark when persisting the clock update fails.
             UnlockQrVerifier.effectiveNowMs(wallNowMs, config.unlockClockHighWaterMs)
         }
         val verifyResult = UnlockQrVerifier.verify(
@@ -293,7 +294,7 @@ class MainActivity : AppCompatActivity() {
         btnResetAllState = findViewById(R.id.btnResetAllState)
 
         btnUnlockQr.setOnClickListener {
-            scanUnlockQrLauncher.launch("Scan the 3-minute PhoneMon unlock QR code on the dashboard")
+            scanUnlockQrLauncher.launch("Scan the unlock QR code on the PhoneMon dashboard. It expires after 3 minutes.")
         }
         btnLockSettings.setOnClickListener {
             unlockedUntilElapsedMs = 0L
@@ -311,19 +312,19 @@ class MainActivity : AppCompatActivity() {
         btnUsageAccess.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS),
-                "Usage Access settings screen is not available on this device."
+                "The settings screen for Usage Access is not available on this device."
             )
         }
         btnNotificationAccess.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_NOTIFICATION_LISTENER_SETTINGS),
-                "Notification Access settings screen is not available on this device."
+                "The settings screen for Notification Access is not available on this device."
             )
         }
         btnAccessibility.setOnClickListener {
             openSettings(
                 Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS),
-                "Accessibility settings screen is not available on this device."
+                "The settings screen for Accessibility is not available on this device."
             )
         }
         btnBatteryOpt.setOnClickListener {
@@ -332,7 +333,7 @@ class MainActivity : AppCompatActivity() {
             }
             openSettings(
                 intent,
-                "Battery optimization settings screen is not available on this device."
+                "The settings screen for Battery Optimization is not available on this device."
             )
         }
 
@@ -388,7 +389,7 @@ class MainActivity : AppCompatActivity() {
                 txtResult.text = SETTINGS_LOCKED_MESSAGE
                 return@setOnClickListener
             }
-            scanQrLauncher.launch("Scan the PhoneMon pairing QR code on the dashboard")
+            scanQrLauncher.launch("Scan the pairing QR code on the PhoneMon dashboard.")
         }
 
         btnPairDevice.setOnClickListener {
@@ -422,7 +423,7 @@ class MainActivity : AppCompatActivity() {
                 val res = SyncRunner.syncOnce(applicationContext)
                 runIfActive {
                     txtResult.text = if (isSettingsLocked()) {
-                        if (res.success) "Sync completed" else "Sync failed. Will retry automatically."
+                        if (res.success) "Sync completed" else "Sync failed. PhoneMon will retry automatically."
                     } else {
                         res.message
                     }
@@ -465,7 +466,7 @@ class MainActivity : AppCompatActivity() {
             MaterialAlertDialogBuilder(this)
                 .setTitle("Reset All State?")
                 .setMessage(
-                    "PhoneMon will delete all local data, saved certificates, pairing keys, and settings. You must re-import certificates and pair this device again."
+                    "PhoneMon will delete all local data, saved certificates, pairing keys, and settings. Import certificates again. Then pair this device again."
                 )
                 .setNegativeButton("Cancel", null)
                 .setPositiveButton("Reset Everything") { _, _ ->
@@ -611,7 +612,7 @@ class MainActivity : AppCompatActivity() {
         if (paired) {
             if (locked) {
                 txtLockStatus.text =
-                    "PhoneMon locks settings while this device is paired. Scan a 3-minute unlock QR code from the dashboard to edit settings."
+                    "PhoneMon locks settings while this device is paired. To edit settings, scan an unlock QR code from the dashboard."
                 btnUnlockQr.visibility = View.VISIBLE
                 btnLockSettings.visibility = View.GONE
             } else {
@@ -880,7 +881,7 @@ class MainActivity : AppCompatActivity() {
     private fun launchApkInstaller(apkFile: File) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             txtUpdateStatus.text =
-                "Allow unknown apps for PhoneMon, or enable it in Family Link. Then tap Install Downloaded Update."
+                "Allow unknown apps for PhoneMon in Android Settings or Family Link. Then tap Install Downloaded Update."
             openSettings(
                 Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")),
                 "Allow unknown apps for PhoneMon in Android Settings. Then tap Install Downloaded Update."

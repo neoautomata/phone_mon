@@ -49,8 +49,8 @@ class PersistentConfigStore(private val file: File) {
     fun save(snapshot: Snapshot) {
         synchronized(fileLock) {
             val parent = file.parentFile
-            if (parent != null && !parent.exists()) {
-                parent.mkdirs()
+            if (parent != null && !parent.exists() && !parent.mkdirs() && !parent.isDirectory) {
+                throw IOException("Cannot create persistent config directory.")
             }
             val payload = encodeSnapshot(snapshot).toByteArray(Charsets.UTF_8)
             val tmp = File(file.parentFile, "${file.name}.tmp")
@@ -75,12 +75,12 @@ class PersistentConfigStore(private val file: File) {
 
     fun delete() {
         synchronized(fileLock) {
-            if (file.exists()) {
-                file.delete()
+            if (file.exists() && !file.delete()) {
+                // Ignore failed delete during best-effort state reset.
             }
             val tmp = File(file.parentFile, "${file.name}.tmp")
-            if (tmp.exists()) {
-                tmp.delete()
+            if (tmp.exists() && !tmp.delete()) {
+                // Ignore failed temp delete because the next save overwrites it.
             }
         }
     }

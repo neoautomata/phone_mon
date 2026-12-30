@@ -12,14 +12,91 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 )
 
 const (
-	manifestFilename = "latest.json"
-	maxManifestBytes = 16 * 1024
-	maxAPKBytes      = 100 * 1024 * 1024
-	timeLayout       = "2006.01.02_1504"
+	manifestFilename    = "latest.json"
+	maxManifestBytes    = 16 * 1024
+	maxAPKBytes         = 100 * 1024 * 1024
+	maxHashCacheEntries = 64
+	timeLayout          = "2006.01.02_1504"
 )
+
+type hashCacheKey struct {
+	path            string
+	size            int64
+	modTimeUnixNano int64
+	dev             uint64
+	ino             uint64
+	hasIdentity     bool
+}
+
+type hashCacheEntry struct {
+	size   int64
+	sha256 string
+}
+
+type fileHashCache struct {
+	mu      sync.Mutex
+	entries map[hashCacheKey]hashCacheEntry
+	hits    uint64
+	misses  uint64
+}
+
+func newFileHashCache() *fileHashCache {
+	return &fileHashCache{
+		entries: make(map[hashCacheKey]hashCacheEntry, maxHashCacheEntries),
+	}
+}
+
+func makeHashCacheKey(path string, info os.FileInfo) hashCacheKey {
+	dev, ino, hasID := fileIdentity(info)
+	return hashCacheKey{
+		path:            filepath.Clean(path),
+		size:            info.Size(),
+		modTimeUnixNano: info.ModTime().UTC().UnixNano(),
+		dev:             dev,
+		ino:             ino,
+		hasIdentity:     hasID,
+	}
+}
+
+func (c *fileHashCache) get(key hashCacheKey) (hashCacheEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		c.hits++
+		return entry, true
+	}
+	c.misses++
+	return hashCacheEntry{}, false
+}
+
+func (c *fileHashCache) put(key hashCacheKey, entry hashCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.entries) >= maxHashCacheEntries {
+		clear(c.entries)
+	}
+	c.entries[key] = entry
+}
+
+func (c *fileHashCache) reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	clear(c.entries)
+	c.hits = 0
+	c.misses = 0
+}
+
+func (c *fileHashCache) stats() (hits, misses uint64, size int) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.hits, c.misses, len(c.entries)
+}
+
+var apkHashCache = newFileHashCache()
 
 // ErrNotAvailable indicates that no valid APK release exists in the configured directory.
 var ErrNotAvailable = errors.New("no android update is available")
@@ -263,6 +340,9 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 	if info.Size() < 4 || info.Size() > maxAPKBytes {
 		return 0, "", fmt.Errorf("apk file size must be between 4 and %d bytes", maxAPKBytes)
 	}
+	if cached, ok := apkHashCache.get(makeHashCacheKey(apkPath, info)); ok {
+		return cached.size, cached.sha256, nil
+	}
 
 	f, err := openNoFollowReadOnly(apkPath)
 	if err != nil {
@@ -304,5 +384,12 @@ func inspectAPKFile(apkPath string) (int64, string, error) {
 	if totalSize > maxAPKBytes {
 		return 0, "", fmt.Errorf("apk file exceeds %d bytes", maxAPKBytes)
 	}
-	return totalSize, hex.EncodeToString(h.Sum(nil)), nil
+	digest := hex.EncodeToString(h.Sum(nil))
+	if totalSize == fInfo.Size() {
+		apkHashCache.put(makeHashCacheKey(apkPath, fInfo), hashCacheEntry{
+			size:   totalSize,
+			sha256: digest,
+		})
+	}
+	return totalSize, digest, nil
 }

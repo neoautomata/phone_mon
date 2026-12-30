@@ -142,6 +142,7 @@ func parseHyprlandEvent(line string) (hyprEvent, bool) {
 	}
 	switch kind {
 	case "activewindow":
+		// Ignore the found boolean because title is optional when payload has no comma.
 		class, title, _ := strings.Cut(payload, ",")
 		class = strings.TrimSpace(class)
 		title = strings.TrimSpace(title)

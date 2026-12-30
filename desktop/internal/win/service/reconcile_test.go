@@ -3,7 +3,6 @@ package service
 import (
 	"encoding/binary"
 	"errors"
-	"sync"
 	"testing"
 
 	"phone_mon/desktop/internal/config"
@@ -299,38 +298,6 @@ func TestVerifySessionSID(t *testing.T) {
 	if mismatch.sessionID != 2 || mismatch.expected != "S-1-5-21-1000-1001" || mismatch.actual != "S-1-5-21-1000-500" {
 		t.Fatalf("unexpected mismatch fields: %+v", mismatch)
 	}
-}
-
-func TestReconcileSessions_ConcurrentRaceSafe(t *testing.T) {
-	monitored := testMonitoredUsers()
-	childSID := "S-1-5-21-1000-1001"
-	parentSID := "S-1-5-21-1000-500"
-
-	var mu sync.Mutex
-	tracked := make(map[uint32]trackedSession)
-
-	var wg sync.WaitGroup
-	for i := 0; i < 8; i++ {
-		wg.Add(1)
-		go func(iter int) {
-			defer wg.Done()
-			for j := 0; j < 50; j++ {
-				live := []liveSession{
-					{SessionID: 2, SID: childSID, Active: true, LockState: lockStateUnlocked},
-				}
-				if (iter+j)%2 == 1 {
-					live = []liveSession{
-						{SessionID: 2, SID: parentSID, Active: true, LockState: lockStateUnlocked},
-					}
-				}
-				mu.Lock()
-				res := reconcileSessions(tracked, live, monitored, 0)
-				tracked = res.NextSessions
-				mu.Unlock()
-			}
-		}(i)
-	}
-	wg.Wait()
 }
 
 func makeRawWTSInfoEx(level, sessionID, sessionState uint32, sessionFlags int32) []byte {

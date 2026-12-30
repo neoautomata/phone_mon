@@ -43,6 +43,11 @@ const (
 	maxCNGPublicKeyBlobBytes = 4096
 )
 
+// openCNGSignerFn allows unit tests to inject deterministic TPM outcomes.
+var openCNGSignerFn = func(keyName string, allowCreate bool) (crypto.Signer, error) {
+	return openOrCreateCNGSigner(keyName, allowCreate)
+}
+
 // LoadOrCreateSigner returns a device ECDSA P-256 signer stored under stateDir.
 // If a software key exists on disk, it uses that key to preserve existing pairing.
 // If a TPM marker exists, it fails closed on TPM errors so SCM retries instead of creating a conflicting software key.
@@ -67,7 +72,7 @@ func LoadOrCreateSigner(stateDir, deviceID string) (crypto.Signer, error) {
 		return nil, fmt.Errorf("check TPM marker for %s: %w", deviceID, err)
 	}
 
-	hw, err := openOrCreateCNGSigner("PhoneMon-"+deviceID, !hasMarker)
+	hw, err := openCNGSignerFn("PhoneMon-"+deviceID, !hasMarker)
 	if err == nil {
 		if !hasMarker {
 			if mkErr := writeTPMMarker(markerPath); mkErr != nil {

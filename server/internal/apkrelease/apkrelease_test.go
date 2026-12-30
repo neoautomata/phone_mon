@@ -136,3 +136,71 @@ func TestResolveLatestRejectsNonZipAndSymlinks(t *testing.T) {
 		t.Fatalf("expected error for symlink apk directory with trailing slash")
 	}
 }
+
+func TestInspectAPKFileHashCacheReuseAndInvalidation(t *testing.T) {
+	apkHashCache.reset()
+	dir := t.TempDir()
+	apkPath := filepath.Join(dir, "phonemon-2026.12.21_1200-abc1234.apk")
+	hash1 := writeFakeAPK(t, apkPath, []byte("payload-v1"))
+
+	size1, got1, err := inspectAPKFile(apkPath)
+	if err != nil {
+		t.Fatalf("first inspectAPKFile failed: %v", err)
+	}
+	if size1 != int64(4+len("payload-v1")) || got1 != hash1 {
+		t.Fatalf("first inspect got (%d, %q), want (%d, %q)", size1, got1, 4+len("payload-v1"), hash1)
+	}
+	hits, misses, _ := apkHashCache.stats()
+	if hits != 0 || misses != 1 {
+		t.Fatalf("after first inspect: hits=%d misses=%d, want 0/1", hits, misses)
+	}
+
+	// Second call on the unchanged file must reuse the cached digest.
+	size2, got2, err := inspectAPKFile(apkPath)
+	if err != nil {
+		t.Fatalf("second inspectAPKFile failed: %v", err)
+	}
+	if size2 != size1 || got2 != hash1 {
+		t.Fatalf("second inspect got (%d, %q), want (%d, %q)", size2, got2, size1, hash1)
+	}
+	hits, misses, _ = apkHashCache.stats()
+	if hits != 1 || misses != 1 {
+		t.Fatalf("after second inspect: hits=%d misses=%d, want 1/1", hits, misses)
+	}
+
+	// Updating mtime must invalidate the cached entry even when size is unchanged.
+	newMtime := time.Now().Add(2 * time.Second).UTC().Truncate(time.Second)
+	if err := os.Chtimes(apkPath, newMtime, newMtime); err != nil {
+		t.Fatalf("chtimes: %v", err)
+	}
+	if _, got3, err := inspectAPKFile(apkPath); err != nil || got3 != hash1 {
+		t.Fatalf("inspect after mtime change got (%q, %v), want (%q, nil)", got3, err, hash1)
+	}
+	hits, misses, _ = apkHashCache.stats()
+	if hits != 1 || misses != 2 {
+		t.Fatalf("after mtime change: hits=%d misses=%d, want 1/2", hits, misses)
+	}
+
+	// Changing file content and size must recompute the SHA-256 digest.
+	hash2 := writeFakeAPK(t, apkPath, []byte("payload-v2-longer"))
+	size4, got4, err := inspectAPKFile(apkPath)
+	if err != nil {
+		t.Fatalf("inspect after content change failed: %v", err)
+	}
+	if size4 != int64(4+len("payload-v2-longer")) || got4 != hash2 {
+		t.Fatalf("after content change got (%d, %q), want (%d, %q)", size4, got4, 4+len("payload-v2-longer"), hash2)
+	}
+	hits, misses, _ = apkHashCache.stats()
+	if hits != 1 || misses != 3 {
+		t.Fatalf("after content change: hits=%d misses=%d, want 1/3", hits, misses)
+	}
+
+	// Cache size stays bounded at maxHashCacheEntries.
+	for i := 0; i < maxHashCacheEntries+5; i++ {
+		apkHashCache.put(hashCacheKey{path: apkPath, size: int64(i + 1)}, hashCacheEntry{size: int64(i + 1), sha256: hash2})
+	}
+	_, _, cacheSize := apkHashCache.stats()
+	if cacheSize > maxHashCacheEntries {
+		t.Fatalf("cacheSize = %d, exceeds bound %d", cacheSize, maxHashCacheEntries)
+	}
+}

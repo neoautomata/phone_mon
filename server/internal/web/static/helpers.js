@@ -727,8 +727,7 @@
             const mergedPkg = [];
             for (const g of groups) {
                 const prev = mergedPkg[mergedPkg.length - 1];
-                if (prev &&
-                    prev.purelyLocked &&
+                if (prev?.purelyLocked &&
                     g.purelyLocked &&
                     g.start_ms - prev.end_ms < gapLimit) {
                     if (g.end_ms > prev.end_ms) {
@@ -855,12 +854,8 @@
                 }
             }
             for (const g of groups) {
-                const sources = [];
                 const underByPkg = Object.create(null);
                 for (const m of g.members) {
-                    if (m.source) {
-                        pushUnique(sources, m.source);
-                    }
                     const uPkg = m.under_package || "";
                     let uList = underByPkg[uPkg];
                     if (!uList) {
@@ -890,7 +885,6 @@
                     end_ms: g.end_ms,
                     duration_ms: computeUnionDurationMs(g.members),
                     under_apps: underApps,
-                    sources,
                     merged_count: g.members.length,
                 };
                 if (g.device_id) {

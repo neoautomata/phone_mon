@@ -77,6 +77,7 @@ object SyncProtocol {
                 AckResult(false, status, "Server returned unexpected status: $label.")
             }
         } catch (_: JSONException) {
+            // Report malformed JSON as an invalid server response.
             AckResult(false, "", "Server returned invalid JSON.")
         }
     }
@@ -151,6 +152,7 @@ object SyncProtocol {
             val cursor = json.optLong("last_reported_point_ms", 0L).coerceAtLeast(0L)
             PingCursor(serverTimeMs = serverTime, lastReportedPointMs = cursor)
         } catch (_: JSONException) {
+            // Return an empty cursor when the ping body is not valid JSON.
             PingCursor()
         }
     }
@@ -182,6 +184,7 @@ object SyncProtocol {
                 null
             }
         } catch (_: JSONException) {
+            // Ignore non-JSON response bodies and keep the current report interval.
             null
         }
     }

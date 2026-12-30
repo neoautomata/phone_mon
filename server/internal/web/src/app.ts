@@ -1399,7 +1399,7 @@ function renderPairingAndTamper(): void {
 	}
 	if (tamperCache.length === 0) {
 		tamperWrap.innerHTML =
-			'<div class="empty">The server has recorded no security alerts.</div>';
+			'<div class="empty">The server recorded no security alerts.</div>';
 		return;
 	}
 	const deviceLabelById = new Map<string, string>();
@@ -2885,10 +2885,6 @@ function renderSummary(data: TimelineSummary): void {
 			: ["Time", "Details", "Duration"],
 		(s) => {
 			const pipTitle = escapeHtml(s.pip_app_label || s.pip_package);
-			const sourceBadge =
-				s.sources.length > 0
-					? `<span class="pip-source-tag">${escapeHtml(s.sources.join(", "))}</span>`
-					: "";
 			const underHtml =
 				s.under_apps.length <= 1
 					? (() => {
@@ -2905,7 +2901,7 @@ function renderSummary(data: TimelineSummary): void {
 							.join("")}</div>`;
 			const detailsCell =
 				`<div class="pip-session-details">` +
-				`<div class="pip-session-head" title="${escapeHtml(s.pip_package)}"><span class="app-title">${pipTitle}</span>${sourceBadge}</div>` +
+				`<div class="pip-session-head" title="${escapeHtml(s.pip_package)}"><span class="app-title">${pipTitle}</span></div>` +
 				underHtml +
 				`</div>`;
 			return isMultiDevice
@@ -3065,7 +3061,11 @@ function renderAppTotalsTable(
 			'<div class="empty">No activity exists in this window.</div>';
 		return;
 	}
-	const renderRowHtml = (r: AppTotal, rowClass = "", hiddenAttr = ""): string => {
+	const renderRowHtml = (
+		r: AppTotal,
+		rowClass = "",
+		hiddenAttr = "",
+	): string => {
 		const label = escapeHtml(r.app_label || r.package_name);
 		const pkg = escapeHtml(r.package_name);
 		const extra = renderExtra ? renderExtra(r.package_name) : "";
@@ -3088,8 +3088,7 @@ function renderAppTotalsTable(
 	);
 	let tbodyHtml = major.map((r) => renderRowHtml(r)).join("");
 	if (minor.length > 0) {
-		const countLabel =
-			minor.length === 1 ? "1 app" : `${minor.length} apps`;
+		const countLabel = minor.length === 1 ? "1 app" : `${minor.length} apps`;
 		tbodyHtml +=
 			`<tr class="app-minor-toggle-row">` +
 			`<td><button type="button" class="app-minor-toggle" aria-expanded="false">` +
@@ -3602,7 +3601,7 @@ async function loadClientDownloads(): Promise<void> {
 	try {
 		const res = await fetch("/api/v1/downloads");
 		if (!res.ok) {
-			clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads (HTTP ${res.status}).</div>`;
+			clientDownloadsWrap.innerHTML = `<div class="empty">The dashboard failed to load client downloads (HTTP ${res.status}).</div>`;
 			return;
 		}
 		const data = (await res.json()) as DashboardDownloadsResponse;
@@ -3645,7 +3644,7 @@ async function loadClientDownloads(): Promise<void> {
 			`<table><thead><tr><th>Platform</th><th>File</th><th>Version</th><th class="col-dur">Size</th></tr></thead>` +
 			`<tbody>${rows.join("")}</tbody></table>`;
 	} catch {
-		clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads.</div>`;
+		clientDownloadsWrap.innerHTML = `<div class="empty">The dashboard failed to load client downloads.</div>`;
 	}
 }
 

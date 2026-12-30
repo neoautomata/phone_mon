@@ -26,6 +26,7 @@ var (
 // String returns the build version in YYYY.MM.DD_HHMM-<commit_hash> or YYYY.MM.DD_HHMM format.
 func String() string {
 	resolveOnce.Do(func() {
+		// Ignore the ok boolean because Resolve handles a nil BuildInfo gracefully.
 		info, _ := debug.ReadBuildInfo()
 		cached = Resolve(Version, info, executableModTime, time.Now)
 	})

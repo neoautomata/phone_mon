@@ -17,7 +17,20 @@ func TestCreateKillOnCloseJobAndWTSQueriesDoNotPanic(t *testing.T) {
 		t.Fatalf("CloseHandle(job): %v", err)
 	}
 
-	// Verify WTS helpers handle both real Windows and compatibility layers cleanly.
-	_ = querySessionLockState(0)
-	_, _ = enumerateLiveSessions()
+	lockState := querySessionLockState(0)
+	if lockState != lockStateUnknown && lockState != lockStateLocked && lockState != lockStateUnlocked {
+		t.Fatalf("querySessionLockState(0) returned invalid state %v", lockState)
+	}
+
+	sessions, ok := enumerateLiveSessions()
+	if ok {
+		for _, sess := range sessions {
+			if sess.SessionID == 0 {
+				t.Fatalf("enumerateLiveSessions() included session 0: %+v", sess)
+			}
+			if sess.SID == "" {
+				t.Fatalf("enumerateLiveSessions() included empty SID: %+v", sess)
+			}
+		}
+	}
 }

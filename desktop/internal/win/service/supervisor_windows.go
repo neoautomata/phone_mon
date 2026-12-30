@@ -28,7 +28,30 @@ var (
 	procWTSEnumerateSessionsW       = wtsapi32.NewProc("WTSEnumerateSessionsW")
 	procWTSQuerySessionInformationW = wtsapi32.NewProc("WTSQuerySessionInformationW")
 	procWTSFreeMemory               = wtsapi32.NewProc("WTSFreeMemory")
+
+	userenv                     = windows.NewLazySystemDLL("userenv.dll")
+	procCreateEnvironmentBlock  = userenv.NewProc("CreateEnvironmentBlock")
+	procDestroyEnvironmentBlock = userenv.NewProc("DestroyEnvironmentBlock")
 )
+
+func createUserEnvironmentBlock(token windows.Token) (*uint16, func(), error) {
+	var env *uint16
+	r1, _, err := procCreateEnvironmentBlock.Call(
+		uintptr(unsafe.Pointer(&env)),
+		uintptr(token),
+		0, // Do not inherit SYSTEM environment variables.
+	)
+	if r1 == 0 {
+		return nil, nil, fmt.Errorf("CreateEnvironmentBlock: %w", err)
+	}
+	cleanup := func() {
+		if env != nil {
+			// Ignore cleanup error when destroying the temporary environment block.
+			_, _, _ = procDestroyEnvironmentBlock.Call(uintptr(unsafe.Pointer(env)))
+		}
+	}
+	return env, cleanup, nil
+}
 
 const (
 	wtsCurrentServerHandle = 0
@@ -158,16 +181,17 @@ func (s *sessionSupervisor) StartSession(parent context.Context, sessionID uint3
 		delete(s.helpers, sessionID)
 	}
 	ctx, cancel := context.WithCancel(parent)
-	s.helpers[sessionID] = &managedHelper{
+	h := &managedHelper{
 		cancel:    cancel,
 		accountID: accountID,
 		deviceID:  deviceID,
 	}
+	s.helpers[sessionID] = h
 	s.mu.Unlock()
 
-	go s.superviseLoop(ctx, sessionID, accountID, deviceID)
-	go s.superviseMediaLoop(ctx, sessionID, accountID, deviceID)
-	go s.superviseTrayLoop(ctx, sessionID, accountID, deviceID)
+	go s.superviseLoop(ctx, sessionID, h)
+	go s.superviseMediaLoop(ctx, sessionID, h)
+	go s.superviseTrayLoop(ctx, sessionID, h)
 }
 
 func (s *sessionSupervisor) StopSession(sessionID uint32) {
@@ -264,6 +288,13 @@ func (s *sessionSupervisor) recordAlert(deviceID, alert string) {
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.recordAlertLocked(deviceID, alert)
+}
+
+func (s *sessionSupervisor) recordAlertLocked(deviceID, alert string) {
+	if alert == "" {
+		return
+	}
 	for _, existing := range s.alerts[deviceID] {
 		if existing == alert {
 			return
@@ -272,19 +303,19 @@ func (s *sessionSupervisor) recordAlert(deviceID, alert string) {
 	s.alerts[deviceID] = append(s.alerts[deviceID], alert)
 }
 
-func (s *sessionSupervisor) superviseLoop(ctx context.Context, sessionID uint32, accountID, deviceID string) {
+func (s *sessionSupervisor) superviseLoop(ctx context.Context, sessionID uint32, helper *managedHelper) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.runOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+		if err := s.runOnce(ctx, sessionID, helper); err != nil && ctx.Err() == nil {
 			var mismatch *sessionSIDMismatchError
 			if errors.As(err, &mismatch) {
-				log.Printf("PhoneMonService stopping ui-helper session %d (%s): %v", sessionID, deviceID, err)
+				log.Printf("PhoneMonService stopping ui-helper session %d (%s): %v", sessionID, helper.deviceID, err)
 				s.StopSession(sessionID)
 				return
 			}
-			log.Printf("PhoneMonService ui-helper session %d (%s) exited: %v", sessionID, deviceID, err)
+			log.Printf("PhoneMonService ui-helper session %d (%s) exited: %v", sessionID, helper.deviceID, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -294,7 +325,9 @@ func (s *sessionSupervisor) superviseLoop(ctx context.Context, sessionID uint32,
 	}
 }
 
-func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accountID, deviceID string) error {
+func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, helper *managedHelper) error {
+	accountID := helper.accountID
+	deviceID := helper.deviceID
 	liveSID, err := sessionUserSID(sessionID)
 	if err != nil {
 		return fmt.Errorf("query user SID for session %d: %w", sessionID, err)
@@ -484,6 +517,9 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 	scanner := bufio.NewScanner(pipeFile)
 	scanner.Buffer(make([]byte, 0, 16*1024), 64*1024)
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return nil
+		}
 		var ev uihelper.Event
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
 			line := strings.TrimSpace(scanner.Text())
@@ -501,17 +537,23 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 			}
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		nowMs := s.clk.WallNowMs()
 		s.mu.Lock()
+		if ctx.Err() != nil || s.helpers[sessionID] != helper {
+			s.mu.Unlock()
+			return nil
+		}
 		s.lastEventMs[accountID] = s.clk.BootNowMs()
 		locked := s.lockedSessions[accountID]
+		if !locked {
+			if alert := uihelper.ApplyEvent(accountID, ev, s.eng, nowMs); alert != "" {
+				s.recordAlertLocked(deviceID, alert)
+			}
+		}
 		s.mu.Unlock()
-		if locked {
-			continue
-		}
-		if alert := uihelper.ApplyEvent(accountID, ev, s.eng, nowMs); alert != "" {
-			s.recordAlert(deviceID, alert)
-		}
 	}
 	if suppressedNonJSON > 0 {
 		log.Printf("PhoneMonService ui-helper session %d (%s) output (%d suppressed, last): %s",
@@ -532,19 +574,19 @@ func (s *sessionSupervisor) runOnce(ctx context.Context, sessionID uint32, accou
 	return nil
 }
 
-func (s *sessionSupervisor) superviseMediaLoop(ctx context.Context, sessionID uint32, accountID, deviceID string) {
+func (s *sessionSupervisor) superviseMediaLoop(ctx context.Context, sessionID uint32, helper *managedHelper) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.runMediaOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+		if err := s.runMediaOnce(ctx, sessionID, helper); err != nil && ctx.Err() == nil {
 			var mismatch *sessionSIDMismatchError
 			if errors.As(err, &mismatch) {
-				log.Printf("PhoneMonService stopping media-helper session %d (%s): %v", sessionID, deviceID, err)
+				log.Printf("PhoneMonService stopping media-helper session %d (%s): %v", sessionID, helper.deviceID, err)
 				s.StopSession(sessionID)
 				return
 			}
-			log.Printf("PhoneMonService media-helper session %d (%s) exited: %v", sessionID, deviceID, err)
+			log.Printf("PhoneMonService media-helper session %d (%s) exited: %v", sessionID, helper.deviceID, err)
 		}
 		select {
 		case <-ctx.Done():
@@ -554,7 +596,9 @@ func (s *sessionSupervisor) superviseMediaLoop(ctx context.Context, sessionID ui
 	}
 }
 
-func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, accountID, deviceID string) error {
+func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, helper *managedHelper) error {
+	accountID := helper.accountID
+	deviceID := helper.deviceID
 	exePath, err := os.Executable()
 	if err != nil {
 		return fmt.Errorf("resolve executable: %w", err)
@@ -592,6 +636,12 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		// Ignore primary token close error after process startup.
 		_ = primaryToken.Close()
 	}()
+
+	env, destroyEnv, err := createUserEnvironmentBlock(primaryToken)
+	if err != nil {
+		return fmt.Errorf("create media environment session %d: %w", sessionID, err)
+	}
+	defer destroyEnv()
 
 	sa := windows.SecurityAttributes{
 		Length:        uint32(unsafe.Sizeof(windows.SecurityAttributes{})),
@@ -649,8 +699,8 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 		nil,
 		nil,
 		true,
-		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED,
-		nil,
+		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT,
+		env,
 		nil,
 		&si,
 		&pi,
@@ -730,6 +780,9 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 	scanner := bufio.NewScanner(pipeFile)
 	scanner.Buffer(make([]byte, 0, 16*1024), 64*1024)
 	for scanner.Scan() {
+		if ctx.Err() != nil {
+			return nil
+		}
 		var ev mediahelper.Event
 		if err := json.Unmarshal(scanner.Bytes(), &ev); err != nil {
 			line := strings.TrimSpace(scanner.Text())
@@ -747,15 +800,19 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 			}
 			continue
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
 		nowMs := s.clk.WallNowMs()
 		s.mu.Lock()
+		if ctx.Err() != nil || s.helpers[sessionID] != helper {
+			s.mu.Unlock()
+			return nil
+		}
 		s.lastMediaEventMs[accountID] = s.clk.BootNowMs()
 		locked := s.lockedSessions[accountID]
 		prevPkg := s.activeMediaPkg[accountID]
-		s.mu.Unlock()
-
 		nextPkg := mediahelper.ApplyEvent(accountID, locked, ev, s.eng, nowMs, prevPkg)
-		s.mu.Lock()
 		s.activeMediaPkg[accountID] = nextPkg
 		s.mu.Unlock()
 	}
@@ -778,12 +835,12 @@ func (s *sessionSupervisor) runMediaOnce(ctx context.Context, sessionID uint32, 
 	return nil
 }
 
-func (s *sessionSupervisor) superviseTrayLoop(ctx context.Context, sessionID uint32, accountID, deviceID string) {
+func (s *sessionSupervisor) superviseTrayLoop(ctx context.Context, sessionID uint32, helper *managedHelper) {
 	for {
 		if ctx.Err() != nil {
 			return
 		}
-		if err := s.runTrayOnce(ctx, sessionID, accountID, deviceID); err != nil && ctx.Err() == nil {
+		if err := s.runTrayOnce(ctx, sessionID, helper.accountID, helper.deviceID); err != nil && ctx.Err() == nil {
 			var mismatch *sessionSIDMismatchError
 			if errors.As(err, &mismatch) {
 				return
@@ -836,6 +893,12 @@ func (s *sessionSupervisor) runTrayOnce(ctx context.Context, sessionID uint32, a
 		_ = primaryToken.Close()
 	}()
 
+	env, destroyEnv, err := createUserEnvironmentBlock(primaryToken)
+	if err != nil {
+		return fmt.Errorf("create tray environment session %d: %w", sessionID, err)
+	}
+	defer destroyEnv()
+
 	exePtr, err := windows.UTF16PtrFromString(exePath)
 	if err != nil {
 		return err
@@ -861,8 +924,8 @@ func (s *sessionSupervisor) runTrayOnce(ctx context.Context, sessionID uint32, a
 		nil,
 		nil,
 		false,
-		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED,
-		nil,
+		windows.CREATE_NO_WINDOW|windows.CREATE_SUSPENDED|windows.CREATE_UNICODE_ENVIRONMENT,
+		env,
 		nil,
 		&si,
 		&pi,

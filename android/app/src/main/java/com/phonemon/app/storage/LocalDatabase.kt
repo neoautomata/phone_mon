@@ -577,9 +577,9 @@ class LocalDatabase(context: Context) : SQLiteOpenHelper(context, DB_NAME, null,
             val cv = ContentValues().apply { put("synced", 1) }
             val args = arrayOf(cutoffMs.toString())
             for (table in listOf("app_sessions", "pip_sessions", "media_sessions", "hotspot_sessions")) {
-                updated += db.update(table, cv, "synced = 0 AND end_ms <= ?", args)
+                updated += db.update(table, cv, "synced IN (0, 2) AND end_ms <= ?", args)
             }
-            updated += db.update("heartbeats", cv, "synced = 0 AND timestamp_ms <= ?", args)
+            updated += db.update("heartbeats", cv, "synced IN (0, 2) AND timestamp_ms <= ?", args)
             if (updated > 0) {
                 seal = sealDatabaseLocked(db)
             }

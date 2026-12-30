@@ -18,6 +18,7 @@ import java.io.FileOutputStream
 import java.io.IOException
 import java.security.GeneralSecurityException
 import java.security.MessageDigest
+import java.util.Locale
 
 /**
  * Checks for, downloads, and verifies PhoneMon APK updates from the configured server.
@@ -104,6 +105,7 @@ object AppUpdater {
                 sha256 = sha256
             )
         } catch (_: JSONException) {
+            // Return null for malformed JSON so the caller reports invalid server metadata.
             null
         }
     }
@@ -111,9 +113,9 @@ object AppUpdater {
     fun formatSize(bytes: Long): String {
         if (bytes < 1024L) return "$bytes B"
         val kb = bytes / 1024.0
-        if (kb < 1024.0) return String.format("%.1f KB", kb)
+        if (kb < 1024.0) return String.format(Locale.US, "%.1f KB", kb)
         val mb = kb / 1024.0
-        return String.format("%.1f MB", mb)
+        return String.format(Locale.US, "%.1f MB", mb)
     }
 
     fun getDownloadedApk(context: Context): File? {
@@ -136,6 +138,7 @@ object AppUpdater {
             }
             bytesToHex(md.digest()) == normalized
         } catch (_: Exception) {
+            // Treat unreadable files or digest errors as a failed SHA-256 check.
             false
         }
     }
@@ -242,36 +245,38 @@ object AppUpdater {
                         out.fd.sync()
                     }
                     if (totalBytes != metadata.sizeBytes) {
-                        tmpFile.delete()
+                        deleteTempFileBestEffort(tmpFile)
                         return@withNetworkLock DownloadResult.Error("Downloaded APK size does not match server metadata.")
                     }
                     val actualSha = bytesToHex(md.digest())
                     if (actualSha != metadata.sha256.lowercase()) {
-                        tmpFile.delete()
-                        return@withNetworkLock DownloadResult.Error("Downloaded APK failed SHA-256 integrity verification.")
-                    }
-                    if (finalFile.exists() && !finalFile.delete()) {
-                        tmpFile.delete()
-                        return@withNetworkLock DownloadResult.Error("Cannot replace previous cached APK file.")
+                        deleteTempFileBestEffort(tmpFile)
+                        return@withNetworkLock DownloadResult.Error("The downloaded APK failed the SHA-256 check.")
                     }
                     if (!tmpFile.renameTo(finalFile)) {
-                        tmpFile.delete()
+                        deleteTempFileBestEffort(tmpFile)
                         return@withNetworkLock DownloadResult.Error("Cannot finalize downloaded APK file.")
                     }
                     DownloadResult.Success(finalFile, metadata)
                 }
             }
         } catch (e: GeneralSecurityException) {
-            tmpFile.delete()
+            deleteTempFileBestEffort(tmpFile)
             DownloadResult.Error(SyncProtocol.truncateStatus("TLS error: ${e.message ?: e.javaClass.simpleName}"))
         } catch (e: IOException) {
-            tmpFile.delete()
+            deleteTempFileBestEffort(tmpFile)
             DownloadResult.Error(SyncProtocol.truncateStatus("Download failed: ${e.message ?: e.javaClass.simpleName}"))
         } catch (e: Exception) {
-            tmpFile.delete()
+            deleteTempFileBestEffort(tmpFile)
             DownloadResult.Error(SyncProtocol.truncateStatus("Download failed: ${e.message ?: e.javaClass.simpleName}"))
         } finally {
             closeClient(client)
+        }
+    }
+
+    private fun deleteTempFileBestEffort(file: File) {
+        if (file.exists() && !file.delete()) {
+            // Ignore failed temp cleanup because the next download overwrites the same path.
         }
     }
 

@@ -1,6 +1,5 @@
 package com.phonemon.app.security
 
-import java.net.URLDecoder
 import java.security.PublicKey
 
 /**
@@ -59,7 +58,7 @@ object UnlockQrVerifier {
         }
         val queryIdx = trimmed.indexOf('?')
         if (queryIdx < 0 || queryIdx == trimmed.length - 1) return null
-        val params = parseQuery(trimmed.substring(queryIdx + 1)) ?: return null
+        val params = QrQueryParser.parse(trimmed.substring(queryIdx + 1)) ?: return null
 
         val tsRaw = params["ts"]?.trim().orEmpty()
         val issuedAtMs = tsRaw.toLongOrNull() ?: return null
@@ -73,6 +72,7 @@ object UnlockQrVerifier {
         val sigDer = try {
             RequestSigner.decodeBase64Url(sigRaw)
         } catch (_: Exception) {
+            // Reject QR codes with malformed Base64URL signatures.
             return null
         }
         if (sigDer.isEmpty() || sigDer.size > 256) return null
@@ -120,6 +120,7 @@ object UnlockQrVerifier {
             val spki = RequestSigner.decodeBase64(unlockPublicKeySpkiB64)
             RequestSigner.parseEcPublicKeySpki(spki)
         } catch (_: Exception) {
+            // Reject unlock attempts when the cached server public key is malformed.
             return VerifyResult.Rejected("The stored unlock key from the server is invalid.")
         }
 
@@ -127,6 +128,7 @@ object UnlockQrVerifier {
         val sigOk = try {
             RequestSigner.verifyEcdsaSha256(publicKey, payload, parsed.signatureDer)
         } catch (_: Exception) {
+            // Treat signature verification errors as an invalid signature.
             false
         }
         if (!sigOk) {
@@ -138,29 +140,5 @@ object UnlockQrVerifier {
             issuedAtMs = parsed.issuedAtMs,
             deviceId = parsed.deviceId
         )
-    }
-
-    private fun parseQuery(query: String): Map<String, String>? {
-        val out = mutableMapOf<String, String>()
-        for (pair in query.split('&')) {
-            if (pair.isEmpty()) continue
-            val eq = pair.indexOf('=')
-            val key = if (eq >= 0) pair.substring(0, eq) else pair
-            val value = if (eq >= 0) pair.substring(eq + 1) else ""
-            val decKey = try {
-                URLDecoder.decode(key, "UTF-8")
-            } catch (_: IllegalArgumentException) {
-                // Return null when the query contains malformed percent-encoding.
-                return null
-            }
-            val decVal = try {
-                URLDecoder.decode(value, "UTF-8")
-            } catch (_: IllegalArgumentException) {
-                // Return null when the query contains malformed percent-encoding.
-                return null
-            }
-            out[decKey] = decVal
-        }
-        return out
     }
 }

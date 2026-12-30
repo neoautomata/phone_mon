@@ -10,6 +10,7 @@ import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
 import java.security.MessageDigest
+import java.util.Locale
 
 class AppUpdaterTest {
 
@@ -98,6 +99,18 @@ class AppUpdaterTest {
         assertEquals("1023.9 KB", AppUpdater.formatSize(1024L * 1024L - 103L))
         assertEquals("1.0 MB", AppUpdater.formatSize(1024L * 1024L))
         assertEquals("100.0 MB", AppUpdater.formatSize(AppUpdater.MAX_APK_BYTES))
+    }
+
+    @Test
+    fun formatSizeUsesDotDecimalSeparatorUnderCommaDecimalLocale() {
+        val previous = Locale.getDefault()
+        try {
+            Locale.setDefault(Locale.GERMANY)
+            assertEquals("1.5 KB", AppUpdater.formatSize(1536L))
+            assertEquals("1.5 MB", AppUpdater.formatSize(1536L * 1024L))
+        } finally {
+            Locale.setDefault(previous)
+        }
     }
 
     @Test

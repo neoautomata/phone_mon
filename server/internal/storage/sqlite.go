@@ -1179,26 +1179,7 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 
 	rows, err := s.db.QueryContext(
 		ctx,
-		`WITH latest_heartbeats AS (
-			SELECT
-				device_id,
-				timestamp_ms,
-				usage_access_granted,
-				notification_access_granted,
-				accessibility_enabled,
-				battery_opt_ignored,
-				app_version,
-				android_sdk,
-				device_model,
-				report_interval_minutes,
-				source,
-				device_class,
-				platform,
-				os_version,
-				ROW_NUMBER() OVER (PARTITION BY device_id ORDER BY timestamp_ms DESC) AS rn
-			FROM heartbeats
-		)
-		SELECT
+		`SELECT
 			d.device_id,
 			d.device_label,
 			d.profile_id,
@@ -1229,8 +1210,13 @@ func (s *SQLiteStore) listDevicesLocked(ctx context.Context) (devices []model.De
 		FROM devices d
 		LEFT JOIN device_keys k
 			ON k.device_id = d.device_id
-		LEFT JOIN latest_heartbeats h
-			ON h.device_id = d.device_id AND h.rn = 1
+		LEFT JOIN heartbeats h
+			ON h.device_id = d.device_id
+			AND h.timestamp_ms = (
+				SELECT MAX(h2.timestamp_ms)
+				FROM heartbeats h2
+				WHERE h2.device_id = d.device_id
+			)
 		ORDER BY LOWER(CASE WHEN d.device_label != '' THEN d.device_label ELSE d.device_id END) ASC, d.device_id ASC`,
 	)
 	if err != nil {

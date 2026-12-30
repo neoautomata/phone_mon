@@ -209,7 +209,7 @@ func runPair(args []string) error {
 	}
 
 	if *username == "" || *deviceID == "" || *ingestURL == "" || *token == "" {
-		return usageError{msg: "flags -user, -device-id, -url, and -token (or -pair-uri) are required"}
+		return usageError{msg: "set -user, -device-id, -url, and -token (or -pair-uri)"}
 	}
 	if *interval < config.MinReportIntervalMinutes || *interval > config.MaxReportIntervalMinutes {
 		return usageError{msg: fmt.Sprintf("interval must be between %d and %d", config.MinReportIntervalMinutes, config.MaxReportIntervalMinutes)}

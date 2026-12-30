@@ -1014,7 +1014,7 @@ function renderPairingAndTamper() {
     }
     if (tamperCache.length === 0) {
         tamperWrap.innerHTML =
-            '<div class="empty">The server has recorded no security alerts.</div>';
+            '<div class="empty">The server recorded no security alerts.</div>';
         return;
     }
     const deviceLabelById = new Map();
@@ -2248,9 +2248,6 @@ function renderSummary(data) {
         ? ["Time", "Device", "Details", "Duration"]
         : ["Time", "Details", "Duration"], (s) => {
         const pipTitle = escapeHtml(s.pip_app_label || s.pip_package);
-        const sourceBadge = s.sources.length > 0
-            ? `<span class="pip-source-tag">${escapeHtml(s.sources.join(", "))}</span>`
-            : "";
         const underHtml = s.under_apps.length <= 1
             ? (() => {
                 const only = s.under_apps[0];
@@ -2262,7 +2259,7 @@ function renderSummary(data) {
                 .map((u) => `<div class="pip-under-row" title="${escapeHtml(u.package_name || "Home / System")}"><span class="pip-under-name">${escapeHtml(u.app_label)}</span><span class="pip-under-dur">${fmtDuration(u.duration_ms)}</span></div>`)
                 .join("")}</div>`;
         const detailsCell = `<div class="pip-session-details">` +
-            `<div class="pip-session-head" title="${escapeHtml(s.pip_package)}"><span class="app-title">${pipTitle}</span>${sourceBadge}</div>` +
+            `<div class="pip-session-head" title="${escapeHtml(s.pip_package)}"><span class="app-title">${pipTitle}</span></div>` +
             underHtml +
             `</div>`;
         return isMultiDevice
@@ -2827,7 +2824,7 @@ async function loadClientDownloads() {
     try {
         const res = await fetch("/api/v1/downloads");
         if (!res.ok) {
-            clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads (HTTP ${res.status}).</div>`;
+            clientDownloadsWrap.innerHTML = `<div class="empty">The dashboard failed to load client downloads (HTTP ${res.status}).</div>`;
             return;
         }
         const data = (await res.json());
@@ -2863,7 +2860,7 @@ async function loadClientDownloads() {
                 `<tbody>${rows.join("")}</tbody></table>`;
     }
     catch {
-        clientDownloadsWrap.innerHTML = `<div class="empty">Unable to load client downloads.</div>`;
+        clientDownloadsWrap.innerHTML = `<div class="empty">The dashboard failed to load client downloads.</div>`;
     }
 }
 async function loadServerVersion() {

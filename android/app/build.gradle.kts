@@ -29,6 +29,7 @@ fun computeBuildVersion(): String {
             ""
         }
     } catch (_: Exception) {
+        // Fall back to the current UTC timestamp when git is unavailable or the checkout has no history.
         ""
     }
     if (gitVersion.isNotEmpty()) {
@@ -45,7 +46,7 @@ android {
         applicationId = "com.neoautomata.phonemon.app"
         minSdk = 26
         targetSdk = 35
-        versionCode = 10
+        versionCode = 11
         versionName = computeBuildVersion()
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"

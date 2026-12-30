@@ -166,10 +166,14 @@ func serveBridgeSocket(ctx context.Context, sockPath string, send func(ipc.Helpe
 			for sc.Scan() {
 				var ev ipc.HelperEvent
 				if err := json.Unmarshal(sc.Bytes(), &ev); err == nil {
-					if ev.Type == "" {
-						ev.Type = "focus"
-					}
-					send(sanitizeHelperEvent(ev))
+					send(sanitizeHelperEvent(ipc.HelperEvent{
+						Type:      "focus",
+						Bridge:    "gnome-shell",
+						AppID:     ev.AppID,
+						WMClass:   ev.WMClass,
+						PID:       ev.PID,
+						KeepAbove: ev.KeepAbove,
+					}))
 				}
 			}
 		}(conn)
@@ -177,6 +181,20 @@ func serveBridgeSocket(ctx context.Context, sockPath string, send func(ipc.Helpe
 }
 
 func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
+	activeByPID := make(map[int]pipewire.ActiveStream)
+	stopActiveStreams := func() {
+		for pid, prev := range activeByPID {
+			send(ipc.HelperEvent{
+				Type:        "media",
+				PID:         pid,
+				AppID:       prev.Binary,
+				Playing:     false,
+				AudioOutput: prev.AudioOutput,
+			})
+		}
+		clear(activeByPID)
+	}
+
 	for ctx.Err() == nil {
 		cmd := exec.CommandContext(ctx, "pw-dump", "-m")
 		stdout, err := cmd.StdoutPipe()
@@ -185,13 +203,13 @@ func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
 			continue
 		}
 		if err := cmd.Start(); err != nil {
+			stopActiveStreams()
 			send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: false})
 			time.Sleep(10 * time.Second)
 			continue
 		}
 		send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: true})
 
-		activeByPID := make(map[int]pipewire.ActiveStream)
 		if err := pipewire.ReadStream(stdout, func(streams []pipewire.ActiveStream) {
 			seen := make(map[int]pipewire.ActiveStream, len(streams))
 			for _, s := range streams {
@@ -220,6 +238,7 @@ func watchPipeWire(ctx context.Context, send func(ipc.HelperEvent)) {
 		}); err != nil && ctx.Err() == nil {
 			send(ipc.HelperEvent{Type: "bridge_status", Bridge: "pipewire", MediaOK: false})
 		}
+		stopActiveStreams()
 		// Reap pw-dump before restarting the monitor loop.
 		_ = cmd.Wait()
 		time.Sleep(3 * time.Second)

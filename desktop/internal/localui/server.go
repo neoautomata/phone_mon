@@ -147,7 +147,10 @@ func (s *Server) Close() error {
 	s.mu.Unlock()
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
 	defer cancel()
-	return s.httpSrv.Shutdown(ctx)
+	if err := s.httpSrv.Shutdown(ctx); err != nil {
+		return s.httpSrv.Close()
+	}
+	return nil
 }
 
 func (s *Server) touch() {
@@ -281,7 +284,17 @@ func (s *Server) handleAPI(method, action string) http.HandlerFunc {
 			writeLocalJSON(w, http.StatusUnauthorized, ControlResponse{Error: "unauthorized"})
 			return
 		}
-		ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second)
+		timeout := 30 * time.Second
+		if action == ActionTriggerUpdate {
+			timeout = 3*time.Minute + 10*time.Second
+			// Extend the response write deadline beyond Server.WriteTimeout for update downloads.
+			// Ignore ErrUnsupported because test ResponseRecorders do not support SetWriteDeadline.
+			if err := http.NewResponseController(w).SetWriteDeadline(time.Now().Add(3*time.Minute + 15*time.Second)); err != nil && !errors.Is(err, errors.ErrUnsupported) {
+				writeLocalJSON(w, http.StatusInternalServerError, ControlResponse{Error: "PhoneMon service is unavailable"})
+				return
+			}
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), timeout)
 		defer cancel()
 		resp, err := s.client.Do(ctx, ControlRequest{Action: action})
 		if err != nil {

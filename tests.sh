@@ -150,6 +150,9 @@ if [[ "$RUN_WINE" -eq 1 ]]; then
       mkdir -p "$WINE_PREFIX_DIR"
       (
         trap 'WINEPREFIX="$WINE_PREFIX_DIR" wineserver -k >/dev/null 2>&1 || true; rm -rf -- "$WINE_TMP_DIR"' EXIT
+        trap 'exit 130' INT
+        trap 'exit 143' TERM
+        trap 'exit 129' HUP
         cd -- "$ROOT_DIR/desktop"
         WIN_PKGS=(
           ./internal/win/classify
@@ -159,6 +162,7 @@ if [[ "$RUN_WINE" -eq 1 ]]; then
           ./internal/win/netwatch
           ./internal/win/service
           ./internal/win/sysclock
+          ./internal/win/tpm
           ./internal/win/uihelper
         )
         for pkg in "${WIN_PKGS[@]}"; do

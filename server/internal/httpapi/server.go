@@ -835,6 +835,18 @@ func authenticateIngestAppRequest(
 		writeJSONError(w, http.StatusUnauthorized, "update endpoint requires a signed request")
 		return false
 	}
+	if resolvedDeviceID != "" && store != nil {
+		_, keyErr := store.GetDeviceKey(r.Context(), resolvedDeviceID)
+		if keyErr == nil {
+			recordTamperBestEffort(r, store, resolvedDeviceID, endpoint+"_unsigned", "paired device sent unsigned update request", nowMs)
+			writeJSONError(w, http.StatusUnauthorized, "paired device requires a signed update request")
+			return false
+		}
+		if !errors.Is(keyErr, storage.ErrNotFound) {
+			writeJSONError(w, http.StatusInternalServerError, "server failed to load device key")
+			return false
+		}
+	}
 	return true
 }
 

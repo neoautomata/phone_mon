@@ -11,6 +11,7 @@ import android.os.Build
 import android.os.PowerManager
 import android.os.SystemClock
 import android.provider.Settings
+import android.util.Log
 import androidx.work.Constraints
 import androidx.work.Data
 import androidx.work.ExistingPeriodicWorkPolicy
@@ -252,7 +253,7 @@ class UsageSyncWorker(
             if (isFast) {
                 SyncScheduler.fastWorkerRunning.set(false)
             }
-            if (AppConfig(applicationContext).reportIntervalMinutes < 15) {
+            if (!isStopped && AppConfig(applicationContext).reportIntervalMinutes < 15) {
                 SyncScheduler.scheduleNextFastTick(
                     applicationContext,
                     appendAfterCurrent = isFast
@@ -305,6 +306,7 @@ object SyncRunner {
                 ?.takeIf { it.isNotBlank() }
                 ?: BuildConfig.VERSION_NAME
         } catch (_: PackageManager.NameNotFoundException) {
+            // Fall back to BuildConfig.VERSION_NAME when PackageManager cannot resolve this package.
             BuildConfig.VERSION_NAME
         }
     }
@@ -362,7 +364,7 @@ object SyncRunner {
         }
 
         if (!canUploadNow(context, config.wifiOnly)) {
-            val msg = "Saved local heartbeat. Waiting for an allowed network."
+            val msg = "PhoneMon saved the local heartbeat. Waiting for an allowed network."
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
@@ -386,7 +388,7 @@ object SyncRunner {
             }
         }
         if (!canUploadNow(context, config.wifiOnly)) {
-            val msg = "Saved lifecycle telemetry. Waiting for an allowed network."
+            val msg = "PhoneMon saved lifecycle telemetry. Waiting for an allowed network."
             config.lastSyncStatus = msg
             return Outcome(true, msg, SyncOutcomeKind.SUCCESS)
         }
@@ -1226,7 +1228,9 @@ object SyncRunner {
                 advanceUnlockClockSafely(config, phoneTimeMs, cursor.serverTimeMs)
                 cursor
             }
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            // Return an empty cursor on ping failure so the upload continues without server cursor hints.
+            Log.w("UsageSyncWorker", "Server ping failed before upload: ${e.javaClass.simpleName}")
             SyncProtocol.PingCursor()
         }
     }

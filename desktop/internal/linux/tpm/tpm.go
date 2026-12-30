@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"sync"
+	"syscall"
 
 	"phone_mon/desktop/internal/crypto"
 )
@@ -163,15 +164,14 @@ func (s *linuxTPMSigner) SignPayload(payload []byte) ([]byte, error) {
 	return crypto.EncodeECDSASignatureASN1(rBytes, sBytes)
 }
 
+const maxTPMKeyBytes = 64 * 1024
+
+func openReadNoFollow(path string) (*os.File, error) {
+	return os.OpenFile(path, os.O_RDONLY|syscall.O_NOFOLLOW|syscall.O_NONBLOCK, 0)
+}
+
 func loadTPMSigner(path string) (*linuxTPMSigner, error) {
-	info, err := os.Lstat(path)
-	if err != nil {
-		return nil, fmt.Errorf("stat saved TPM key: %w", err)
-	}
-	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
-		return nil, fmt.Errorf("saved TPM key %s must be a regular file", path)
-	}
-	f, err := os.Open(path)
+	f, err := openReadNoFollow(path)
 	if err != nil {
 		return nil, fmt.Errorf("open saved TPM key: %w", err)
 	}
@@ -179,9 +179,19 @@ func loadTPMSigner(path string) (*linuxTPMSigner, error) {
 		// Ignore close error on read-only TPM key file.
 		_ = f.Close()
 	}()
-	raw, err := io.ReadAll(io.LimitReader(f, 64*1024))
+	info, err := f.Stat()
+	if err != nil {
+		return nil, fmt.Errorf("stat saved TPM key: %w", err)
+	}
+	if !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("saved TPM key %s must be a regular file", path)
+	}
+	raw, err := io.ReadAll(io.LimitReader(f, maxTPMKeyBytes+1))
 	if err != nil {
 		return nil, fmt.Errorf("read saved TPM key: %w", err)
+	}
+	if int64(len(raw)) > maxTPMKeyBytes {
+		return nil, fmt.Errorf("saved TPM key exceeds %d bytes", maxTPMKeyBytes)
 	}
 	var saved persistedTPMKey
 	if err := json.Unmarshal(raw, &saved); err != nil {

@@ -3,10 +3,13 @@ package runner
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/http"
 	"path/filepath"
 	"slices"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -506,4 +509,145 @@ func TestWaitForHealthy(t *testing.T) {
 			t.Fatalf("got=%+v, want unhealthy status on canceled context", got)
 		}
 	})
+}
+
+func TestWithDeviceLockSerializesDeviceCalls(t *testing.T) {
+	coord := New(config.Config{}, PlatformInfo{}, &fakeClock{}, nil, nil, nil, nil)
+	var inFlight atomic.Int32
+	var maxInFlight atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 6; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := coord.WithDeviceLock(context.Background(), "dev-lock-1", func() error {
+				cur := inFlight.Add(1)
+				for {
+					prev := maxInFlight.Load()
+					if cur <= prev || maxInFlight.CompareAndSwap(prev, cur) {
+						break
+					}
+				}
+				time.Sleep(5 * time.Millisecond)
+				inFlight.Add(-1)
+				return nil
+			}); err != nil {
+				t.Errorf("WithDeviceLock returned error: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
+	if got := maxInFlight.Load(); got != 1 {
+		t.Fatalf("max concurrent holders for same device = %d, want 1", got)
+	}
+}
+
+func TestDeviceLockRespectsContextDeadline(t *testing.T) {
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-lock-timeout",
+		DeviceLabel: "Alex Laptop",
+	}
+	coord := New(config.Config{}, PlatformInfo{}, &fakeClock{}, nil, nil, nil, nil)
+
+	locked := make(chan struct{})
+	release := make(chan struct{})
+	holderDone := make(chan struct{})
+	go func() {
+		defer close(holderDone)
+		if err := coord.WithDeviceLock(context.Background(), user.DeviceID, func() error {
+			close(locked)
+			<-release
+			return nil
+		}); err != nil {
+			t.Errorf("holder WithDeviceLock: %v", err)
+		}
+	}()
+	<-locked
+
+	start := time.Now()
+	lockCtx, lockCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer lockCancel()
+	err := coord.WithDeviceLock(lockCtx, user.DeviceID, func() error {
+		t.Errorf("WithDeviceLock ran callback despite expired context")
+		return nil
+	})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("WithDeviceLock err = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("WithDeviceLock took %v to return on expired context", elapsed)
+	}
+
+	start = time.Now()
+	lifeCtx, lifeCancel := context.WithTimeout(context.Background(), 40*time.Millisecond)
+	defer lifeCancel()
+	err = coord.HandleLifecycleTransition(lifeCtx, user, "sleep", HealthStatus{})
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("HandleLifecycleTransition err = %v, want %v", err, context.DeadlineExceeded)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("HandleLifecycleTransition took %v to return on expired context", elapsed)
+	}
+
+	close(release)
+	<-holderDone
+}
+
+func TestCloseAndFlushUserPersistsWithoutUpload(t *testing.T) {
+	st, err := store.Open(filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	defer func() {
+		// Ignore close error during test teardown.
+		_ = st.Close()
+	}()
+
+	signer, err := crypto.NewSoftwareSigner()
+	if err != nil {
+		t.Fatalf("NewSoftwareSigner: %v", err)
+	}
+	user := config.MonitoredUser{
+		Username:    "alex",
+		AccountID:   "1001",
+		DeviceID:    "pc-linux-alex",
+		DeviceLabel: "Alex Laptop",
+	}
+	cfg := config.Config{
+		IngestURL:             "https://pm.example.com/ingest/v1",
+		ClientCertPEM:         "/c.crt",
+		ClientKeyPEM:          "/c.key",
+		ReportIntervalMinutes: 15,
+		StateDir:              t.TempDir(),
+		MonitoredUsers:        []config.MonitoredUser{user},
+	}
+	eng := tracker.NewEngine(map[string]string{user.AccountID: user.DeviceID})
+	clk := &fakeClock{wallMs: 1_700_000_000_000, bootMs: 10_000, bootID: "boot-1"}
+	eng.SetScreenActive(user.AccountID, true, clk.wallMs)
+	eng.SetForeground(user.AccountID, "firefox", "Firefox", clk.wallMs)
+	clk.wallMs += 30_000
+	clk.bootMs += 30_000
+
+	tr := &fakeTransport{pingResp: wire.PingResponse{ServerTimeMs: clk.wallMs}}
+	coord := New(cfg, PlatformInfo{AppVersion: "1.0.0", Platform: "linux"}, clk, eng, st, tr, map[string]crypto.Signer{user.DeviceID: signer})
+
+	ctx := context.Background()
+	if err := coord.CloseAndFlushUser(ctx, user, "sleep", HealthStatus{SessionMonitorOK: true, MediaHelperOK: true, WindowTrackerOK: true, ServiceWatchdogOK: true}); err != nil {
+		t.Fatalf("CloseAndFlushUser: %v", err)
+	}
+	if tr.pingCnt != 0 || tr.uploadCnt != 0 {
+		t.Fatalf("expected no network calls during CloseAndFlushUser, got ping=%d upload=%d", tr.pingCnt, tr.uploadCnt)
+	}
+	pending, maxID, err := st.LoadPending(ctx, user.DeviceID, signer)
+	if err != nil {
+		t.Fatalf("LoadPending: %v", err)
+	}
+	if maxID == 0 || len(pending.Heartbeats) != 1 || pending.Heartbeats[0].Source != "sleep" {
+		t.Fatalf("expected persisted sleep heartbeat in SQLite, got maxID=%d heartbeats=%+v", maxID, pending.Heartbeats)
+	}
+	if len(pending.AppSessions) < 2 {
+		t.Fatalf("expected closed screen_on and foreground sessions in SQLite, got %+v", pending.AppSessions)
+	}
 }

@@ -593,7 +593,7 @@ class AppConfig(context: Context) {
 
     private fun commitOrThrow(editor: SharedPreferences.Editor) {
         if (!editor.commit()) {
-            throw IOException("Failed to save configuration.")
+            throw IOException("Cannot save configuration.")
         }
     }
 

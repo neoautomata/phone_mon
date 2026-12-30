@@ -53,6 +53,7 @@ class QrFrameDecoder {
             val result = reader.decode(bitmap, hints)
             result.text?.takeIf { it.isNotEmpty() }
         } catch (_: ReaderException) {
+            // Return null when the camera frame does not contain a readable QR code.
             null
         } finally {
             reader.reset()

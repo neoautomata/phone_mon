@@ -147,7 +147,6 @@ interface DisplayPipSession {
 	end_ms: number;
 	duration_ms: number;
 	under_apps: DisplayPipUnderApp[];
-	sources: string[];
 	merged_count: number;
 }
 
@@ -1232,8 +1231,7 @@ interface Window {
 			for (const g of groups) {
 				const prev = mergedPkg[mergedPkg.length - 1];
 				if (
-					prev &&
-					prev.purelyLocked &&
+					prev?.purelyLocked &&
 					g.purelyLocked &&
 					g.start_ms - prev.end_ms < gapLimit
 				) {
@@ -1382,13 +1380,9 @@ interface Window {
 			}
 
 			for (const g of groups) {
-				const sources: string[] = [];
 				const underByPkg: Record<string, PipSessionInput[]> =
 					Object.create(null);
 				for (const m of g.members) {
-					if (m.source) {
-						pushUnique(sources, m.source);
-					}
 					const uPkg = m.under_package || "";
 					let uList = underByPkg[uPkg];
 					if (!uList) {
@@ -1428,7 +1422,6 @@ interface Window {
 					end_ms: g.end_ms,
 					duration_ms: computeUnionDurationMs(g.members),
 					under_apps: underApps,
-					sources,
 					merged_count: g.members.length,
 				};
 				if (g.device_id) {

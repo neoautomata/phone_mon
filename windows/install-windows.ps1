@@ -91,22 +91,38 @@ New-Item -ItemType Directory -Force -Path $DataDir | Out-Null
 Assert-NoReparsePoints -TargetPath $InstallDir
 Assert-NoReparsePoints -TargetPath $DataDir
 
+function Lock-DirectoryTreeTopDown {
+    param([Parameter(Mandatory = $true)][string]$DirPath)
+    Get-ChildItem -LiteralPath $DirPath -Force -ErrorAction Stop | ForEach-Object {
+        $childPath = $_.FullName
+        if ($_.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+            throw "Refusing to operate on reparse point: $childPath"
+        }
+        & icacls.exe $childPath /setowner "*S-1-5-32-544" /L | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set owner on $childPath with exit code $LASTEXITCODE." }
+        & icacls.exe $childPath /reset /L | Out-Null
+        if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to reset ACL on $childPath with exit code $LASTEXITCODE." }
+        if ($_.PSIsContainer) {
+            $lockedItem = Get-Item -LiteralPath $childPath -Force
+            if ($lockedItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+                throw "Refusing to traverse reparse point: $childPath"
+            }
+            Lock-DirectoryTreeTopDown -DirPath $childPath
+        }
+    }
+}
+
 # Assign DataDir ownership to Administrators and lock ACLs to SYSTEM and Administrators.
-& icacls.exe $DataDir /setowner "*S-1-5-32-544" | Out-Null
+& icacls.exe $DataDir /setowner "*S-1-5-32-544" /L | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set DataDir owner with exit code $LASTEXITCODE." }
-& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" | Out-Null
+& icacls.exe $DataDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" /L | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set DataDir ACL with exit code $LASTEXITCODE." }
 
 # Check for reparse points again now that standard users cannot modify DataDir.
 Assert-NoReparsePoints -TargetPath $DataDir
 
-# Assign recursive ownership to Administrators and reset child ACLs to inherit from DataDir.
-& icacls.exe $DataDir /setowner "*S-1-5-32-544" /T | Out-Null
-if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to set recursive DataDir owner with exit code $LASTEXITCODE." }
-Get-ChildItem -LiteralPath $DataDir -Force | ForEach-Object {
-    & icacls.exe $_.FullName /reset /T | Out-Null
-    if ($LASTEXITCODE -ne 0) { throw "icacls.exe failed to reset child ACLs with exit code $LASTEXITCODE." }
-}
+# Lock each child directory top-down before descending into its children.
+Lock-DirectoryTreeTopDown -DirPath $DataDir
 
 $existing = Get-Service -Name "PhoneMonService" -ErrorAction SilentlyContinue
 $wasRunning = $existing -and ($existing.Status -eq "Running" -or $existing.Status -eq "StartPending")
