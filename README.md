@@ -526,9 +526,11 @@ Build prerequisites (only when building from source): Go 1.26 or newer.
      sudo ./install-linux.sh
      ```
 
-   Both options are idempotent. Re-running `sudo ./install-linux.sh` on an already-paired Linux host preserves `/etc/phonemon` and `/var/lib/phonemon` state. It updates binaries and bridges, and starts or restarts `phonemon-agentd.service`. Skip the pairing step below on upgrades.
+   Both options are idempotent. Re-running `sudo ./install-linux.sh` on an already-paired Linux host preserves `/etc/phonemon` and `/var/lib/phonemon` state. It updates binaries and bridges, and starts or restarts `phonemon-agentd.service`.
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) to pair each monitored non-admin Linux account. Never add parent or `sudo` accounts. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
+   After installation succeeds in an interactive terminal, `install-linux.sh` prompts you to pair a child account or exit. After you pair the first child, it prompts you to pair another child or exit. When you finish pairing, the script starts or restarts `phonemon-agentd.service` automatically. Pass `--no-prompt` to skip the pairing prompt during unattended runs.
+
+1. If you exited the installer prompt without pairing, pair each monitored non-admin Linux account manually. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below as `root` (not from the child account) for each child. Never add parent or `sudo` accounts. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-linux-alex` and `"Alex Linux PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Add `-ca-pem /etc/phonemon/ca.crt` only if your reverse proxy uses a private server CA:
 
    ```bash
    sudo phonemonctl pair \
@@ -597,9 +599,11 @@ Build prerequisites (when building from source): Go 1.26 or newer.
      powershell -ExecutionPolicy Bypass -File .\windows\install-windows.ps1
      ```
 
-   Both options are idempotent. Re-running `install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database. It updates `phonemon-winservice.exe` and starts `PhoneMonService` automatically. Skip the pairing step below on upgrades.
+   Both options are idempotent. Re-running `install-windows.ps1` on an already-paired Windows PC preserves `C:\ProgramData\PhoneMon` config, certs, keys, and database. It updates `phonemon-winservice.exe` and starts `PhoneMonService` automatically.
 
-1. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from an **Administrator PowerShell** prompt to pair each monitored Standard User account. Do not run it from the child account. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` to find the child's exact Windows `Name`. Never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
+   After installation succeeds in an interactive PowerShell console, `install-windows.ps1` prompts you to pair a child account or exit. After you pair the first child, it prompts you to pair another child or exit. When you finish pairing, the script starts or restarts `PhoneMonService` automatically. Pass `-NoPrompt` to skip the pairing prompt during unattended runs.
+
+1. If you exited the installer prompt without pairing, pair each monitored Standard User account manually. On the PhoneMon dashboard, open **Settings** > **Device Pairing (QR Code)** and click **Generate Pairing QR**. Copy the **Manual token fallback** string (valid for 10 minutes). Run the command below from an **Administrator PowerShell** prompt for each child. Do not run it from the child account. Give each monitored user a unique `-device-id` and `-label`, such as `familypc-win-alex` and `"Alex Windows PC"`. Use distinct IDs for each OS on dual-boot machines. Always include `/ingest/v1` in `-url`. Run `Get-LocalUser` to find the child's exact Windows `Name`. Never add parent or Administrator accounts. Add `-ca-pem "C:\ProgramData\PhoneMon\ca.crt"` only if your reverse proxy uses a private server CA:
 
    ```powershell
    & "C:\Program Files\PhoneMon\phonemon-winservice.exe" pair `

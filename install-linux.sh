@@ -8,6 +8,25 @@ CDPATH=""
 # Target: Debian testing and other modern systemd Linux distributions.
 
 ROOT_DIR="$(cd -- "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+NO_PROMPT=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --no-prompt)
+      NO_PROMPT=1
+      ;;
+    -h|--help)
+      echo "Usage: sudo ./install-linux.sh [--no-prompt]"
+      exit 0
+      ;;
+    *)
+      echo "Error: Unknown option '$1'." >&2
+      echo "Usage: sudo ./install-linux.sh [--no-prompt]" >&2
+      exit 2
+      ;;
+  esac
+  shift
+done
+
 INSTALL_BIN_DIR="${PHONEMON_LINUX_BIN_DIR:-/usr/local/bin}"
 if [[ "$INSTALL_BIN_DIR" != /* ]]; then
   echo "Error: PHONEMON_LINUX_BIN_DIR must be an absolute path." >&2
@@ -171,10 +190,239 @@ elif [[ -f /etc/phonemon/config.json ]]; then
   systemctl enable --now phonemon-agentd.service
 fi
 
+trim_ws() {
+  local s="$1"
+  s="${s#"${s%%[![:space:]]*}"}"
+  s="${s%"${s##*[![:space:]]}"}"
+  printf '%s' "$s"
+}
+
+read_existing_config_field() {
+  local field="$1"
+  local cfg_path="/etc/phonemon/config.json"
+  if [[ ! -f "$cfg_path" ]] || ! command -v python3 >/dev/null 2>&1; then
+    return 0
+  fi
+  python3 - "$cfg_path" "$field" 2>/dev/null <<'PY' || true
+import json
+import sys
+
+try:
+    with open(sys.argv[1], "r", encoding="utf-8") as fh:
+        data = json.load(fh)
+    val = data.get(sys.argv[2], "")
+    if isinstance(val, str):
+        sys.stdout.write(val)
+except Exception:
+    pass
+PY
+}
+
+prompt_pair_or_exit() {
+  local paired_count="$1"
+  local prompt_msg reply lower
+  if [[ "$paired_count" -eq 0 ]]; then
+    prompt_msg="Pair a child account now? [p] Pair / [e] Exit [e]: "
+  else
+    prompt_msg="Pair another child account? [p] Pair another / [e] Exit [e]: "
+  fi
+
+  while true; do
+    if ! IFS= read -r -p "$prompt_msg" reply; then
+      echo ""
+      return 1
+    fi
+    reply="$(trim_ws "$reply")"
+    lower="$(printf '%s' "$reply" | tr '[:upper:]' '[:lower:]')"
+    case "$lower" in
+      p|pair|y|yes)
+        return 0
+        ;;
+      ""|e|exit|n|no)
+        return 1
+        ;;
+      *)
+        echo "Enter 'p' to pair or 'e' to exit."
+        ;;
+    esac
+  done
+}
+
+prompt_value() {
+  local prompt_text="$1"
+  local default_val="$2"
+  local reply
+  if [[ -n "$default_val" ]]; then
+    if ! IFS= read -r -p "${prompt_text} [${default_val}]: " reply; then
+      echo "" >&2
+      return 1
+    fi
+  else
+    if ! IFS= read -r -p "${prompt_text}: " reply; then
+      echo "" >&2
+      return 1
+    fi
+  fi
+  reply="$(trim_ws "$reply")"
+  if [[ -z "$reply" ]]; then
+    reply="$default_val"
+  fi
+  printf '%s' "$reply"
+}
+
+run_interactive_pairing() {
+  local short_host last_url last_cert last_key last_ca
+  local pair_user default_device_id pair_device_id default_label pair_label
+  local pair_url pair_token pair_cert pair_key pair_ca ca_prompt
+  local -a pair_args
+
+  short_host="$(hostname -s 2>/dev/null || hostname 2>/dev/null || echo linux)"
+  short_host="${short_host%%.*}"
+  if [[ -z "$short_host" ]]; then
+    short_host="linux"
+  fi
+
+  last_url="$(read_existing_config_field ingest_url)"
+  last_cert="$(read_existing_config_field client_cert_pem)"
+  last_key="$(read_existing_config_field client_key_pem)"
+  last_ca="$(read_existing_config_field custom_ca_pem)"
+
+  if [[ -z "$last_cert" ]]; then
+    last_cert="/etc/phonemon/client.crt"
+  fi
+  if [[ -z "$last_key" ]]; then
+    last_key="/etc/phonemon/client.key"
+  fi
+  if [[ -z "$last_ca" && -f /etc/phonemon/ca.crt ]]; then
+    last_ca="/etc/phonemon/ca.crt"
+  fi
+
+  while prompt_pair_or_exit "$PAIRED_COUNT"; do
+    echo ""
+    echo "Pair a child account (never add root or admin accounts):"
+
+    if ! pair_user="$(prompt_value "Child Linux username" "")"; then
+      break
+    fi
+    if [[ -z "$pair_user" ]]; then
+      echo "Canceled: Child Linux username must not be empty."
+      continue
+    fi
+
+    default_device_id="$(printf '%s-linux-%s' "$short_host" "$pair_user" | tr -c 'a-zA-Z0-9._-' '-' | cut -c1-64)"
+    if ! pair_device_id="$(prompt_value "Device ID" "$default_device_id")"; then
+      break
+    fi
+    if [[ -z "$pair_device_id" ]]; then
+      echo "Canceled: Device ID must not be empty."
+      continue
+    fi
+
+    default_label="${pair_user} Linux PC"
+    if ! pair_label="$(prompt_value "Device label" "$default_label")"; then
+      break
+    fi
+
+    if [[ -n "$last_url" ]]; then
+      if ! pair_url="$(prompt_value "Ingest URL" "$last_url")"; then
+        break
+      fi
+    else
+      if ! pair_url="$(prompt_value "Ingest URL (for example https://pm.example.com/ingest/v1)" "")"; then
+        break
+      fi
+    fi
+    if [[ -z "$pair_url" ]]; then
+      echo "Canceled: Ingest URL must not be empty."
+      continue
+    fi
+
+    if ! pair_token="$(prompt_value "One-time pairing token" "")"; then
+      break
+    fi
+    if [[ -z "$pair_token" ]]; then
+      echo "Canceled: One-time pairing token must not be empty."
+      continue
+    fi
+
+    if ! pair_cert="$(prompt_value "Client certificate PEM path" "$last_cert")"; then
+      break
+    fi
+    if [[ -z "$pair_cert" ]]; then
+      echo "Canceled: Client certificate PEM path must not be empty."
+      continue
+    fi
+
+    if ! pair_key="$(prompt_value "Client private key PEM path" "$last_key")"; then
+      break
+    fi
+    if [[ -z "$pair_key" ]]; then
+      echo "Canceled: Client private key PEM path must not be empty."
+      continue
+    fi
+
+    if [[ -n "$last_ca" ]]; then
+      ca_prompt="Custom server CA PEM path (enter '-' to clear)"
+    else
+      ca_prompt="Custom server CA PEM path (optional, press Enter to skip)"
+    fi
+    if ! pair_ca="$(prompt_value "$ca_prompt" "$last_ca")"; then
+      break
+    fi
+    if [[ "$pair_ca" == "-" ]]; then
+      pair_ca=""
+    fi
+
+    pair_args=(
+      pair
+      -user "$pair_user"
+      -device-id "$pair_device_id"
+      -label "$pair_label"
+      -url "$pair_url"
+      -token "$pair_token"
+      -cert-pem "$pair_cert"
+      -key-pem "$pair_key"
+    )
+    if [[ -n "$pair_ca" ]]; then
+      pair_args+=(-ca-pem "$pair_ca")
+    fi
+
+    if "$INSTALL_BIN_DIR/phonemonctl" "${pair_args[@]}"; then
+      PAIRED_COUNT=$((PAIRED_COUNT + 1))
+      last_url="$pair_url"
+      last_cert="$pair_cert"
+      last_key="$pair_key"
+      last_ca="$pair_ca"
+      echo ""
+    else
+      echo "Pairing failed. Check the values above and try again." >&2
+      echo ""
+    fi
+  done
+}
+
 echo ""
 echo "Installed PhoneMon Linux binaries and desktop bridges."
 if [[ -f /etc/phonemon/config.json ]]; then
   echo "Existing pairing configuration preserved (/etc/phonemon/config.json)."
+fi
+
+PAIRED_COUNT=0
+if [[ "$NO_PROMPT" -eq 0 ]] && { [[ -t 0 ]] || [[ "${PHONEMON_FORCE_PROMPT:-0}" == "1" ]]; }; then
+  echo ""
+  run_interactive_pairing
+fi
+
+if [[ "$PAIRED_COUNT" -gt 0 ]]; then
+  if systemctl is-active --quiet phonemon-agentd.service; then
+    echo "Restarting phonemon-agentd.service to load the updated pairing configuration..."
+    systemctl restart phonemon-agentd.service
+  else
+    echo "Enabling and starting phonemon-agentd.service..."
+    systemctl enable --now phonemon-agentd.service
+  fi
+  echo "Paired ${PAIRED_COUNT} child account(s). Check status with: sudo systemctl status phonemon-agentd.service"
+elif [[ -f /etc/phonemon/config.json ]]; then
   echo "Check status with: sudo systemctl status phonemon-agentd.service"
 else
   echo "Next steps:"

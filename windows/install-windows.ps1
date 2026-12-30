@@ -13,7 +13,8 @@ param(
     [string]$InstallDir = "C:\Program Files\PhoneMon",
     [string]$DataDir = "C:\ProgramData\PhoneMon",
     [ValidateSet("auto", "amd64", "arm64")]
-    [string]$Arch = "auto"
+    [string]$Arch = "auto",
+    [switch]$NoPrompt
 )
 
 $ErrorActionPreference = "Stop"
@@ -213,21 +214,255 @@ if ($LASTEXITCODE -ne 0) { throw "sc.exe failure failed with exit code $LASTEXIT
 & sc.exe failureflag PhoneMonService 1 | Out-Null
 if ($LASTEXITCODE -ne 0) { throw "sc.exe failureflag failed with exit code $LASTEXITCODE" }
 
-$configExists = Test-Path -LiteralPath (Join-Path $DataDir "config.json") -PathType Leaf
+$configPath = Join-Path $DataDir "config.json"
+$configExists = Test-Path -LiteralPath $configPath -PathType Leaf
 if ($wasRunning -or $configExists) {
     Write-Host "Starting PhoneMonService..."
     Start-Service -Name "PhoneMonService"
 }
 
+function Test-InteractiveConsole {
+    if ($NoPrompt) {
+        return $false
+    }
+    if (-not [Environment]::UserInteractive) {
+        return $false
+    }
+    try {
+        if ([Console]::IsInputRedirected) {
+            return $false
+        }
+    } catch {
+        # Ignore when the host has no console handle (for example PowerShell ISE).
+    }
+    return $true
+}
+
+function Read-PromptValue {
+    param(
+        [Parameter(Mandatory = $true)][string]$PromptText,
+        [string]$DefaultValue = ""
+    )
+    $label = if ([string]::IsNullOrEmpty($DefaultValue)) {
+        $PromptText
+    } else {
+        "$PromptText [$DefaultValue]"
+    }
+    $reply = Read-Host -Prompt $label
+    if ($null -eq $reply) {
+        return $null
+    }
+    $trimmed = $reply.Trim()
+    if ([string]::IsNullOrEmpty($trimmed)) {
+        return $DefaultValue
+    }
+    return $trimmed
+}
+
+function Read-PairOrExitChoice {
+    param([Parameter(Mandatory = $true)][int]$PairedCount)
+    $promptMsg = if ($PairedCount -eq 0) {
+        "Pair a child account now? [p] Pair / [e] Exit [e]"
+    } else {
+        "Pair another child account? [p] Pair another / [e] Exit [e]"
+    }
+
+    while ($true) {
+        $reply = Read-Host -Prompt $promptMsg
+        if ($null -eq $reply) {
+            return $false
+        }
+        $lower = $reply.Trim().ToLowerInvariant()
+        switch ($lower) {
+            { $_ -in @("p", "pair", "y", "yes") } { return $true }
+            { $_ -in @("", "e", "exit", "n", "no") } { return $false }
+            default { Write-Host "Enter 'p' to pair or 'e' to exit." }
+        }
+    }
+}
+
+function Invoke-InteractivePairing {
+    param(
+        [Parameter(Mandatory = $true)][string]$ServiceExe,
+        [Parameter(Mandatory = $true)][string]$ConfigFile,
+        [Parameter(Mandatory = $true)][string]$StateDir
+    )
+
+    $shortHost = $env:COMPUTERNAME
+    if ([string]::IsNullOrWhiteSpace($shortHost)) {
+        $shortHost = "windows"
+    }
+
+    $lastUrl = ""
+    $lastCert = ""
+    $lastKey = ""
+    $lastCa = ""
+
+    if (Test-Path -LiteralPath $ConfigFile -PathType Leaf) {
+        try {
+            $existingCfg = Get-Content -Raw -LiteralPath $ConfigFile | ConvertFrom-Json
+            if ($existingCfg.ingest_url) { $lastUrl = [string]$existingCfg.ingest_url }
+            if ($existingCfg.client_cert_pem) { $lastCert = [string]$existingCfg.client_cert_pem }
+            if ($existingCfg.client_key_pem) { $lastKey = [string]$existingCfg.client_key_pem }
+            if ($existingCfg.custom_ca_pem) { $lastCa = [string]$existingCfg.custom_ca_pem }
+        } catch {
+            # Ignore unreadable config and fall back to default paths.
+        }
+    }
+
+    if ([string]::IsNullOrWhiteSpace($lastCert)) {
+        $lastCert = Join-Path $StateDir "client.crt"
+    }
+    if ([string]::IsNullOrWhiteSpace($lastKey)) {
+        $lastKey = Join-Path $StateDir "client.key"
+    }
+    $defaultCaPath = Join-Path $StateDir "ca.crt"
+    if ([string]::IsNullOrWhiteSpace($lastCa) -and (Test-Path -LiteralPath $defaultCaPath -PathType Leaf)) {
+        $lastCa = $defaultCaPath
+    }
+
+    $pairedCount = 0
+    while (Read-PairOrExitChoice -PairedCount $pairedCount) {
+        Write-Host ""
+        Write-Host "Pair a child account (never add Administrator accounts):"
+
+        $pairUser = Read-PromptValue -PromptText "Child Windows username"
+        if ($null -eq $pairUser) { break }
+        if ([string]::IsNullOrWhiteSpace($pairUser)) {
+            Write-Host "Canceled: Child Windows username must not be empty."
+            continue
+        }
+
+        $defaultDeviceId = [regex]::Replace("$shortHost-win-$pairUser", '[^a-zA-Z0-9._-]', '-')
+        if ($defaultDeviceId.Length -gt 64) {
+            $defaultDeviceId = $defaultDeviceId.Substring(0, 64)
+        }
+        $pairDeviceId = Read-PromptValue -PromptText "Device ID" -DefaultValue $defaultDeviceId
+        if ($null -eq $pairDeviceId) { break }
+        if ([string]::IsNullOrWhiteSpace($pairDeviceId)) {
+            Write-Host "Canceled: Device ID must not be empty."
+            continue
+        }
+
+        $defaultLabel = "$pairUser Windows PC"
+        $pairLabel = Read-PromptValue -PromptText "Device label" -DefaultValue $defaultLabel
+        if ($null -eq $pairLabel) { break }
+
+        $urlPrompt = if ([string]::IsNullOrWhiteSpace($lastUrl)) {
+            "Ingest URL (for example https://pm.example.com/ingest/v1)"
+        } else {
+            "Ingest URL"
+        }
+        $pairUrl = Read-PromptValue -PromptText $urlPrompt -DefaultValue $lastUrl
+        if ($null -eq $pairUrl) { break }
+        if ([string]::IsNullOrWhiteSpace($pairUrl)) {
+            Write-Host "Canceled: Ingest URL must not be empty."
+            continue
+        }
+
+        $pairToken = Read-PromptValue -PromptText "One-time pairing token"
+        if ($null -eq $pairToken) { break }
+        if ([string]::IsNullOrWhiteSpace($pairToken)) {
+            Write-Host "Canceled: One-time pairing token must not be empty."
+            continue
+        }
+
+        $pairCert = Read-PromptValue -PromptText "Client certificate PEM path" -DefaultValue $lastCert
+        if ($null -eq $pairCert) { break }
+        if ([string]::IsNullOrWhiteSpace($pairCert)) {
+            Write-Host "Canceled: Client certificate PEM path must not be empty."
+            continue
+        }
+
+        $pairKey = Read-PromptValue -PromptText "Client private key PEM path" -DefaultValue $lastKey
+        if ($null -eq $pairKey) { break }
+        if ([string]::IsNullOrWhiteSpace($pairKey)) {
+            Write-Host "Canceled: Client private key PEM path must not be empty."
+            continue
+        }
+
+        $caPrompt = if ([string]::IsNullOrWhiteSpace($lastCa)) {
+            "Custom server CA PEM path (optional, press Enter to skip)"
+        } else {
+            "Custom server CA PEM path (enter '-' to clear)"
+        }
+        $pairCa = Read-PromptValue -PromptText $caPrompt -DefaultValue $lastCa
+        if ($null -eq $pairCa) { break }
+        if ($pairCa -eq "-") {
+            $pairCa = ""
+        }
+
+        $pairArgs = @(
+            "pair",
+            "-config", $ConfigFile,
+            "-state-dir", $StateDir,
+            "-user", $pairUser,
+            "-device-id", $pairDeviceId,
+            "-label", $pairLabel,
+            "-url", $pairUrl,
+            "-token", $pairToken,
+            "-cert-pem", $pairCert,
+            "-key-pem", $pairKey
+        )
+        if (-not [string]::IsNullOrWhiteSpace($pairCa)) {
+            $pairArgs += @("-ca-pem", $pairCa)
+        }
+
+        $prevEAP = $ErrorActionPreference
+        $pairExit = 1
+        try {
+            $ErrorActionPreference = "Continue"
+            & $ServiceExe @pairArgs | Out-Host
+            $pairExit = $LASTEXITCODE
+        } finally {
+            $ErrorActionPreference = $prevEAP
+        }
+
+        if ($pairExit -eq 0) {
+            $pairedCount++
+            $lastUrl = $pairUrl
+            $lastCert = $pairCert
+            $lastKey = $pairKey
+            $lastCa = $pairCa
+            Write-Host ""
+        } else {
+            Write-Host "Pairing failed. Check the values above and try again."
+            Write-Host ""
+        }
+    }
+
+    return $pairedCount
+}
+
 Write-Host ""
 Write-Host "PhoneMon Windows service ($Arch) is installed."
 if ($configExists) {
-    Write-Host "Existing pairing configuration preserved ($DataDir\config.json)."
+    Write-Host "Existing pairing configuration preserved ($configPath)."
+}
+
+$installedExe = Join-Path $InstallDir "phonemon-winservice.exe"
+$pairedCount = 0
+if (Test-InteractiveConsole) {
+    Write-Host ""
+    $pairedCount = Invoke-InteractivePairing -ServiceExe $installedExe -ConfigFile $configPath -StateDir $DataDir
+}
+
+if ($pairedCount -gt 0) {
+    $svc = Get-Service -Name "PhoneMonService" -ErrorAction Stop
+    if ($svc.Status -eq "Running" -or $svc.Status -eq "StartPending") {
+        Write-Host "Restarting PhoneMonService to load the updated pairing configuration..."
+        Restart-Service -Name "PhoneMonService" -Force
+    } else {
+        Write-Host "Starting PhoneMonService..."
+        Start-Service -Name "PhoneMonService"
+    }
+    Write-Host "Paired $pairedCount child account(s). Check status with: Get-Service PhoneMonService"
+} elseif ($configExists) {
     Write-Host "Check status with: Get-Service PhoneMonService"
 } else {
     Write-Host "Next steps:"
     Write-Host "  1. Pair each monitored standard-user account from Administrator PowerShell (never add parent/admin accounts):"
-    Write-Host "     & `"$InstallDir\phonemon-winservice.exe`" pair -user <child> -device-id <pc-child> -label `"<Device Name>`" -url `"https://<host>/ingest/v1`" -token `"<manual-token>`" -cert-pem `"$DataDir\client.crt`" -key-pem `"$DataDir\client.key`""
+    Write-Host "     & `"$installedExe`" pair -user <child> -device-id <pc-child> -label `"<Device Name>`" -url `"https://<host>/ingest/v1`" -token `"<manual-token>`" -cert-pem `"$DataDir\client.crt`" -key-pem `"$DataDir\client.key`""
     Write-Host "  2. Start the service:"
     Write-Host "     Start-Service PhoneMonService"
 }
