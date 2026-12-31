@@ -1,5 +1,6 @@
 package com.phonemon.app.service
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.AppOpsManager
 import android.app.NotificationManager
 import android.content.ComponentName
@@ -10,8 +11,15 @@ import android.os.PowerManager
 import android.os.Process
 import android.provider.Settings
 import android.text.TextUtils
+import android.view.accessibility.AccessibilityManager
 
 object PermissionHelper {
+    enum class AccessibilityStatus {
+        CONNECTED,
+        UNBOUND,
+        DISABLED
+    }
+
     fun isUsageAccessGranted(context: Context): Boolean {
         val appOps = context.getSystemService(Context.APP_OPS_SERVICE) as AppOpsManager
         val mode = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -46,7 +54,7 @@ object PermissionHelper {
         return enabled.split(":").any { it.equals(target, ignoreCase = true) || it.equals(shortTarget, ignoreCase = true) }
     }
 
-    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+    fun isAccessibilitySettingEnabled(context: Context): Boolean {
         val accessibilityEnabled = Settings.Secure.getInt(
             context.contentResolver,
             Settings.Secure.ACCESSIBILITY_ENABLED,
@@ -69,6 +77,56 @@ object PermissionHelper {
             }
         }
         return false
+    }
+
+    fun isAccessibilityServiceBoundInManager(context: Context): Boolean {
+        val am = context.getSystemService(Context.ACCESSIBILITY_SERVICE) as? AccessibilityManager
+            ?: return false
+        val enabledServices = am.getEnabledAccessibilityServiceList(AccessibilityServiceInfo.FEEDBACK_ALL_MASK)
+            ?: return false
+        val target = ComponentName(context, PipAccessibilityService::class.java)
+        val fullName = target.flattenToString()
+        val shortName = target.flattenToShortString()
+        return enabledServices.any { info ->
+            val serviceInfo = info.resolveInfo?.serviceInfo
+            if (serviceInfo != null &&
+                serviceInfo.packageName == target.packageName &&
+                serviceInfo.name == target.className
+            ) {
+                return@any true
+            }
+            val id = info.id ?: return@any false
+            id.equals(fullName, ignoreCase = true) || id.equals(shortName, ignoreCase = true)
+        }
+    }
+
+    internal fun resolveAccessibilityStatus(
+        settingEnabled: Boolean,
+        inProcessConnected: Boolean,
+        managerBound: Boolean
+    ): AccessibilityStatus {
+        if (inProcessConnected) {
+            return AccessibilityStatus.CONNECTED
+        }
+        if (settingEnabled || managerBound) {
+            return AccessibilityStatus.UNBOUND
+        }
+        return AccessibilityStatus.DISABLED
+    }
+
+    fun getAccessibilityServiceStatus(context: Context): AccessibilityStatus {
+        val settingEnabled = isAccessibilitySettingEnabled(context)
+        val inProcessConnected = PipAccessibilityService.isConnected()
+        val managerBound = isAccessibilityServiceBoundInManager(context)
+        return resolveAccessibilityStatus(
+            settingEnabled = settingEnabled,
+            inProcessConnected = inProcessConnected,
+            managerBound = managerBound
+        )
+    }
+
+    fun isAccessibilityServiceEnabled(context: Context): Boolean {
+        return getAccessibilityServiceStatus(context) == AccessibilityStatus.CONNECTED
     }
 
     fun isBatteryOptimizationIgnored(context: Context): Boolean {

@@ -19,7 +19,6 @@ import android.widget.ScrollView
 import android.widget.TextView
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
-import androidx.core.content.FileProvider
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -38,6 +37,7 @@ import com.phonemon.app.security.UnlockQrVerifier
 import com.phonemon.app.service.PermissionHelper
 import com.phonemon.app.storage.AppConfig
 import com.phonemon.app.storage.ConfigValidator
+import com.phonemon.app.sync.ApkSessionInstaller
 import com.phonemon.app.sync.AppUpdater
 import com.phonemon.app.sync.SyncProtocol
 import com.phonemon.app.sync.SyncRunner
@@ -888,18 +888,22 @@ class MainActivity : AppCompatActivity() {
             )
             return
         }
-        try {
-            val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
-            val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                setDataAndType(apkUri, "application/vnd.android.package-archive")
-                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        val appContext = applicationContext
+        mutationExecutor.execute {
+            val result = ApkSessionInstaller.startInstall(appContext, apkFile)
+            runIfActive {
+                when (result) {
+                    is ApkSessionInstaller.StartResult.SessionCommitted -> {
+                        txtUpdateStatus.text = "Started Android package installer session."
+                    }
+                    is ApkSessionInstaller.StartResult.LegacyFallbackStarted -> {
+                        txtUpdateStatus.text = "Opened local package installer."
+                    }
+                    is ApkSessionInstaller.StartResult.Failed -> {
+                        txtUpdateStatus.text = result.message
+                    }
+                }
             }
-            startActivity(installIntent)
-        } catch (e: Exception) {
-            txtUpdateStatus.text = SyncProtocol.truncateStatus(
-                "Cannot open local installer: ${e.message ?: e.javaClass.simpleName}"
-            )
         }
     }
 
@@ -1018,7 +1022,8 @@ class MainActivity : AppCompatActivity() {
         ioExecutor.execute {
             val usage = PermissionHelper.isUsageAccessGranted(appContext)
             val notif = PermissionHelper.isNotificationAccessGranted(appContext)
-            val access = PermissionHelper.isAccessibilityServiceEnabled(appContext)
+            val accessStatus = PermissionHelper.getAccessibilityServiceStatus(appContext)
+            val access = accessStatus == PermissionHelper.AccessibilityStatus.CONNECTED
             val batt = PermissionHelper.isBatteryOptimizationIgnored(appContext)
             val pending = (appContext as PhoneMonApp).database.pendingCount()
             val lastStatus = config.lastSyncStatus
@@ -1048,6 +1053,9 @@ class MainActivity : AppCompatActivity() {
                 stylePermissionButton(btnUsageAccess, "Usage Access", usage)
                 stylePermissionButton(btnNotificationAccess, "Notification Access", notif)
                 stylePermissionButton(btnAccessibility, "Accessibility (PiP)", access)
+                if (accessStatus == PermissionHelper.AccessibilityStatus.UNBOUND) {
+                    btnAccessibility.text = "Re-enable Accessibility (PiP)"
+                }
                 stylePermissionButton(btnBatteryOpt, "Ignore Battery Opt", batt)
                 txtStatusSummary.text = if (locked) lockedSummaryText else unlockedSummaryText
                 txtCertStatus.text = certText

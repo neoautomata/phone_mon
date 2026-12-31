@@ -64,6 +64,13 @@ class PipAccessibilityService : AccessibilityService() {
         flushActive()
     }
 
+    override fun onUnbind(intent: Intent?): Boolean {
+        if (activeInstance === this) {
+            activeInstance = null
+        }
+        return super.onUnbind(intent)
+    }
+
     override fun onDestroy() {
         if (activeInstance === this) {
             activeInstance = null
@@ -195,6 +202,9 @@ class PipAccessibilityService : AccessibilityService() {
 
         @Volatile
         private var activeInstance: PipAccessibilityService? = null
+
+        @JvmStatic
+        fun isConnected(): Boolean = activeInstance != null
 
         @JvmStatic
         fun checkpointActive() {

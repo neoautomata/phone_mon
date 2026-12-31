@@ -59,7 +59,9 @@ object SyncScheduler {
     private const val WORK_NAME = "phonemon_periodic_sync"
     private const val WORK_NAME_FAST = "phonemon_fast_sync"
     private const val WORK_NAME_IMMEDIATE = "phonemon_immediate_sync"
+    private const val WORK_NAME_POST_UPDATE_CHECK = "phonemon_post_update_accessibility_check"
     private const val WORKMANAGER_MIN_PERIODIC_MIN = 15L
+    internal const val POST_UPDATE_CHECK_DELAY_SECONDS = 15L
 
     internal const val KEY_IS_WATCHDOG = "is_watchdog"
     internal const val KEY_IS_FAST = "is_fast"
@@ -201,11 +203,37 @@ object SyncScheduler {
         )
     }
 
+    /**
+     * Checks live AccessibilityService binding shortly after an app update and records a heartbeat.
+     * Runs without a network constraint so offline devices still persist the post-update state.
+     */
+    fun schedulePostUpdateAccessibilityCheck(context: Context) {
+        val constraints = Constraints.Builder()
+            .setRequiredNetworkType(NetworkType.NOT_REQUIRED)
+            .build()
+        val data = Data.Builder()
+            .putBoolean(KEY_IMMEDIATE, true)
+            .putBoolean(KEY_RECORD_HEARTBEAT, true)
+            .putString(KEY_SOURCE, "update")
+            .build()
+        val req = OneTimeWorkRequestBuilder<UsageSyncWorker>()
+            .setInitialDelay(POST_UPDATE_CHECK_DELAY_SECONDS, TimeUnit.SECONDS)
+            .setConstraints(constraints)
+            .setInputData(data)
+            .build()
+        WorkManager.getInstance(context).enqueueUniqueWork(
+            WORK_NAME_POST_UPDATE_CHECK,
+            ExistingWorkPolicy.REPLACE,
+            req
+        )
+    }
+
     fun cancel(context: Context) {
         val wm = WorkManager.getInstance(context)
         wm.cancelUniqueWork(WORK_NAME)
         wm.cancelUniqueWork(WORK_NAME_FAST)
         wm.cancelUniqueWork(WORK_NAME_IMMEDIATE)
+        wm.cancelUniqueWork(WORK_NAME_POST_UPDATE_CHECK)
     }
 }
 

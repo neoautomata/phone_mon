@@ -14,6 +14,7 @@ class BootReceiver : BroadcastReceiver() {
         fun collectLocalSnapshot(source: String)
         fun ensureScheduled()
         fun triggerImmediateSync(recordHeartbeat: Boolean, source: String)
+        fun schedulePostUpdateAccessibilityCheck()
     }
 
     override fun onReceive(context: Context, intent: Intent) {
@@ -45,6 +46,10 @@ class BootReceiver : BroadcastReceiver() {
                     recordHeartbeat = recordHeartbeat,
                     source = source
                 )
+            }
+
+            override fun schedulePostUpdateAccessibilityCheck() {
+                SyncScheduler.schedulePostUpdateAccessibilityCheck(appContext)
             }
         }
         val pendingResult = goAsync()
@@ -84,6 +89,9 @@ class BootReceiver : BroadcastReceiver() {
             actions.collectLocalSnapshot(source = "boot")
             actions.ensureScheduled()
             actions.triggerImmediateSync(recordHeartbeat = false, source = "boot")
+            if (action == Intent.ACTION_MY_PACKAGE_REPLACED) {
+                actions.schedulePostUpdateAccessibilityCheck()
+            }
         }
     }
 }

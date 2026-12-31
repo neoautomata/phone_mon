@@ -45,9 +45,10 @@
             android:name=".ui.QrScannerActivity"
             android:exported="false" />
 
+        <!-- Android requires exported="true" so system_server binds AccessibilityService; BIND_ACCESSIBILITY_SERVICE restricts callers to the OS. -->
         <service
             android:name=".service.PipAccessibilityService"
-            android:exported="false"
+            android:exported="true"
             android:label="@string/accessibility_service_label"
             android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
             <intent-filter>
@@ -88,5 +89,9 @@
                 <action android:name="android.intent.action.QUICKBOOT_POWEROFF" />
             </intent-filter>
         </receiver>
+
+        <receiver
+            android:name=".sync.ApkInstallReceiver"
+            android:exported="false" />
     </application>
 </manifest>

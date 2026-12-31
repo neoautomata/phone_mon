@@ -30,6 +30,10 @@ class BootReceiverTest {
         override fun triggerImmediateSync(recordHeartbeat: Boolean, source: String) {
             calls.add("triggerImmediateSync:$recordHeartbeat:$source")
         }
+
+        override fun schedulePostUpdateAccessibilityCheck() {
+            calls.add("schedulePostUpdateAccessibilityCheck")
+        }
     }
 
     @Test
@@ -42,7 +46,8 @@ class BootReceiverTest {
             listOf(
                 "collectLocalSnapshot:boot",
                 "ensureScheduled",
-                "triggerImmediateSync:false:boot"
+                "triggerImmediateSync:false:boot",
+                "schedulePostUpdateAccessibilityCheck"
             ),
             actions.calls
         )
